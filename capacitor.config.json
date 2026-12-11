@@ -3,6 +3,12 @@
   "appName": "WWayfinder",
   "webDir": "dist",
   "android": {
-    "backgroundColor": "#020617"
+    "backgroundColor": "#0f172a"
+  },
+  "plugins": {
+    "SystemBars": {
+      "insetsHandling": "css",
+      "style": "DARK"
+    }
   }
 }

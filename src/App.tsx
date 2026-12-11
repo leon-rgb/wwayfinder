@@ -389,15 +389,19 @@ export default function App() {
   };
 
   return (
-    <div className="h-screen w-screen flex flex-col bg-slate-950 text-slate-100 overflow-hidden">
+    <div className="h-full w-full flex flex-col bg-slate-950 text-slate-100 overflow-hidden">
       {/* Top Bar */}
-      <header className="h-16 shrink-0 bg-slate-900/95 border-b border-slate-800 px-4 flex items-center justify-between gap-3">
-        <div className="flex items-center gap-3">
-          <img src="/icon.svg" alt="WWayfinder" className="w-9 h-9 rounded-lg shadow" />
-          <div>
-            <h1 className="text-base font-bold tracking-tight leading-none flex items-center gap-2">
-              <span>WWayfinder</span>
-              <span className="text-[11px] font-semibold px-2 py-0.5 rounded bg-yellow-400/15 text-yellow-300 border border-yellow-400/30">
+      <header className="min-h-14 sm:h-16 shrink-0 bg-slate-900/95 border-b border-slate-800 px-3 sm:px-4 flex items-center justify-between gap-2 sm:gap-3">
+        <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
+          <img
+            src="/icon.svg"
+            alt="WWayfinder"
+            className="w-8 h-8 sm:w-9 sm:h-9 rounded-lg shadow shrink-0"
+          />
+          <div className="min-w-0">
+            <h1 className="text-sm sm:text-base font-bold tracking-tight leading-none flex items-center gap-1.5 sm:gap-2">
+              <span className="truncate">WWayfinder</span>
+              <span className="text-[10px] sm:text-[11px] font-semibold px-1.5 sm:px-2 py-0.5 rounded bg-yellow-400/15 text-yellow-300 border border-yellow-400/30 shrink-0">
                 TourDeWW
               </span>
             </h1>
@@ -407,32 +411,47 @@ export default function App() {
           </div>
         </div>
 
-        {/* Route Summary Pills */}
+        {/* Route Summary Pills (Desktop / Tablet) */}
         {route && (
-          <div className="flex items-center gap-2 text-sm font-mono">
+          <div className="hidden md:flex items-center gap-2 text-sm font-mono shrink-0">
             <span className="px-3 py-1.5 rounded-lg bg-slate-800 border border-slate-700 text-sky-300 font-semibold">
               {route.distKm} km
             </span>
             <span className="px-3 py-1.5 rounded-lg bg-slate-800 border border-slate-700 text-emerald-300">
               ↑ {route.ascentM} m
             </span>
-            <span className="hidden md:inline px-3 py-1.5 rounded-lg bg-slate-800 border border-slate-700 text-slate-300">
+            <span className="px-3 py-1.5 rounded-lg bg-slate-800 border border-slate-700 text-slate-300">
               ~{Math.floor(route.estMinutes / 60)}h {route.estMinutes % 60}m
             </span>
           </div>
         )}
 
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 shrink-0">
           <button
             disabled={!route}
             onClick={() => setShowExport(true)}
-            className="flex items-center gap-2 px-4 py-2 rounded-xl bg-sky-500 hover:bg-sky-400 disabled:opacity-40 disabled:pointer-events-none text-slate-950 font-bold text-sm shadow-lg shadow-sky-500/20 transition"
+            className="flex items-center gap-1.5 sm:gap-2 px-3 py-1.5 sm:px-4 sm:py-2 rounded-xl bg-sky-500 hover:bg-sky-400 disabled:opacity-40 disabled:pointer-events-none text-slate-950 font-bold text-xs sm:text-sm whitespace-nowrap shrink-0 shadow-lg shadow-sky-500/20 transition"
           >
-            <Download className="w-4 h-4" />
+            <Download className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0" />
             <span>Export GPX</span>
           </button>
         </div>
       </header>
+
+      {/* Mobile Route Summary Strip */}
+      {route && (
+        <div className="md:hidden shrink-0 bg-slate-900/90 border-b border-slate-800 px-3 py-1.5 flex items-center justify-center gap-2 text-xs font-mono">
+          <span className="px-2.5 py-0.5 rounded-md bg-slate-800 border border-slate-700 text-sky-300 font-semibold">
+            {route.distKm} km
+          </span>
+          <span className="px-2.5 py-0.5 rounded-md bg-slate-800 border border-slate-700 text-emerald-300">
+            ↑ {route.ascentM} m
+          </span>
+          <span className="px-2.5 py-0.5 rounded-md bg-slate-800 border border-slate-700 text-slate-300">
+            ~{Math.floor(route.estMinutes / 60)}h {route.estMinutes % 60}m
+          </span>
+        </div>
+      )}
 
       {/* Main Content */}
       <div className="flex-1 flex flex-col lg:flex-row min-h-0 relative">
@@ -876,40 +895,40 @@ export default function App() {
 
             {/* Floating Quick-Stop Bar on Map when route is active */}
             {route && (
-              <div className="absolute bottom-3 left-3 z-[400] flex flex-wrap gap-1.5">
+              <div className="absolute bottom-7 left-2.5 right-2.5 z-[400] flex flex-wrap gap-1.5 pointer-events-none">
                 <button
                   onClick={() => handleAddStopAlongRoute('water')}
                   disabled={Boolean(stopLoading) || loading}
-                  className="flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs sm:text-sm font-medium bg-slate-900/90 hover:bg-slate-800 text-cyan-300 border border-slate-700 shadow-lg disabled:opacity-50"
+                  className="pointer-events-auto flex items-center gap-1.5 px-2.5 py-1.5 sm:px-3 sm:py-2 rounded-xl text-xs sm:text-sm font-medium bg-slate-900/90 hover:bg-slate-800 text-cyan-300 border border-slate-700 shadow-lg disabled:opacity-50"
                 >
                   {stopLoading === 'water' ? (
-                    <Loader2 className="w-4 h-4 animate-spin" />
+                    <Loader2 className="w-3.5 h-3.5 sm:w-4 sm:h-4 animate-spin" />
                   ) : (
-                    <Droplets className="w-4 h-4" />
+                    <Droplets className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
                   )}
                   <span>+ Water Refill</span>
                 </button>
                 <button
                   onClick={() => handleAddStopAlongRoute('supermarket')}
                   disabled={Boolean(stopLoading) || loading}
-                  className="flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs sm:text-sm font-medium bg-slate-900/90 hover:bg-slate-800 text-emerald-300 border border-slate-700 shadow-lg disabled:opacity-50"
+                  className="pointer-events-auto flex items-center gap-1.5 px-2.5 py-1.5 sm:px-3 sm:py-2 rounded-xl text-xs sm:text-sm font-medium bg-slate-900/90 hover:bg-slate-800 text-emerald-300 border border-slate-700 shadow-lg disabled:opacity-50"
                 >
                   {stopLoading === 'supermarket' ? (
-                    <Loader2 className="w-4 h-4 animate-spin" />
+                    <Loader2 className="w-3.5 h-3.5 sm:w-4 sm:h-4 animate-spin" />
                   ) : (
-                    <ShoppingCart className="w-4 h-4" />
+                    <ShoppingCart className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
                   )}
                   <span>+ Supermarket</span>
                 </button>
                 <button
                   onClick={() => handleAddStopAlongRoute('bakery')}
                   disabled={Boolean(stopLoading) || loading}
-                  className="flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs sm:text-sm font-medium bg-slate-900/90 hover:bg-slate-800 text-amber-300 border border-slate-700 shadow-lg disabled:opacity-50"
+                  className="pointer-events-auto flex items-center gap-1.5 px-2.5 py-1.5 sm:px-3 sm:py-2 rounded-xl text-xs sm:text-sm font-medium bg-slate-900/90 hover:bg-slate-800 text-amber-300 border border-slate-700 shadow-lg disabled:opacity-50"
                 >
                   {stopLoading === 'bakery' ? (
-                    <Loader2 className="w-4 h-4 animate-spin" />
+                    <Loader2 className="w-3.5 h-3.5 sm:w-4 sm:h-4 animate-spin" />
                   ) : (
-                    <Coffee className="w-4 h-4" />
+                    <Coffee className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
                   )}
                   <span>+ Bakery / Café</span>
                 </button>

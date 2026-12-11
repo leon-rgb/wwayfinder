@@ -891,6 +891,7 @@ export default function App() {
               onMapClickAdd={handleMapClickAdd}
               onMoveWaypoint={handleMoveWaypoint}
               onAddPoiWaypoint={handleAddPoiWaypoint}
+              isVisible={mobileTab === 'map'}
             />
 
             {/* Floating Quick-Stop Bar on Map when route is active */}

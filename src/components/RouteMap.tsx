@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import L from 'leaflet';
 import type { POI, SurfaceCategory, Waypoint } from '../types';
 import type { SurfaceFilter } from './ElevationProfile';
@@ -17,6 +17,7 @@ interface RouteMapProps {
   onMapClickAdd: (lat: number, lon: number) => void;
   onMoveWaypoint: (id: string, lat: number, lon: number) => void;
   onAddPoiWaypoint: (poi: POI) => void;
+  isVisible?: boolean;
 }
 
 type TileLayerKey = 'cyclosm' | 'osm' | 'topo';
@@ -52,6 +53,7 @@ export const RouteMap: React.FC<RouteMapProps> = ({
   onMapClickAdd,
   onMoveWaypoint,
   onAddPoiWaypoint,
+  isVisible = true,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<L.Map | null>(null);
@@ -61,6 +63,10 @@ export const RouteMap: React.FC<RouteMapProps> = ({
   const wpLayerRef = useRef<L.LayerGroup | null>(null);
   const poiLayerRef = useRef<L.LayerGroup | null>(null);
   const hoverMarkerRef = useRef<L.CircleMarker | null>(null);
+  const routeBoundsRef = useRef<L.LatLngBounds | null>(null);
+  const needsFitRef = useRef<boolean>(false);
+  const lastSizeRef = useRef<{ width: number; height: number }>({ width: 0, height: 0 });
+  const waypointsRef = useRef<Waypoint[]>(waypoints);
 
   const [layerKey, setLayerKey] = useState<TileLayerKey>('cyclosm');
   const addModeRef = useRef(addMode);
@@ -71,13 +77,49 @@ export const RouteMap: React.FC<RouteMapProps> = ({
     addModeRef.current = addMode;
     onMapClickRef.current = onMapClickAdd;
     onHoverIndexRef.current = onHoverIndex;
-  }, [addMode, onMapClickAdd, onHoverIndex]);
+    waypointsRef.current = waypoints;
+  }, [addMode, onMapClickAdd, onHoverIndex, waypoints]);
+
+  const syncMapViewport = useCallback((forceFit: boolean): boolean => {
+    const container = containerRef.current;
+    const map = mapRef.current;
+    if (!container || !map) return false;
+
+    const width = container.clientWidth;
+    const height = container.clientHeight;
+    if (width <= 0 || height <= 0) {
+      lastSizeRef.current = { width: 0, height: 0 };
+      return false;
+    }
+
+    const wasHidden = lastSizeRef.current.width === 0 || lastSizeRef.current.height === 0;
+    lastSizeRef.current = { width, height };
+    map.invalidateSize({ animate: false, pan: false });
+
+    if (forceFit || wasHidden || needsFitRef.current) {
+      if (routeBoundsRef.current) {
+        map.fitBounds(routeBoundsRef.current, {
+          padding: [36, 36],
+          maxZoom: 14,
+          animate: false,
+        });
+        needsFitRef.current = false;
+      } else if (waypointsRef.current.length > 0) {
+        map.setView([waypointsRef.current[0].lat, waypointsRef.current[0].lon], 13, {
+          animate: false,
+        });
+        needsFitRef.current = false;
+      }
+    }
+    return true;
+  }, []);
 
   // Init map once
   useEffect(() => {
-    if (!containerRef.current || mapRef.current) return;
+    const container = containerRef.current;
+    if (!container || mapRef.current) return;
 
-    const map = L.map(containerRef.current, {
+    const map = L.map(container, {
       center: [48.8612, 9.1855],
       zoom: 12,
       zoomControl: false,
@@ -108,11 +150,37 @@ export const RouteMap: React.FC<RouteMapProps> = ({
     poiLayerRef.current = poiLayer;
     wpLayerRef.current = wpLayer;
 
+    syncMapViewport(false);
+
+    let observer: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      observer = new ResizeObserver(() => {
+        syncMapViewport(false);
+      });
+      observer.observe(container);
+    }
+
     return () => {
+      observer?.disconnect();
       map.remove();
       mapRef.current = null;
     };
-  }, []);
+  }, [syncMapViewport]);
+
+  // Re-sync Leaflet container & pending fitBounds when map tab becomes visible on mobile
+  useEffect(() => {
+    if (!isVisible) return;
+    const rafId = requestAnimationFrame(() => {
+      syncMapViewport(false);
+    });
+    const timerId = window.setTimeout(() => {
+      syncMapViewport(false);
+    }, 150);
+    return () => {
+      cancelAnimationFrame(rafId);
+      window.clearTimeout(timerId);
+    };
+  }, [isVisible, syncMapViewport]);
 
   // Highlight selected surface segments on map
   useEffect(() => {
@@ -177,6 +245,7 @@ export const RouteMap: React.FC<RouteMapProps> = ({
     const layer = routeLayerRef.current;
     if (!map || !layer) return;
     layer.clearLayers();
+    waypointsRef.current = waypoints;
 
     if (coords.length > 1) {
       const latlngs: [number, number][] = coords.map(([lon, lat]) => [lat, lon]);
@@ -222,11 +291,17 @@ export const RouteMap: React.FC<RouteMapProps> = ({
         onHoverIndexRef.current(null);
       });
 
-      map.fitBounds(mainLine.getBounds(), { padding: [36, 36], maxZoom: 14 });
-    } else if (waypoints.length > 0) {
-      map.setView([waypoints[0].lat, waypoints[0].lon], 13);
+      routeBoundsRef.current = mainLine.getBounds();
+      needsFitRef.current = true;
+      syncMapViewport(true);
+    } else {
+      routeBoundsRef.current = null;
+      if (waypoints.length > 0) {
+        needsFitRef.current = true;
+        syncMapViewport(true);
+      }
     }
-  }, [coords, waypoints]);
+  }, [coords, waypoints, syncMapViewport]);
 
   // Render draggable waypoints
   useEffect(() => {
@@ -341,25 +416,25 @@ export const RouteMap: React.FC<RouteMapProps> = ({
       <div ref={containerRef} className="w-full h-full z-0" />
 
       {/* Map Floating Controls */}
-      <div className="absolute top-3 left-3 z-[400] flex flex-wrap gap-2">
+      <div className="absolute top-3 left-3 right-14 z-[400] flex flex-wrap gap-1.5 sm:gap-2 pointer-events-none">
         <button
           onClick={onToggleAddMode}
-          className={`flex items-center gap-2 px-3.5 py-2 rounded-xl text-sm font-medium shadow-lg border transition ${
+          className={`pointer-events-auto flex items-center gap-1.5 sm:gap-2 px-2.5 py-1.5 sm:px-3.5 sm:py-2 rounded-xl text-xs sm:text-sm font-medium shadow-lg border transition ${
             addMode
               ? 'bg-sky-500 text-slate-950 border-sky-400'
               : 'bg-slate-900/90 text-slate-100 border-slate-700 hover:bg-slate-800'
           }`}
         >
-          <Plus className="w-4 h-4" />
+          <Plus className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
           {addMode ? 'Click map to add point (Active)' : 'Add Waypoint on Map'}
         </button>
 
         <button
           onClick={cycleLayer}
-          className="flex items-center gap-2 px-3.5 py-2 rounded-xl text-sm font-medium bg-slate-900/90 text-slate-100 border border-slate-700 hover:bg-slate-800 shadow-lg"
+          className="pointer-events-auto flex items-center gap-1.5 sm:gap-2 px-2.5 py-1.5 sm:px-3.5 sm:py-2 rounded-xl text-xs sm:text-sm font-medium bg-slate-900/90 text-slate-100 border border-slate-700 hover:bg-slate-800 shadow-lg"
           title="Switch Map Layer"
         >
-          <Layers className="w-4 h-4 text-sky-400" />
+          <Layers className="w-3.5 h-3.5 sm:w-4 sm:h-4 text-sky-400" />
           <span>{TILE_LAYERS[layerKey].name}</span>
         </button>
       </div>

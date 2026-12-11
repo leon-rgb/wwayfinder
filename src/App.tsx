@@ -35,7 +35,7 @@ import { fetchWeather } from './services/weather';
 import { fetchNearbyPois, findBestStopAlongRoute, type StopCategory } from './services/poi';
 import { generateSmartRoute, routeFromWaypoints } from './services/router';
 import { RouteMap } from './components/RouteMap';
-import { ElevationProfile } from './components/ElevationProfile';
+import { ElevationProfile, type SurfaceFilter } from './components/ElevationProfile';
 import { ExportModal } from './components/ExportModal';
 
 const FALLBACK_CENTER: GeoPoint = {
@@ -74,6 +74,7 @@ export default function App() {
   // Map & UI state
   const [addMode, setAddMode] = useState(false);
   const [hoverIndex, setHoverIndex] = useState<number | null>(null);
+  const [selectedSurface, setSelectedSurface] = useState<SurfaceFilter | null>(null);
   const [showExport, setShowExport] = useState(false);
   const [mobileTab, setMobileTab] = useState<'plan' | 'waypoints' | 'map'>('plan');
 
@@ -769,6 +770,8 @@ export default function App() {
           <div className="flex-1 min-h-0 relative">
             <RouteMap
               coords={route?.coords || []}
+              coordSurfaces={route?.coordSurfaces || []}
+              selectedSurface={selectedSurface}
               waypoints={
                 route?.waypoints ||
                 (hasStart
@@ -843,6 +846,8 @@ export default function App() {
               surfaces={route.surfaces}
               hoverIndex={hoverIndex}
               onHoverIndex={setHoverIndex}
+              selectedSurface={selectedSurface}
+              onSelectSurface={setSelectedSurface}
             />
           )}
         </main>

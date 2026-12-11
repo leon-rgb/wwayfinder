@@ -1,10 +1,13 @@
 import React, { useEffect, useRef, useState } from 'react';
 import L from 'leaflet';
-import type { POI, Waypoint } from '../types';
+import type { POI, SurfaceCategory, Waypoint } from '../types';
+import type { SurfaceFilter } from './ElevationProfile';
 import { Layers, Plus } from 'lucide-react';
 
 interface RouteMapProps {
   coords: [number, number, number][];
+  coordSurfaces: SurfaceCategory[];
+  selectedSurface: SurfaceFilter | null;
   waypoints: Waypoint[];
   pois: POI[];
   hoverIndex: number | null;
@@ -38,6 +41,8 @@ const TILE_LAYERS: Record<TileLayerKey, { name: string; url: string; attr: strin
 
 export const RouteMap: React.FC<RouteMapProps> = ({
   coords,
+  coordSurfaces,
+  selectedSurface,
   waypoints,
   pois,
   hoverIndex,
@@ -52,6 +57,7 @@ export const RouteMap: React.FC<RouteMapProps> = ({
   const mapRef = useRef<L.Map | null>(null);
   const tileRef = useRef<L.TileLayer | null>(null);
   const routeLayerRef = useRef<L.LayerGroup | null>(null);
+  const highlightLayerRef = useRef<L.LayerGroup | null>(null);
   const wpLayerRef = useRef<L.LayerGroup | null>(null);
   const poiLayerRef = useRef<L.LayerGroup | null>(null);
   const hoverMarkerRef = useRef<L.CircleMarker | null>(null);
@@ -82,6 +88,7 @@ export const RouteMap: React.FC<RouteMapProps> = ({
     }).addTo(map);
 
     const routeLayer = L.layerGroup().addTo(map);
+    const highlightLayer = L.layerGroup().addTo(map);
     const poiLayer = L.layerGroup().addTo(map);
     const wpLayer = L.layerGroup().addTo(map);
 
@@ -94,6 +101,7 @@ export const RouteMap: React.FC<RouteMapProps> = ({
     mapRef.current = map;
     tileRef.current = tile;
     routeLayerRef.current = routeLayer;
+    highlightLayerRef.current = highlightLayer;
     poiLayerRef.current = poiLayer;
     wpLayerRef.current = wpLayer;
 
@@ -102,6 +110,44 @@ export const RouteMap: React.FC<RouteMapProps> = ({
       mapRef.current = null;
     };
   }, []);
+
+  // Highlight selected surface segments on map
+  useEffect(() => {
+    const layer = highlightLayerRef.current;
+    if (!layer) return;
+    layer.clearLayers();
+    if (!selectedSurface || coords.length < 2) return;
+
+    const matches = (cat: SurfaceCategory) =>
+      selectedSurface === 'asphalt' ? cat === 'asphalt' || cat === 'paved' : cat === selectedSurface;
+
+    let run: [number, number][] = [];
+    const flush = () => {
+      if (run.length >= 2) {
+        L.polyline(run, {
+          color: '#000000',
+          weight: 10,
+          opacity: 0.65,
+        }).addTo(layer);
+        L.polyline(run, {
+          color: '#facc15',
+          weight: 6,
+          opacity: 1,
+        }).addTo(layer);
+      }
+      run = [];
+    };
+
+    for (let i = 0; i < coords.length; i++) {
+      const cat = coordSurfaces[i] || 'other';
+      if (matches(cat)) {
+        run.push([coords[i][1], coords[i][0]]);
+      } else {
+        flush();
+      }
+    }
+    flush();
+  }, [selectedSurface, coords, coordSurfaces]);
 
   // Switch tile layer
   useEffect(() => {

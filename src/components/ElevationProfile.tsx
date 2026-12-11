@@ -1,6 +1,8 @@
 import React from 'react';
 import type { SurfaceBreakdown, SurfaceCategory } from '../types';
 
+export type SurfaceFilter = 'asphalt' | 'gravel' | 'unpaved' | 'cobbles';
+
 interface ElevationProfileProps {
   coords: [number, number, number][];
   coordSurfaces: SurfaceCategory[];
@@ -8,6 +10,8 @@ interface ElevationProfileProps {
   surfaces: SurfaceBreakdown;
   hoverIndex: number | null;
   onHoverIndex: (idx: number | null) => void;
+  selectedSurface: SurfaceFilter | null;
+  onSelectSurface: (s: SurfaceFilter | null) => void;
 }
 
 const SURFACE_LABELS: Record<SurfaceCategory, { label: string; colorClass: string }> = {
@@ -26,6 +30,8 @@ export const ElevationProfile: React.FC<ElevationProfileProps> = ({
   surfaces,
   hoverIndex,
   onHoverIndex,
+  selectedSurface,
+  onSelectSurface,
 }) => {
   if (coords.length < 2) return null;
 
@@ -191,31 +197,61 @@ export const ElevationProfile: React.FC<ElevationProfileProps> = ({
 
         <div className="flex flex-wrap md:flex-col gap-2 text-xs text-slate-300">
           <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400 hidden md:block">
-            Surface Breakdown
+            Surface Breakdown <span className="font-normal normal-case">(click to highlight)</span>
           </div>
-          <div className="flex flex-wrap gap-3 md:gap-2">
-            <span className="flex items-center gap-1.5">
-              <span className="w-2.5 h-2.5 rounded-full bg-sky-400" />
-              Asphalt {pct(surfaces.asphalt + surfaces.paved)}%
-            </span>
-            {pct(surfaces.gravel) > 0 && (
-              <span className="flex items-center gap-1.5">
-                <span className="w-2.5 h-2.5 rounded-full bg-amber-400" />
-                Gravel {pct(surfaces.gravel)}%
-              </span>
-            )}
-            {pct(surfaces.unpaved) > 0 && (
-              <span className="flex items-center gap-1.5">
-                <span className="w-2.5 h-2.5 rounded-full bg-emerald-400" />
-                Unpaved {pct(surfaces.unpaved)}%
-              </span>
-            )}
-            {pct(surfaces.cobbles) > 0 && (
-              <span className="flex items-center gap-1.5">
-                <span className="w-2.5 h-2.5 rounded-full bg-rose-400" />
-                Cobbles {pct(surfaces.cobbles)}%
-              </span>
-            )}
+          <div className="flex flex-wrap gap-2">
+            {(
+              [
+                {
+                  id: 'asphalt' as SurfaceFilter,
+                  label: 'Asphalt',
+                  value: pct(surfaces.asphalt + surfaces.paved),
+                  dot: 'bg-sky-400',
+                  always: true,
+                },
+                {
+                  id: 'gravel' as SurfaceFilter,
+                  label: 'Gravel',
+                  value: pct(surfaces.gravel),
+                  dot: 'bg-amber-400',
+                  always: false,
+                },
+                {
+                  id: 'unpaved' as SurfaceFilter,
+                  label: 'Unpaved',
+                  value: pct(surfaces.unpaved),
+                  dot: 'bg-emerald-400',
+                  always: false,
+                },
+                {
+                  id: 'cobbles' as SurfaceFilter,
+                  label: 'Cobbles',
+                  value: pct(surfaces.cobbles),
+                  dot: 'bg-rose-400',
+                  always: false,
+                },
+              ]
+            )
+              .filter((item) => item.always || item.value > 0)
+              .map((item) => {
+                const active = selectedSurface === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    onClick={() => onSelectSurface(active ? null : item.id)}
+                    className={`flex items-center gap-1.5 px-2.5 py-1 rounded-lg border transition ${
+                      active
+                        ? 'bg-yellow-400/20 border-yellow-400 text-yellow-200 font-semibold'
+                        : 'bg-slate-950/70 border-slate-800 hover:border-slate-600 text-slate-300'
+                    }`}
+                  >
+                    <span className={`w-2.5 h-2.5 rounded-full ${item.dot}`} />
+                    <span>
+                      {item.label} {item.value}%
+                    </span>
+                  </button>
+                );
+              })}
           </div>
         </div>
       </div>

@@ -1,5 +1,8 @@
 # WWayfinder — TourDeWW Smart Route Planner & Suggestor (PC & Android PWA)
 
+[![CI](https://github.com/leon-rgb/wwayfinder/actions/workflows/ci.yml/badge.svg)](https://github.com/leon-rgb/wwayfinder/actions/workflows/ci.yml)
+[![Build Android APK](https://github.com/leon-rgb/wwayfinder/actions/workflows/build-android-apk.yml/badge.svg)](https://github.com/leon-rgb/wwayfinder/actions/workflows/build-android-apk.yml)
+
 A weather-aware cycling route planner and suggestor built for **TourDeWW** (W&W AG / Tour de France / WorldWide) using **React, TypeScript, Vite, Tailwind CSS, Leaflet, BRouter, Open-Meteo, Photon (Komoot), and Overpass (OpenStreetMap POIs)**.
 
 ## Features
@@ -37,3 +40,14 @@ npm run dev
    # Or via Gradle CLI (requires Android SDK + Java 21):
    cd android && ./gradlew assembleDebug
    ```
+
+## Development & CI
+Every push and pull request runs the [`.github/workflows/ci.yml`](.github/workflows/ci.yml) pipeline (lint, typecheck, Vitest unit/component tests with coverage, production build + Capacitor sync, and `npm audit`), and [`build-android-apk.yml`](.github/workflows/build-android-apk.yml) verifies tests pass before building `WWayfinder.apk`:
+
+```bash
+npm run lint           # Strict oxlint (--deny-warnings)
+npm run typecheck      # TypeScript check (tsc -b)
+npm test               # Run Vitest unit & component tests
+npm run test:coverage  # Run tests with V8 coverage report
+```
+

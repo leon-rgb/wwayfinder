@@ -267,11 +267,11 @@ function findUturnSpikes(
 ): [number, number][] {
   const spikes: [number, number][] = [];
   for (let i = 0; i < coords.length - 6; i += 2) {
-    for (let j = i + 4; j < Math.min(coords.length, i + 45); j += 2) {
+    for (let j = i + 4; j < Math.min(coords.length, i + 95); j += 2) {
       const pathDist = cumDistKm[j] - cumDistKm[i];
-      if (pathDist < 0.14 || pathDist > 1.8) continue;
+      if (pathDist < 0.14 || pathDist > 3.0) continue;
       const straight = haversineKm(coords[i][1], coords[i][0], coords[j][1], coords[j][0]);
-      if (straight < 0.045) {
+      if (straight < 0.095) {
         const mid = Math.floor((i + j) / 2);
         spikes.push([coords[mid][1], coords[mid][0]]);
         i = j;
@@ -403,19 +403,19 @@ export async function generateSmartRoute(
     );
   }
 
-  // Detect and eliminate any U-turn/dead-end spur caused by a POI or geometric Via Point
+  // Detect and eliminate any U-turn/dead-end/dual-carriageway loop caused by a POI or geometric Via Point
   const spikes = findUturnSpikes(route.coords, route.cumDistKm);
-  if (spikes.length > 0 && waypoints.length > 4) {
+  if (spikes.length > 0 && waypoints.length > 3) {
     const cleaned = waypoints.filter((wp, idx) => {
       if (idx === 0 || idx === waypoints.length - 1) return true;
-      const nearSpike = spikes.some(([sLat, sLon]) => haversineKm(wp.lat, wp.lon, sLat, sLon) < 0.75);
+      const nearSpike = spikes.some(([sLat, sLon]) => haversineKm(wp.lat, wp.lon, sLat, sLon) < 1.1);
       if (nearSpike) {
         if (wp.isPoi) excludedPoiIds.add(wp.id.replace('wp-poi-', ''));
         return false;
       }
       return true;
     });
-    if (cleaned.length !== waypoints.length && cleaned.length >= 4) {
+    if (cleaned.length !== waypoints.length && cleaned.length >= 3) {
       route = await routeFromWaypoints(
         cleaned,
         config.bikeType,

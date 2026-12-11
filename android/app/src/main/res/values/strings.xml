@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">WWayfinder</string>
+    <string name="title_activity_main">WWayfinder</string>
+    <string name="package_name">com.tourdeww.wwayfinder</string>
+    <string name="custom_url_scheme">com.tourdeww.wwayfinder</string>
+</resources>

@@ -1,0 +1,8 @@
+{
+  "appId": "com.tourdeww.wwayfinder",
+  "appName": "WWayfinder",
+  "webDir": "dist",
+  "android": {
+    "backgroundColor": "#020617"
+  }
+}

@@ -67,6 +67,7 @@ export default function App() {
   const [bikeType, setBikeType] = useState<BikeType>('race');
   const [weatherMode, setWeatherMode] = useState<WeatherMode>('auto');
   const [includePois, setIncludePois] = useState(true);
+  const [windAware, setWindAware] = useState(true);
 
   // Live data & route state
   const [weather, setWeather] = useState<WeatherData | null>(null);
@@ -189,6 +190,7 @@ export default function App() {
           bikeType,
           weatherMode,
           includePois,
+          windAware,
         },
         weather,
         nearby
@@ -640,6 +642,33 @@ export default function App() {
                   className="accent-sky-500 w-4 h-4"
                 />
               </label>
+
+              {/* Optional Wind-Aware Routing Toggle */}
+              {mode === 'roundtrip' && (
+                <label className="flex items-start justify-between gap-2 bg-slate-950/70 border border-slate-800 rounded-xl px-3 py-2 cursor-pointer">
+                  <div className="space-y-0.5">
+                    <span className="text-xs text-slate-300 flex items-center gap-1.5 font-medium">
+                      <Wind className="w-3.5 h-3.5 text-sky-400" />
+                      Optimize for Wind (Headwind Out)
+                    </span>
+                    <div className="text-[11px] text-slate-400 leading-snug">
+                      {weather && windAware && (weather.windKmh >= 12 || weatherMode === 'windy')
+                        ? `Headwind out (${weather.windDirLabel}, ${weather.windKmh} km/h) → Tailwind home (${weather.tailwindDirLabel})`
+                        : weather && windAware
+                          ? `Active when wind ≥ 12 km/h (currently ${weather.windKmh} km/h ${weather.windDirLabel})`
+                          : windAware
+                            ? 'Starts into headwind for a tailwind return when breezy'
+                            : 'Off — loop direction ignores wind'}
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={windAware}
+                    onChange={(e) => setWindAware(e.target.checked)}
+                    className="accent-sky-500 w-4 h-4 mt-0.5 shrink-0"
+                  />
+                </label>
+              )}
 
               {/* Generate Button */}
               <button

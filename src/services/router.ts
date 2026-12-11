@@ -4,6 +4,7 @@ import type {
   POI,
   RouteRequestConfig,
   SurfaceBreakdown,
+  SurfaceCategory,
   Waypoint,
   WeatherData,
 } from '../types';
@@ -66,7 +67,22 @@ export function selectBrouterProfile(
   }
 }
 
-function parseSurfaces(messages: any[]): SurfaceBreakdown {
+function classifySurfaceTag(tagStr: string): SurfaceCategory {
+  const match = tagStr.match(/surface=([^\s]+)/);
+  const s = match ? match[1] : 'unknown';
+  if (s === 'asphalt') return 'asphalt';
+  if (s === 'paved' || s === 'concrete' || s === 'paving_stones') return 'paved';
+  if (s === 'gravel' || s === 'fine_gravel' || s === 'compacted') return 'gravel';
+  if (s === 'dirt' || s === 'ground' || s === 'grass' || s === 'mud' || s === 'unpaved')
+    return 'unpaved';
+  if (s === 'sett' || s === 'cobblestone') return 'cobbles';
+  return 'other';
+}
+
+function parseSurfaces(
+  messages: any[],
+  cumDistKm: number[]
+): { surfaces: SurfaceBreakdown; coordSurfaces: SurfaceCategory[] } {
   const result: SurfaceBreakdown = {
     asphalt: 0,
     paved: 0,
@@ -75,28 +91,38 @@ function parseSurfaces(messages: any[]): SurfaceBreakdown {
     cobbles: 0,
     other: 0,
   };
-  if (!Array.isArray(messages) || messages.length < 2) return result;
+  const coordSurfaces: SurfaceCategory[] = new Array(cumDistKm.length).fill('other');
+  if (!Array.isArray(messages) || messages.length < 2) {
+    return { surfaces: result, coordSurfaces };
+  }
   const header: string[] = messages[0];
   const idxTags = header.indexOf('WayTags');
   const idxDist = header.indexOf('Distance');
-  if (idxTags === -1 || idxDist === -1) return result;
+  if (idxTags === -1 || idxDist === -1) {
+    return { surfaces: result, coordSurfaces };
+  }
+
+  const segEndsKm: { endKm: number; cat: SurfaceCategory }[] = [];
+  let accKm = 0;
 
   for (let i = 1; i < messages.length; i++) {
     const row = messages[i];
     const dist = Number(row[idxDist]) || 0;
-    const tagStr: string = row[idxTags] || '';
-    const match = tagStr.match(/surface=([^\s]+)/);
-    const s = match ? match[1] : 'unknown';
-
-    if (s === 'asphalt') result.asphalt += dist;
-    else if (s === 'paved' || s === 'concrete' || s === 'paving_stones') result.paved += dist;
-    else if (s === 'gravel' || s === 'fine_gravel' || s === 'compacted') result.gravel += dist;
-    else if (s === 'dirt' || s === 'ground' || s === 'grass' || s === 'mud' || s === 'unpaved')
-      result.unpaved += dist;
-    else if (s === 'sett' || s === 'cobblestone') result.cobbles += dist;
-    else result.other += dist;
+    const cat = classifySurfaceTag(row[idxTags] || '');
+    result[cat] += dist;
+    accKm += dist / 1000;
+    segEndsKm.push({ endKm: accKm, cat });
   }
-  return result;
+
+  let segIdx = 0;
+  for (let i = 0; i < cumDistKm.length; i++) {
+    while (segIdx < segEndsKm.length - 1 && cumDistKm[i] > segEndsKm[segIdx].endKm) {
+      segIdx++;
+    }
+    coordSurfaces[i] = segEndsKm[segIdx]?.cat ?? 'other';
+  }
+
+  return { surfaces: result, coordSurfaces };
 }
 
 export function buildGpx(coords: [number, number, number][], name: string): string {
@@ -202,13 +228,14 @@ export async function routeFromWaypoints(
   const distKm = Math.round((Number(props['track-length']) / 1000) * 10) / 10;
   const ascentM = Math.round(Number(props['filtered ascend']) || 0);
   const estMinutes = Math.round((Number(props['total-time']) || 0) / 60);
-  const surfaces = parseSurfaces(props.messages || []);
+  const { surfaces, coordSurfaces } = parseSurfaces(props.messages || [], cumDistKm);
 
   const gpx = buildGpx(coords, routeName);
   const tcx = buildTcx(coords, cumDistKm, routeName);
 
   return {
     coords,
+    coordSurfaces,
     cumDistKm,
     distKm,
     ascentM,

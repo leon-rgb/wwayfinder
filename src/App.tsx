@@ -73,7 +73,7 @@ export default function App() {
 
   // Map & UI state
   const [addMode, setAddMode] = useState(false);
-  const [hoverPoint, setHoverPoint] = useState<[number, number] | null>(null);
+  const [hoverIndex, setHoverIndex] = useState<number | null>(null);
   const [showExport, setShowExport] = useState(false);
   const [mobileTab, setMobileTab] = useState<'plan' | 'waypoints' | 'map'>('plan');
 
@@ -783,7 +783,8 @@ export default function App() {
                   : [])
               }
               pois={pois}
-              hoverPoint={hoverPoint}
+              hoverIndex={hoverIndex}
+              onHoverIndex={setHoverIndex}
               addMode={addMode}
               onToggleAddMode={() => setAddMode((v) => !v)}
               onMapClickAdd={handleMapClickAdd}
@@ -797,36 +798,36 @@ export default function App() {
                 <button
                   onClick={() => handleAddStopAlongRoute('water')}
                   disabled={Boolean(stopLoading) || loading}
-                  className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-slate-900/90 hover:bg-slate-800 text-cyan-300 border border-slate-700 shadow-lg disabled:opacity-50"
+                  className="flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs sm:text-sm font-medium bg-slate-900/90 hover:bg-slate-800 text-cyan-300 border border-slate-700 shadow-lg disabled:opacity-50"
                 >
                   {stopLoading === 'water' ? (
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    <Loader2 className="w-4 h-4 animate-spin" />
                   ) : (
-                    <Droplets className="w-3.5 h-3.5" />
+                    <Droplets className="w-4 h-4" />
                   )}
                   <span>+ Water Refill</span>
                 </button>
                 <button
                   onClick={() => handleAddStopAlongRoute('supermarket')}
                   disabled={Boolean(stopLoading) || loading}
-                  className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-slate-900/90 hover:bg-slate-800 text-emerald-300 border border-slate-700 shadow-lg disabled:opacity-50"
+                  className="flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs sm:text-sm font-medium bg-slate-900/90 hover:bg-slate-800 text-emerald-300 border border-slate-700 shadow-lg disabled:opacity-50"
                 >
                   {stopLoading === 'supermarket' ? (
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    <Loader2 className="w-4 h-4 animate-spin" />
                   ) : (
-                    <ShoppingCart className="w-3.5 h-3.5" />
+                    <ShoppingCart className="w-4 h-4" />
                   )}
                   <span>+ Supermarket</span>
                 </button>
                 <button
                   onClick={() => handleAddStopAlongRoute('bakery')}
                   disabled={Boolean(stopLoading) || loading}
-                  className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-slate-900/90 hover:bg-slate-800 text-amber-300 border border-slate-700 shadow-lg disabled:opacity-50"
+                  className="flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs sm:text-sm font-medium bg-slate-900/90 hover:bg-slate-800 text-amber-300 border border-slate-700 shadow-lg disabled:opacity-50"
                 >
                   {stopLoading === 'bakery' ? (
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    <Loader2 className="w-4 h-4 animate-spin" />
                   ) : (
-                    <Coffee className="w-3.5 h-3.5" />
+                    <Coffee className="w-4 h-4" />
                   )}
                   <span>+ Bakery / Café</span>
                 </button>
@@ -837,9 +838,11 @@ export default function App() {
           {route && (
             <ElevationProfile
               coords={route.coords}
+              coordSurfaces={route.coordSurfaces}
               cumDistKm={route.cumDistKm}
               surfaces={route.surfaces}
-              onHoverPoint={setHoverPoint}
+              hoverIndex={hoverIndex}
+              onHoverIndex={setHoverIndex}
             />
           )}
         </main>

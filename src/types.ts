@@ -37,6 +37,8 @@ export interface WeatherData {
   isDampOrCold: boolean;
 }
 
+export type SurfaceCategory = 'asphalt' | 'paved' | 'gravel' | 'unpaved' | 'cobbles' | 'other';
+
 export interface SurfaceBreakdown {
   asphalt: number;
   paved: number;
@@ -48,6 +50,7 @@ export interface SurfaceBreakdown {
 
 export interface GeneratedRoute {
   coords: [number, number, number][]; // [lon, lat, ele]
+  coordSurfaces: SurfaceCategory[];
   cumDistKm: number[];
   distKm: number;
   ascentM: number;

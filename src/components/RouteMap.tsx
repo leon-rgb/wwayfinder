@@ -7,7 +7,8 @@ interface RouteMapProps {
   coords: [number, number, number][];
   waypoints: Waypoint[];
   pois: POI[];
-  hoverPoint: [number, number] | null; // [lon, lat]
+  hoverIndex: number | null;
+  onHoverIndex: (idx: number | null) => void;
   addMode: boolean;
   onToggleAddMode: () => void;
   onMapClickAdd: (lat: number, lon: number) => void;
@@ -39,7 +40,8 @@ export const RouteMap: React.FC<RouteMapProps> = ({
   coords,
   waypoints,
   pois,
-  hoverPoint,
+  hoverIndex,
+  onHoverIndex,
   addMode,
   onToggleAddMode,
   onMapClickAdd,
@@ -59,6 +61,8 @@ export const RouteMap: React.FC<RouteMapProps> = ({
   addModeRef.current = addMode;
   const onMapClickRef = useRef(onMapClickAdd);
   onMapClickRef.current = onMapClickAdd;
+  const onHoverIndexRef = useRef(onHoverIndex);
+  onHoverIndexRef.current = onHoverIndex;
 
   // Init map once
   useEffect(() => {
@@ -140,6 +144,34 @@ export const RouteMap: React.FC<RouteMapProps> = ({
         weight: 4.5,
         opacity: 1,
       }).addTo(layer);
+
+      // Transparent wider hit polyline for easy route hovering
+      const hitLine = L.polyline(latlngs, {
+        color: '#000000',
+        weight: 18,
+        opacity: 0,
+      }).addTo(layer);
+
+      hitLine.on('mousemove', (e: L.LeafletMouseEvent) => {
+        if (addModeRef.current) return;
+        const { lat, lng } = e.latlng;
+        let bestIdx = 0;
+        let bestDist = Infinity;
+        for (let i = 0; i < coords.length; i++) {
+          const dLat = coords[i][1] - lat;
+          const dLon = coords[i][0] - lng;
+          const d2 = dLat * dLat + dLon * dLon;
+          if (d2 < bestDist) {
+            bestDist = d2;
+            bestIdx = i;
+          }
+        }
+        onHoverIndexRef.current(bestIdx);
+      });
+
+      hitLine.on('mouseout', () => {
+        onHoverIndexRef.current(null);
+      });
 
       map.fitBounds(mainLine.getBounds(), { padding: [36, 36], maxZoom: 14 });
     } else if (waypoints.length > 0) {
@@ -225,30 +257,30 @@ export const RouteMap: React.FC<RouteMapProps> = ({
     });
   }, [pois, onAddPoiWaypoint]);
 
-  // Hover point from elevation profile
+  // Hover point synced with elevation profile
   useEffect(() => {
     const map = mapRef.current;
     if (!map) return;
-    if (!hoverPoint) {
+    if (hoverIndex === null || !coords[hoverIndex]) {
       if (hoverMarkerRef.current) {
         map.removeLayer(hoverMarkerRef.current);
         hoverMarkerRef.current = null;
       }
       return;
     }
-    const [lon, lat] = hoverPoint;
+    const [lon, lat] = coords[hoverIndex];
     if (!hoverMarkerRef.current) {
       hoverMarkerRef.current = L.circleMarker([lat, lon], {
-        radius: 6,
+        radius: 6.5,
         color: '#fff',
         weight: 2,
-        fillColor: '#f59e0b',
+        fillColor: '#facc15',
         fillOpacity: 1,
       }).addTo(map);
     } else {
       hoverMarkerRef.current.setLatLng([lat, lon]);
     }
-  }, [hoverPoint]);
+  }, [hoverIndex, coords]);
 
   const cycleLayer = () => {
     const order: TileLayerKey[] = ['cyclosm', 'osm', 'topo'];

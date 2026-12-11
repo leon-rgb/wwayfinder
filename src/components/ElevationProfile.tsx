@@ -1,26 +1,32 @@
 import React from 'react';
-import type { SurfaceBreakdown } from '../types';
+import type { SurfaceBreakdown, SurfaceCategory } from '../types';
 
 interface ElevationProfileProps {
   coords: [number, number, number][];
+  coordSurfaces: SurfaceCategory[];
   cumDistKm: number[];
   surfaces: SurfaceBreakdown;
-  onHoverPoint: (pt: [number, number] | null) => void;
+  hoverIndex: number | null;
+  onHoverIndex: (idx: number | null) => void;
 }
+
+const SURFACE_LABELS: Record<SurfaceCategory, { label: string; colorClass: string }> = {
+  asphalt: { label: 'Asphalt', colorClass: 'text-sky-300' },
+  paved: { label: 'Paved', colorClass: 'text-sky-300' },
+  gravel: { label: 'Gravel', colorClass: 'text-amber-300' },
+  unpaved: { label: 'Unpaved', colorClass: 'text-emerald-300' },
+  cobbles: { label: 'Cobbles', colorClass: 'text-rose-300' },
+  other: { label: 'Mixed / Road', colorClass: 'text-slate-300' },
+};
 
 export const ElevationProfile: React.FC<ElevationProfileProps> = ({
   coords,
+  coordSurfaces,
   cumDistKm,
   surfaces,
-  onHoverPoint,
+  hoverIndex,
+  onHoverIndex,
 }) => {
-  const [hoverInfo, setHoverInfo] = React.useState<{
-    x: number;
-    y: number;
-    km: number;
-    ele: number;
-  } | null>(null);
-
   if (coords.length < 2) return null;
 
   const W = 440;
@@ -43,14 +49,12 @@ export const ElevationProfile: React.FC<ElevationProfileProps> = ({
   const ey = (ele: number) => padT + (1 - (ele - minEle) / spanEle) * plotH;
 
   const step = Math.max(1, Math.floor(coords.length / 160));
-  const pts: { lon: number; lat: number; ele: number; km: number }[] = [];
+  const pts: { ele: number; km: number }[] = [];
   for (let i = 0; i < coords.length; i += step) {
-    pts.push({ lon: coords[i][0], lat: coords[i][1], ele: coords[i][2], km: cumDistKm[i] });
+    pts.push({ ele: coords[i][2], km: cumDistKm[i] });
   }
   const lastIdx = coords.length - 1;
   pts.push({
-    lon: coords[lastIdx][0],
-    lat: coords[lastIdx][1],
     ele: coords[lastIdx][2],
     km: cumDistKm[lastIdx],
   });
@@ -72,32 +76,42 @@ export const ElevationProfile: React.FC<ElevationProfileProps> = ({
   const handleMove = (clientX: number, rect: DOMRect) => {
     const svgX = ((clientX - rect.left) / rect.width) * W;
     const km = Math.max(0, Math.min(maxKm, ((svgX - padL) / plotW) * maxKm));
-    let best = pts[0];
+    let bestIdx = 0;
     let bestDiff = Infinity;
-    for (const p of pts) {
-      const d = Math.abs(p.km - km);
+    for (let i = 0; i < cumDistKm.length; i++) {
+      const d = Math.abs(cumDistKm[i] - km);
       if (d < bestDiff) {
         bestDiff = d;
-        best = p;
+        bestIdx = i;
       }
     }
-    setHoverInfo({ x: ex(best.km), y: ey(best.ele), km: best.km, ele: best.ele });
-    onHoverPoint([best.lon, best.lat]);
+    onHoverIndex(bestIdx);
   };
+
+  const activePoint =
+    hoverIndex !== null && coords[hoverIndex]
+      ? {
+          x: ex(cumDistKm[hoverIndex]),
+          y: ey(coords[hoverIndex][2]),
+          km: cumDistKm[hoverIndex],
+          ele: coords[hoverIndex][2],
+          surface: SURFACE_LABELS[coordSurfaces[hoverIndex] || 'other'],
+        }
+      : null;
 
   return (
     <div className="bg-slate-900/95 border-t border-slate-800 px-3 py-2.5 select-none">
       <div className="flex flex-col md:flex-row md:items-center gap-3">
-        {/* Compact, taller elevation chart so scrubbing doesn't require sweeping across full monitor */}
         <div className="w-full md:max-w-[460px] shrink-0">
           <div className="flex items-center justify-between text-xs mb-1">
             <span className="font-medium text-slate-200">Elevation Profile</span>
-            {hoverInfo ? (
-              <span className="font-mono text-amber-400 font-semibold">
-                {hoverInfo.km.toFixed(1)} km · {Math.round(hoverInfo.ele)} m
+            {activePoint ? (
+              <span className="font-mono text-amber-300 font-semibold">
+                {activePoint.km.toFixed(1)} km · {Math.round(activePoint.ele)} m ·{' '}
+                <span className={activePoint.surface.colorClass}>{activePoint.surface.label}</span>
               </span>
             ) : (
-              <span className="text-slate-400">Hover graph to inspect</span>
+              <span className="text-slate-400">Hover graph or route to inspect</span>
             )}
           </div>
 
@@ -109,10 +123,7 @@ export const ElevationProfile: React.FC<ElevationProfileProps> = ({
               if (e.touches[0])
                 handleMove(e.touches[0].clientX, e.currentTarget.getBoundingClientRect());
             }}
-            onMouseLeave={() => {
-              setHoverInfo(null);
-              onHoverPoint(null);
-            }}
+            onMouseLeave={() => onHoverIndex(null)}
           >
             <defs>
               <linearGradient id="velograd" x1="0" y1="0" x2="0" y2="1">
@@ -121,7 +132,6 @@ export const ElevationProfile: React.FC<ElevationProfileProps> = ({
               </linearGradient>
             </defs>
 
-            {/* Horizontal gridlines */}
             {[minEle, midEle, maxEle].map((lvl) => {
               const y = ey(lvl);
               return (
@@ -155,20 +165,20 @@ export const ElevationProfile: React.FC<ElevationProfileProps> = ({
               {maxKm.toFixed(1)} km
             </text>
 
-            {hoverInfo && (
+            {activePoint && (
               <>
                 <line
-                  x1={hoverInfo.x}
+                  x1={activePoint.x}
                   y1={padT}
-                  x2={hoverInfo.x}
+                  x2={activePoint.x}
                   y2={padT + plotH}
                   stroke="#facc15"
                   strokeWidth="1.5"
                   strokeDasharray="3,2"
                 />
                 <circle
-                  cx={hoverInfo.x}
-                  cy={hoverInfo.y}
+                  cx={activePoint.x}
+                  cy={activePoint.y}
                   r="4.5"
                   fill="#facc15"
                   stroke="#0f172a"
@@ -179,7 +189,6 @@ export const ElevationProfile: React.FC<ElevationProfileProps> = ({
           </svg>
         </div>
 
-        {/* Surface breakdown beside chart on desktop */}
         <div className="flex flex-wrap md:flex-col gap-2 text-xs text-slate-300">
           <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400 hidden md:block">
             Surface Breakdown

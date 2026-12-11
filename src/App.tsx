@@ -3,14 +3,17 @@ import {
   ArrowLeftRight,
   CloudRain,
   CloudSun,
+  Coffee,
   Compass,
   Download,
+  Droplets,
   Loader2,
   MapPin,
   Mountain,
   Navigation,
   Route as RouteIcon,
   Search,
+  ShoppingCart,
   Sparkles,
   Sun,
   Trash2,
@@ -29,23 +32,24 @@ import type {
 } from './types';
 import { reverseGeocode, searchAddress } from './services/geocoder';
 import { fetchWeather } from './services/weather';
-import { fetchNearbyPois } from './services/poi';
+import { fetchNearbyPois, findBestStopAlongRoute, type StopCategory } from './services/poi';
 import { generateSmartRoute, routeFromWaypoints } from './services/router';
 import { RouteMap } from './components/RouteMap';
 import { ElevationProfile } from './components/ElevationProfile';
 import { ExportModal } from './components/ExportModal';
 
-const DEFAULT_START: GeoPoint = {
-  lat: 48.861221,
-  lon: 9.185509,
-  label: 'Stuttgarter Str. 58, Kornwestheim',
+const FALLBACK_CENTER: GeoPoint = {
+  lat: 51.1657,
+  lon: 10.4515,
+  label: '',
 };
 
 export default function App() {
   // Form state
   const [mode, setMode] = useState<RouteMode>('roundtrip');
-  const [startQuery, setStartQuery] = useState(DEFAULT_START.label);
-  const [startPoint, setStartPoint] = useState<GeoPoint>(DEFAULT_START);
+  const [startQuery, setStartQuery] = useState('');
+  const [startPoint, setStartPoint] = useState<GeoPoint>(FALLBACK_CENTER);
+  const [hasStart, setHasStart] = useState(false);
   const [startResults, setStartResults] = useState<GeoPoint[]>([]);
 
   const [endQuery, setEndQuery] = useState('');
@@ -63,6 +67,8 @@ export default function App() {
   const [route, setRoute] = useState<GeneratedRoute | null>(null);
   const [pois, setPois] = useState<POI[]>([]);
   const [loading, setLoading] = useState(false);
+  const [stopLoading, setStopLoading] = useState<StopCategory | null>(null);
+  const [stopStatus, setStopStatus] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   // Map & UI state
@@ -71,8 +77,27 @@ export default function App() {
   const [showExport, setShowExport] = useState(false);
   const [mobileTab, setMobileTab] = useState<'plan' | 'waypoints' | 'map'>('plan');
 
-  // Fetch live weather whenever startPoint changes
+  // Auto-detect user's GPS location on first load
   useEffect(() => {
+    if (!navigator.geolocation) return;
+    navigator.geolocation.getCurrentPosition(
+      async (pos) => {
+        const { latitude, longitude } = pos.coords;
+        const label = await reverseGeocode(latitude, longitude);
+        setStartPoint({ lat: latitude, lon: longitude, label });
+        setStartQuery(label);
+        setHasStart(true);
+      },
+      () => {
+        // User denied or GPS unavailable; keep empty so they can search
+      },
+      { timeout: 8000 }
+    );
+  }, []);
+
+  // Fetch live weather whenever startPoint is set
+  useEffect(() => {
+    if (!hasStart) return;
     let active = true;
     fetchWeather(startPoint.lat, startPoint.lon)
       .then((w) => {
@@ -82,7 +107,7 @@ export default function App() {
     return () => {
       active = false;
     };
-  }, [startPoint]);
+  }, [startPoint, hasStart]);
 
   const handleSearchStart = async () => {
     const res = await searchAddress(startQuery);
@@ -90,6 +115,7 @@ export default function App() {
     if (res.length === 1) {
       setStartPoint(res[0]);
       setStartQuery(res[0].label);
+      setHasStart(true);
       setStartResults([]);
     }
   };
@@ -115,18 +141,25 @@ export default function App() {
         const label = await reverseGeocode(latitude, longitude);
         setStartPoint({ lat: latitude, lon: longitude, label });
         setStartQuery(label);
+        setHasStart(true);
+        setError(null);
       },
-      () => setError('Could not access GPS location.')
+      () => setError('Could not access GPS location. Please enter a starting address.')
     );
   };
 
   const handleGenerate = async () => {
+    if (!hasStart) {
+      setError('Please allow GPS or search and select a starting address first.');
+      return;
+    }
     if (mode === 'point_to_point' && !endPoint) {
       setError('Please search and select a destination first.');
       return;
     }
     setLoading(true);
     setError(null);
+    setStopStatus(null);
     try {
       const searchRadiusM =
         mode === 'roundtrip' ? Math.round((targetDistKm / 4) * 1000) : 12000;
@@ -263,6 +296,43 @@ export default function App() {
     if (!route) return;
     const reversed = [...route.waypoints].reverse();
     recalculate(reversed);
+  };
+
+  const handleAddStopAlongRoute = async (category: StopCategory) => {
+    if (!route || stopLoading) return;
+    setStopLoading(category);
+    setStopStatus(null);
+    setError(null);
+    try {
+      const found = await findBestStopAlongRoute(route.coords, route.waypoints, category);
+      if (!found) {
+        const label =
+          category === 'water'
+            ? 'water refill'
+            : category === 'supermarket'
+              ? 'supermarket'
+              : 'bakery / café';
+        setStopStatus(`No ${label} found within 2.5 km of this route.`);
+        return;
+      }
+      const wps = [...route.waypoints];
+      wps.splice(found.insertIndex, 0, {
+        id: `wp-stop-${found.poi.id}-${Date.now()}`,
+        lat: found.poi.lat,
+        lon: found.poi.lon,
+        label: found.poi.name,
+        isPoi: true,
+      });
+      setPois((prev) =>
+        prev.some((p) => p.id === found.poi.id) ? prev : [...prev, found.poi]
+      );
+      await recalculate(wps);
+      setStopStatus(`Added: ${found.poi.name} (~${found.detourKm} km detour)`);
+    } catch (e: any) {
+      setError(e?.message || 'Failed to find stop along route.');
+    } finally {
+      setStopLoading(null);
+    }
   };
 
   return (
@@ -580,14 +650,63 @@ export default function App() {
               )}
             </div>
 
-            {/* WAYPOINTS SECTION */}
+            {/* WAYPOINTS & QUICK STOPS SECTION */}
             {route && (
               <div
-                className={`pt-3 border-t border-slate-800 space-y-2 ${
+                className={`pt-3 border-t border-slate-800 space-y-2.5 ${
                   mobileTab === 'plan' ? 'hidden lg:block' : 'block'
                 }`}
               >
-                <div className="flex items-center justify-between">
+                <div className="space-y-1.5">
+                  <span className="text-xs font-semibold text-slate-200 block">
+                    Add Stop Along Route
+                  </span>
+                  <div className="grid grid-cols-3 gap-1.5">
+                    <button
+                      onClick={() => handleAddStopAlongRoute('water')}
+                      disabled={Boolean(stopLoading) || loading}
+                      className="flex items-center justify-center gap-1 py-1.5 px-2 rounded-lg text-[11px] font-medium bg-cyan-500/15 hover:bg-cyan-500/25 text-cyan-300 border border-cyan-500/30 disabled:opacity-50 transition"
+                    >
+                      {stopLoading === 'water' ? (
+                        <Loader2 className="w-3 h-3 animate-spin" />
+                      ) : (
+                        <Droplets className="w-3 h-3" />
+                      )}
+                      <span>Water</span>
+                    </button>
+                    <button
+                      onClick={() => handleAddStopAlongRoute('supermarket')}
+                      disabled={Boolean(stopLoading) || loading}
+                      className="flex items-center justify-center gap-1 py-1.5 px-2 rounded-lg text-[11px] font-medium bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 border border-emerald-500/30 disabled:opacity-50 transition"
+                    >
+                      {stopLoading === 'supermarket' ? (
+                        <Loader2 className="w-3 h-3 animate-spin" />
+                      ) : (
+                        <ShoppingCart className="w-3 h-3" />
+                      )}
+                      <span>Market</span>
+                    </button>
+                    <button
+                      onClick={() => handleAddStopAlongRoute('bakery')}
+                      disabled={Boolean(stopLoading) || loading}
+                      className="flex items-center justify-center gap-1 py-1.5 px-2 rounded-lg text-[11px] font-medium bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-500/30 disabled:opacity-50 transition"
+                    >
+                      {stopLoading === 'bakery' ? (
+                        <Loader2 className="w-3 h-3 animate-spin" />
+                      ) : (
+                        <Coffee className="w-3 h-3" />
+                      )}
+                      <span>Bakery</span>
+                    </button>
+                  </div>
+                  {stopStatus && (
+                    <p className="text-[11px] text-cyan-300 bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-1.5">
+                      {stopStatus}
+                    </p>
+                  )}
+                </div>
+
+                <div className="flex items-center justify-between pt-1">
                   <span className="text-xs font-semibold text-slate-200">
                     Waypoints ({route.waypoints.length})
                   </span>
@@ -651,14 +770,17 @@ export default function App() {
             <RouteMap
               coords={route?.coords || []}
               waypoints={
-                route?.waypoints || [
-                  {
-                    id: 'preview-start',
-                    lat: startPoint.lat,
-                    lon: startPoint.lon,
-                    label: startPoint.label,
-                  },
-                ]
+                route?.waypoints ||
+                (hasStart
+                  ? [
+                      {
+                        id: 'preview-start',
+                        lat: startPoint.lat,
+                        lon: startPoint.lon,
+                        label: startPoint.label,
+                      },
+                    ]
+                  : [])
               }
               pois={pois}
               hoverPoint={hoverPoint}
@@ -668,6 +790,48 @@ export default function App() {
               onMoveWaypoint={handleMoveWaypoint}
               onAddPoiWaypoint={handleAddPoiWaypoint}
             />
+
+            {/* Floating Quick-Stop Bar on Map when route is active */}
+            {route && (
+              <div className="absolute bottom-3 left-3 z-[400] flex flex-wrap gap-1.5">
+                <button
+                  onClick={() => handleAddStopAlongRoute('water')}
+                  disabled={Boolean(stopLoading) || loading}
+                  className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-slate-900/90 hover:bg-slate-800 text-cyan-300 border border-slate-700 shadow-lg disabled:opacity-50"
+                >
+                  {stopLoading === 'water' ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Droplets className="w-3.5 h-3.5" />
+                  )}
+                  <span>+ Water Refill</span>
+                </button>
+                <button
+                  onClick={() => handleAddStopAlongRoute('supermarket')}
+                  disabled={Boolean(stopLoading) || loading}
+                  className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-slate-900/90 hover:bg-slate-800 text-emerald-300 border border-slate-700 shadow-lg disabled:opacity-50"
+                >
+                  {stopLoading === 'supermarket' ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <ShoppingCart className="w-3.5 h-3.5" />
+                  )}
+                  <span>+ Supermarket</span>
+                </button>
+                <button
+                  onClick={() => handleAddStopAlongRoute('bakery')}
+                  disabled={Boolean(stopLoading) || loading}
+                  className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-slate-900/90 hover:bg-slate-800 text-amber-300 border border-slate-700 shadow-lg disabled:opacity-50"
+                >
+                  {stopLoading === 'bakery' ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Coffee className="w-3.5 h-3.5" />
+                  )}
+                  <span>+ Bakery / Café</span>
+                </button>
+              </div>
+            )}
           </div>
 
           {route && (

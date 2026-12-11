@@ -14,16 +14,21 @@ export const ElevationProfile: React.FC<ElevationProfileProps> = ({
   surfaces,
   onHoverPoint,
 }) => {
-  const [hoverInfo, setHoverInfo] = React.useState<{ x: number; y: number; km: number; ele: number } | null>(null);
+  const [hoverInfo, setHoverInfo] = React.useState<{
+    x: number;
+    y: number;
+    km: number;
+    ele: number;
+  } | null>(null);
 
   if (coords.length < 2) return null;
 
-  const W = 600;
-  const H = 96;
-  const padL = 34;
-  const padR = 10;
-  const padT = 10;
-  const padB = 18;
+  const W = 440;
+  const H = 128;
+  const padL = 38;
+  const padR = 12;
+  const padT = 12;
+  const padB = 20;
   const plotW = W - padL - padR;
   const plotH = H - padT - padB;
 
@@ -32,11 +37,11 @@ export const ElevationProfile: React.FC<ElevationProfileProps> = ({
   const minEle = Math.floor(Math.min(...eles) / 10) * 10 - 10;
   const maxEle = Math.ceil(Math.max(...eles) / 10) * 10 + 10;
   const spanEle = Math.max(maxEle - minEle, 20);
+  const midEle = Math.round((minEle + maxEle) / 2);
 
   const ex = (km: number) => padL + (km / maxKm) * plotW;
   const ey = (ele: number) => padT + (1 - (ele - minEle) / spanEle) * plotH;
 
-  // Downsample for fast SVG rendering
   const step = Math.max(1, Math.floor(coords.length / 160));
   const pts: { lon: number; lat: number; ele: number; km: number }[] = [];
   for (let i = 0; i < coords.length; i += step) {
@@ -81,85 +86,130 @@ export const ElevationProfile: React.FC<ElevationProfileProps> = ({
   };
 
   return (
-    <div className="bg-slate-900/95 border-t border-slate-800 px-3 py-2 select-none">
-      <div className="flex flex-wrap items-center justify-between gap-2 text-xs mb-1">
-        <div className="flex items-center gap-3 text-slate-400">
-          <span className="font-medium text-slate-200">Elevation</span>
-          {hoverInfo ? (
-            <span className="font-mono text-amber-400">
-              {hoverInfo.km.toFixed(1)} km · {Math.round(hoverInfo.ele)} m
-            </span>
-          ) : (
-            <span>Hover to inspect</span>
-          )}
+    <div className="bg-slate-900/95 border-t border-slate-800 px-3 py-2.5 select-none">
+      <div className="flex flex-col md:flex-row md:items-center gap-3">
+        {/* Compact, taller elevation chart so scrubbing doesn't require sweeping across full monitor */}
+        <div className="w-full md:max-w-[460px] shrink-0">
+          <div className="flex items-center justify-between text-xs mb-1">
+            <span className="font-medium text-slate-200">Elevation Profile</span>
+            {hoverInfo ? (
+              <span className="font-mono text-amber-400 font-semibold">
+                {hoverInfo.km.toFixed(1)} km · {Math.round(hoverInfo.ele)} m
+              </span>
+            ) : (
+              <span className="text-slate-400">Hover graph to inspect</span>
+            )}
+          </div>
+
+          <svg
+            viewBox={`0 0 ${W} ${H}`}
+            className="w-full h-28 sm:h-32 block cursor-crosshair bg-slate-950/60 rounded-lg border border-slate-800"
+            onMouseMove={(e) => handleMove(e.clientX, e.currentTarget.getBoundingClientRect())}
+            onTouchMove={(e) => {
+              if (e.touches[0])
+                handleMove(e.touches[0].clientX, e.currentTarget.getBoundingClientRect());
+            }}
+            onMouseLeave={() => {
+              setHoverInfo(null);
+              onHoverPoint(null);
+            }}
+          >
+            <defs>
+              <linearGradient id="velograd" x1="0" y1="0" x2="0" y2="1">
+                <stop offset="0%" stopColor="#db2777" stopOpacity="0.45" />
+                <stop offset="100%" stopColor="#db2777" stopOpacity="0.04" />
+              </linearGradient>
+            </defs>
+
+            {/* Horizontal gridlines */}
+            {[minEle, midEle, maxEle].map((lvl) => {
+              const y = ey(lvl);
+              return (
+                <g key={lvl}>
+                  <line
+                    x1={padL}
+                    y1={y}
+                    x2={W - padR}
+                    y2={y}
+                    stroke="#1e293b"
+                    strokeDasharray="3,3"
+                    strokeWidth="1"
+                  />
+                  <text x={padL - 5} y={y + 3} textAnchor="end" fill="#94a3b8" fontSize="10">
+                    {Math.round(lvl)}m
+                  </text>
+                </g>
+              );
+            })}
+
+            <path d={areaD} fill="url(#velograd)" />
+            <path d={lineD} fill="none" stroke="#f43f5e" strokeWidth="2.4" strokeLinejoin="round" />
+
+            <text x={padL} y={H - 4} fill="#64748b" fontSize="10">
+              0 km
+            </text>
+            <text x={padL + plotW / 2} y={H - 4} textAnchor="middle" fill="#64748b" fontSize="10">
+              {(maxKm / 2).toFixed(1)} km
+            </text>
+            <text x={W - padR} y={H - 4} textAnchor="end" fill="#64748b" fontSize="10">
+              {maxKm.toFixed(1)} km
+            </text>
+
+            {hoverInfo && (
+              <>
+                <line
+                  x1={hoverInfo.x}
+                  y1={padT}
+                  x2={hoverInfo.x}
+                  y2={padT + plotH}
+                  stroke="#facc15"
+                  strokeWidth="1.5"
+                  strokeDasharray="3,2"
+                />
+                <circle
+                  cx={hoverInfo.x}
+                  cy={hoverInfo.y}
+                  r="4.5"
+                  fill="#facc15"
+                  stroke="#0f172a"
+                  strokeWidth="1.5"
+                />
+              </>
+            )}
+          </svg>
         </div>
-        <div className="flex items-center gap-2 text-[11px] text-slate-400">
-          <span className="flex items-center gap-1">
-            <span className="w-2 h-2 rounded-full bg-sky-400" />
-            Asphalt {pct(surfaces.asphalt + surfaces.paved)}%
-          </span>
-          {pct(surfaces.gravel) > 0 && (
-            <span className="flex items-center gap-1">
-              <span className="w-2 h-2 rounded-full bg-amber-400" />
-              Gravel {pct(surfaces.gravel)}%
+
+        {/* Surface breakdown beside chart on desktop */}
+        <div className="flex flex-wrap md:flex-col gap-2 text-xs text-slate-300">
+          <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400 hidden md:block">
+            Surface Breakdown
+          </div>
+          <div className="flex flex-wrap gap-3 md:gap-2">
+            <span className="flex items-center gap-1.5">
+              <span className="w-2.5 h-2.5 rounded-full bg-sky-400" />
+              Asphalt {pct(surfaces.asphalt + surfaces.paved)}%
             </span>
-          )}
-          {pct(surfaces.cobbles) > 0 && (
-            <span className="flex items-center gap-1">
-              <span className="w-2 h-2 rounded-full bg-rose-400" />
-              Cobbles {pct(surfaces.cobbles)}%
-            </span>
-          )}
+            {pct(surfaces.gravel) > 0 && (
+              <span className="flex items-center gap-1.5">
+                <span className="w-2.5 h-2.5 rounded-full bg-amber-400" />
+                Gravel {pct(surfaces.gravel)}%
+              </span>
+            )}
+            {pct(surfaces.unpaved) > 0 && (
+              <span className="flex items-center gap-1.5">
+                <span className="w-2.5 h-2.5 rounded-full bg-emerald-400" />
+                Unpaved {pct(surfaces.unpaved)}%
+              </span>
+            )}
+            {pct(surfaces.cobbles) > 0 && (
+              <span className="flex items-center gap-1.5">
+                <span className="w-2.5 h-2.5 rounded-full bg-rose-400" />
+                Cobbles {pct(surfaces.cobbles)}%
+              </span>
+            )}
+          </div>
         </div>
       </div>
-
-      <svg
-        viewBox={`0 0 ${W} ${H}`}
-        className="w-full h-20 block cursor-crosshair"
-        onMouseMove={(e) => handleMove(e.clientX, e.currentTarget.getBoundingClientRect())}
-        onTouchMove={(e) => {
-          if (e.touches[0]) handleMove(e.touches[0].clientX, e.currentTarget.getBoundingClientRect());
-        }}
-        onMouseLeave={() => {
-          setHoverInfo(null);
-          onHoverPoint(null);
-        }}
-      >
-        <defs>
-          <linearGradient id="velograd" x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0%" stopColor="#38bdf8" stopOpacity="0.4" />
-            <stop offset="100%" stopColor="#38bdf8" stopOpacity="0.03" />
-          </linearGradient>
-        </defs>
-        <text x={padL - 4} y={padT + 8} textAnchor="end" fill="#94a3b8" fontSize="10">
-          {Math.round(maxEle)}m
-        </text>
-        <text x={padL - 4} y={padT + plotH} textAnchor="end" fill="#94a3b8" fontSize="10">
-          {Math.round(minEle)}m
-        </text>
-        <path d={areaD} fill="url(#velograd)" />
-        <path d={lineD} fill="none" stroke="#38bdf8" strokeWidth="2" />
-        <text x={padL} y={H - 3} fill="#64748b" fontSize="10">
-          0 km
-        </text>
-        <text x={W - padR} y={H - 3} textAnchor="end" fill="#64748b" fontSize="10">
-          {maxKm.toFixed(1)} km
-        </text>
-        {hoverInfo && (
-          <>
-            <line
-              x1={hoverInfo.x}
-              y1={padT}
-              x2={hoverInfo.x}
-              y2={padT + plotH}
-              stroke="#f59e0b"
-              strokeWidth="1.5"
-              strokeDasharray="3,2"
-            />
-            <circle cx={hoverInfo.x} cy={hoverInfo.y} r="4" fill="#f59e0b" stroke="#0f172a" strokeWidth="1.5" />
-          </>
-        )}
-      </svg>
     </div>
   );
 };

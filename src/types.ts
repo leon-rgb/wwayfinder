@@ -22,7 +22,7 @@ export interface POI {
   lat: number;
   lon: number;
   name: string;
-  category: 'viewpoint' | 'castle' | 'cafe' | 'peak';
+  category: 'viewpoint' | 'castle' | 'cafe' | 'peak' | 'water' | 'supermarket' | 'bakery';
 }
 
 export interface WeatherData {

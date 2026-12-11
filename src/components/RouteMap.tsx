@@ -127,21 +127,25 @@ export const RouteMap: React.FC<RouteMapProps> = ({
 
     if (coords.length > 1) {
       const latlngs: [number, number][] = coords.map(([lon, lat]) => [lat, lon]);
+      // Crisp white outer casing for maximum contrast against CyclOSM, OSM, and Topo maps
       L.polyline(latlngs, {
-        color: '#0f172a',
-        weight: 7,
-        opacity: 0.55,
+        color: '#ffffff',
+        weight: 8.5,
+        opacity: 0.92,
       }).addTo(layer);
 
+      // High-contrast vivid magenta/crimson route line
       const mainLine = L.polyline(latlngs, {
-        color: '#38bdf8',
-        weight: 4,
-        opacity: 0.95,
+        color: '#db2777',
+        weight: 4.5,
+        opacity: 1,
       }).addTo(layer);
 
       map.fitBounds(mainLine.getBounds(), { padding: [36, 36], maxZoom: 14 });
+    } else if (waypoints.length > 0) {
+      map.setView([waypoints[0].lat, waypoints[0].lon], 13);
     }
-  }, [coords]);
+  }, [coords, waypoints]);
 
   // Render draggable waypoints
   useEffect(() => {
@@ -183,11 +187,15 @@ export const RouteMap: React.FC<RouteMapProps> = ({
 
     pois.slice(0, 25).forEach((poi) => {
       const color =
-        poi.category === 'cafe'
-          ? '#f59e0b'
-          : poi.category === 'castle'
-            ? '#ec4899'
-            : '#a855f7';
+        poi.category === 'water'
+          ? '#06b6d4'
+          : poi.category === 'supermarket'
+            ? '#10b981'
+            : poi.category === 'cafe' || poi.category === 'bakery'
+              ? '#f59e0b'
+              : poi.category === 'castle'
+                ? '#ec4899'
+                : '#a855f7';
 
       const marker = L.circleMarker([poi.lat, poi.lon], {
         radius: 5,

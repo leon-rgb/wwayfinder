@@ -251,6 +251,37 @@ function pickBestPoiInSector(
   return best;
 }
 
+function bearingDeg(lat1: number, lon1: number, lat2: number, lon2: number): number {
+  const y = Math.sin(((lon2 - lon1) * Math.PI) / 180) * Math.cos((lat2 * Math.PI) / 180);
+  const x =
+    Math.cos((lat1 * Math.PI) / 180) * Math.sin((lat2 * Math.PI) / 180) -
+    Math.sin((lat1 * Math.PI) / 180) *
+      Math.cos((lat2 * Math.PI) / 180) *
+      Math.cos(((lon2 - lon1) * Math.PI) / 180);
+  return ((Math.atan2(y, x) * 180) / Math.PI + 360) % 360;
+}
+
+function findUturnSpikes(
+  coords: [number, number, number][],
+  cumDistKm: number[]
+): [number, number][] {
+  const spikes: [number, number][] = [];
+  for (let i = 0; i < coords.length - 6; i += 2) {
+    for (let j = i + 4; j < Math.min(coords.length, i + 45); j += 2) {
+      const pathDist = cumDistKm[j] - cumDistKm[i];
+      if (pathDist < 0.14 || pathDist > 1.8) continue;
+      const straight = haversineKm(coords[i][1], coords[i][0], coords[j][1], coords[j][0]);
+      if (straight < 0.045) {
+        const mid = Math.floor((i + j) / 2);
+        spikes.push([coords[mid][1], coords[mid][0]]);
+        i = j;
+        break;
+      }
+    }
+  }
+  return spikes;
+}
+
 export async function generateSmartRoute(
   config: RouteRequestConfig,
   weather: WeatherData | null,
@@ -275,13 +306,8 @@ export async function generateSmartRoute(
     );
   }
 
-  // Round-trip smart loop generation
-  // Estimate chord radius accounting for road tortuosity (~1.35x)
   let radiusKm = Math.max(2.0, config.targetDistKm / (2 * Math.PI * 1.35));
 
-  // Choose initial bearing based on weather:
-  // If windy, head into the wind first so return is a tailwind;
-  // If cold/damp, bias slightly east/south-east for sun-exposed open roads.
   let baseBearing = 65;
   if (config.weatherMode === 'windy' || (weather && weather.windKmh >= 15)) {
     baseBearing = weather ? weather.windDirDeg : 240;
@@ -291,12 +317,12 @@ export async function generateSmartRoute(
     baseBearing = Math.floor(Math.random() * 360);
   }
 
+  const excludedPoiIds = new Set<string>();
+
   const buildLoopWaypoints = (rad: number): Waypoint[] => {
     const bearings = [baseBearing, (baseBearing + 95) % 360, (baseBearing + 210) % 360];
-    const usedIds = new Set<string>();
-    const wps: Waypoint[] = [
-      { id: 'wp-start', lat: config.start.lat, lon: config.start.lon, label: config.start.label },
-    ];
+    const usedIds = new Set<string>(excludedPoiIds);
+    const viaWps: Waypoint[] = [];
 
     bearings.forEach((b, idx) => {
       const target = destinationPoint(config.start.lat, config.start.lon, b, rad);
@@ -312,7 +338,7 @@ export async function generateSmartRoute(
         );
         if (poi) {
           usedIds.add(poi.id);
-          wps.push({
+          viaWps.push({
             id: `wp-poi-${poi.id}`,
             lat: poi.lat,
             lon: poi.lon,
@@ -322,7 +348,7 @@ export async function generateSmartRoute(
           return;
         }
       }
-      wps.push({
+      viaWps.push({
         id: `wp-${idx + 1}`,
         lat: target.lat,
         lon: target.lon,
@@ -330,13 +356,23 @@ export async function generateSmartRoute(
       });
     });
 
-    wps.push({
-      id: 'wp-end',
-      lat: config.start.lat,
-      lon: config.start.lon,
-      label: `${config.start.label} (Finish)`,
+    // Sort intermediate waypoints monotonically around baseBearing so the loop never crosses itself
+    viaWps.sort((a, b) => {
+      const ba = (bearingDeg(config.start.lat, config.start.lon, a.lat, a.lon) - baseBearing + 360) % 360;
+      const bb = (bearingDeg(config.start.lat, config.start.lon, b.lat, b.lon) - baseBearing + 360) % 360;
+      return ba - bb;
     });
-    return wps;
+
+    return [
+      { id: 'wp-start', lat: config.start.lat, lon: config.start.lon, label: config.start.label },
+      ...viaWps,
+      {
+        id: 'wp-end',
+        lat: config.start.lat,
+        lon: config.start.lon,
+        label: `${config.start.label} (Finish)`,
+      },
+    ];
   };
 
   let waypoints = buildLoopWaypoints(radiusKm);
@@ -345,7 +381,7 @@ export async function generateSmartRoute(
     config.bikeType,
     isDampOrCold,
     pois,
-    `VeloRoute ${config.targetDistKm}km Loop`
+    `WWayfinder ${config.targetDistKm}km Loop`
   );
 
   // One-pass distance calibration if off by >18%
@@ -358,8 +394,31 @@ export async function generateSmartRoute(
       config.bikeType,
       isDampOrCold,
       pois,
-      `VeloRoute ${config.targetDistKm}km Loop`
+      `WWayfinder ${config.targetDistKm}km Loop`
     );
+  }
+
+  // Detect and eliminate any U-turn/dead-end spur caused by a POI
+  const spikes = findUturnSpikes(route.coords, route.cumDistKm);
+  if (spikes.length > 0 && waypoints.length > 3) {
+    const cleaned = waypoints.filter((wp, idx) => {
+      if (idx === 0 || idx === waypoints.length - 1) return true;
+      const nearSpike = spikes.some(([sLat, sLon]) => haversineKm(wp.lat, wp.lon, sLat, sLon) < 0.65);
+      if (nearSpike && wp.isPoi) {
+        excludedPoiIds.add(wp.id.replace('wp-poi-', ''));
+        return false;
+      }
+      return true;
+    });
+    if (cleaned.length !== waypoints.length && cleaned.length >= 3) {
+      route = await routeFromWaypoints(
+        cleaned,
+        config.bikeType,
+        isDampOrCold,
+        pois,
+        `WWayfinder ${config.targetDistKm}km Loop`
+      );
+    }
   }
 
   return route;

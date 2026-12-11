@@ -294,11 +294,11 @@ function findUturnSpikes(
 ): [number, number][] {
   const spikes: [number, number][] = [];
   for (let i = 0; i < coords.length - 6; i += 2) {
-    for (let j = i + 4; j < Math.min(coords.length, i + 95); j += 2) {
+    for (let j = i + 4; j < Math.min(coords.length, i + 220); j += 2) {
       const pathDist = cumDistKm[j] - cumDistKm[i];
-      if (pathDist < 0.14 || pathDist > 3.0) continue;
+      if (pathDist < 0.14 || pathDist > 10.0) continue;
       const straight = haversineKm(coords[i][1], coords[i][0], coords[j][1], coords[j][0]);
-      if (straight < 0.06) {
+      if (straight < 0.065) {
         const mid = Math.floor((i + j) / 2);
         spikes.push([coords[mid][1], coords[mid][0]]);
         i = j;
@@ -307,6 +307,24 @@ function findUturnSpikes(
     }
   }
   return spikes;
+}
+
+async function snapToThroughRoad(lat: number, lon: number): Promise<{ lat: number; lon: number }> {
+  const query = `[out:json][timeout:5];way["highway"~"^(secondary|tertiary|unclassified)$"](around:900,${lat.toFixed(5)},${lon.toFixed(5)});node(w);out qt 1;`;
+  try {
+    const res = await fetch('https://overpass-api.de/api/interpreter', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: `data=${encodeURIComponent(query)}`,
+    });
+    if (!res.ok) return { lat, lon };
+    const data = await res.json();
+    const el = data.elements?.[0];
+    if (el?.lat && el?.lon) return { lat: el.lat, lon: el.lon };
+  } catch {
+    // fallback to original coordinate
+  }
+  return { lat, lon };
 }
 
 export async function generateSmartRoute(
@@ -346,7 +364,7 @@ export async function generateSmartRoute(
 
   const excludedPoiIds = new Set<string>();
 
-  const buildLoopWaypoints = (rad: number): Waypoint[] => {
+  const buildLoopWaypoints = async (rad: number): Promise<Waypoint[]> => {
     const bearings = [
       baseBearing,
       (baseBearing + 85) % 360,
@@ -354,39 +372,40 @@ export async function generateSmartRoute(
       (baseBearing + 265) % 360,
     ];
     const usedIds = new Set<string>(excludedPoiIds);
-    const viaWps: Waypoint[] = [];
 
-    bearings.forEach((b, idx) => {
-      const target = destinationPoint(config.start.lat, config.start.lon, b, rad);
-      if (config.includePois && pois.length > 0) {
-        const poi = pickBestPoiInSector(
-          config.start.lat,
-          config.start.lon,
-          target.lat,
-          target.lon,
-          pois,
-          usedIds,
-          rad
-        );
-        if (poi) {
-          usedIds.add(poi.id);
-          viaWps.push({
-            id: `wp-poi-${poi.id}`,
-            lat: poi.lat,
-            lon: poi.lon,
-            label: poi.name,
-            isPoi: true,
-          });
-          return;
+    const viaWps = await Promise.all(
+      bearings.map(async (b, idx): Promise<Waypoint> => {
+        const target = destinationPoint(config.start.lat, config.start.lon, b, rad);
+        if (config.includePois && pois.length > 0) {
+          const poi = pickBestPoiInSector(
+            config.start.lat,
+            config.start.lon,
+            target.lat,
+            target.lon,
+            pois,
+            usedIds,
+            rad
+          );
+          if (poi) {
+            usedIds.add(poi.id);
+            return {
+              id: `wp-poi-${poi.id}`,
+              lat: poi.lat,
+              lon: poi.lon,
+              label: poi.name,
+              isPoi: true,
+            };
+          }
         }
-      }
-      viaWps.push({
-        id: `wp-${idx + 1}`,
-        lat: target.lat,
-        lon: target.lon,
-        label: `Via Point ${idx + 1}`,
-      });
-    });
+        const snapped = await snapToThroughRoad(target.lat, target.lon);
+        return {
+          id: `wp-${idx + 1}`,
+          lat: snapped.lat,
+          lon: snapped.lon,
+          label: `Via Point ${idx + 1}`,
+        };
+      })
+    );
 
     // Sort intermediate waypoints monotonically around baseBearing so the loop never crosses itself
     viaWps.sort((a, b) => {
@@ -407,7 +426,37 @@ export async function generateSmartRoute(
     ];
   };
 
-  let waypoints = buildLoopWaypoints(radiusKm);
+  const cleanSpikes = async (
+    wps: Waypoint[],
+    currentRoute: GeneratedRoute
+  ): Promise<{ waypoints: Waypoint[]; route: GeneratedRoute }> => {
+    const spikes = findUturnSpikes(currentRoute.coords, currentRoute.cumDistKm);
+    if (spikes.length === 0 || wps.length <= 4) {
+      return { waypoints: wps, route: currentRoute };
+    }
+    const cleaned = wps.filter((wp, idx) => {
+      if (idx === 0 || idx === wps.length - 1) return true;
+      const nearSpike = spikes.some(([sLat, sLon]) => haversineKm(wp.lat, wp.lon, sLat, sLon) < 0.75);
+      if (nearSpike) {
+        if (wp.isPoi) excludedPoiIds.add(wp.id.replace('wp-poi-', ''));
+        return false;
+      }
+      return true;
+    });
+    if (cleaned.length !== wps.length && cleaned.length >= 4) {
+      const rerouted = await routeFromWaypoints(
+        cleaned,
+        config.bikeType,
+        isDampOrCold,
+        pois,
+        `WWayfinder ${config.targetDistKm}km Loop`
+      );
+      return { waypoints: cleaned, route: rerouted };
+    }
+    return { waypoints: wps, route: currentRoute };
+  };
+
+  let waypoints = await buildLoopWaypoints(radiusKm);
   let route = await routeFromWaypoints(
     waypoints,
     config.bikeType,
@@ -415,37 +464,14 @@ export async function generateSmartRoute(
     pois,
     `WWayfinder ${config.targetDistKm}km Loop`
   );
+  ({ waypoints, route } = await cleanSpikes(waypoints, route));
 
-  // Detect and eliminate any U-turn/dead-end/dual-carriageway loop caused by a POI or geometric Via Point
-  const spikes = findUturnSpikes(route.coords, route.cumDistKm);
-  if (spikes.length > 0 && waypoints.length > 5) {
-    const cleaned = waypoints.filter((wp, idx) => {
-      if (idx === 0 || idx === waypoints.length - 1) return true;
-      const nearSpike = spikes.some(([sLat, sLon]) => haversineKm(wp.lat, wp.lon, sLat, sLon) < 0.45);
-      if (nearSpike) {
-        if (wp.isPoi) excludedPoiIds.add(wp.id.replace('wp-poi-', ''));
-        return false;
-      }
-      return true;
-    });
-    // Only apply cleanup if at least 3 intermediate via points remain so the loop doesn't collapse
-    if (cleaned.length !== waypoints.length && cleaned.length >= 5) {
-      waypoints = cleaned;
-      route = await routeFromWaypoints(
-        waypoints,
-        config.bikeType,
-        isDampOrCold,
-        pois,
-        `WWayfinder ${config.targetDistKm}km Loop`
-      );
-    }
-  }
-
-  // Distance calibration AFTER spike cleanup so the route always matches targetDistKm
-  const ratio = config.targetDistKm / Math.max(route.distKm, 1);
-  if (ratio < 0.82 || ratio > 1.18) {
-    radiusKm = Math.max(1.8, radiusKm * ratio);
-    waypoints = buildLoopWaypoints(radiusKm);
+  // Calibrate radius up to 2 passes so final route stays close to targetDistKm
+  for (let pass = 0; pass < 2; pass++) {
+    const ratio = config.targetDistKm / Math.max(route.distKm, 1);
+    if (ratio >= 0.85 && ratio <= 1.15) break;
+    radiusKm = Math.max(1.5, radiusKm * ratio);
+    waypoints = await buildLoopWaypoints(radiusKm);
     route = await routeFromWaypoints(
       waypoints,
       config.bikeType,
@@ -453,6 +479,7 @@ export async function generateSmartRoute(
       pois,
       `WWayfinder ${config.targetDistKm}km Loop`
     );
+    ({ waypoints, route } = await cleanSpikes(waypoints, route));
   }
 
   return route;

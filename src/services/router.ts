@@ -320,7 +320,12 @@ export async function generateSmartRoute(
   const excludedPoiIds = new Set<string>();
 
   const buildLoopWaypoints = (rad: number): Waypoint[] => {
-    const bearings = [baseBearing, (baseBearing + 95) % 360, (baseBearing + 210) % 360];
+    const bearings = [
+      baseBearing,
+      (baseBearing + 85) % 360,
+      (baseBearing + 175) % 360,
+      (baseBearing + 265) % 360,
+    ];
     const usedIds = new Set<string>(excludedPoiIds);
     const viaWps: Waypoint[] = [];
 
@@ -398,19 +403,19 @@ export async function generateSmartRoute(
     );
   }
 
-  // Detect and eliminate any U-turn/dead-end spur caused by a POI
+  // Detect and eliminate any U-turn/dead-end spur caused by a POI or geometric Via Point
   const spikes = findUturnSpikes(route.coords, route.cumDistKm);
-  if (spikes.length > 0 && waypoints.length > 3) {
+  if (spikes.length > 0 && waypoints.length > 4) {
     const cleaned = waypoints.filter((wp, idx) => {
       if (idx === 0 || idx === waypoints.length - 1) return true;
-      const nearSpike = spikes.some(([sLat, sLon]) => haversineKm(wp.lat, wp.lon, sLat, sLon) < 0.65);
-      if (nearSpike && wp.isPoi) {
-        excludedPoiIds.add(wp.id.replace('wp-poi-', ''));
+      const nearSpike = spikes.some(([sLat, sLon]) => haversineKm(wp.lat, wp.lon, sLat, sLon) < 0.75);
+      if (nearSpike) {
+        if (wp.isPoi) excludedPoiIds.add(wp.id.replace('wp-poi-', ''));
         return false;
       }
       return true;
     });
-    if (cleaned.length !== waypoints.length && cleaned.length >= 3) {
+    if (cleaned.length !== waypoints.length && cleaned.length >= 4) {
       route = await routeFromWaypoints(
         cleaned,
         config.bikeType,

@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
+import { Capacitor } from '@capacitor/core';
+import { Geolocation } from '@capacitor/geolocation';
 import {
   ArrowLeftRight,
   CloudRain,
@@ -50,6 +52,45 @@ const FALLBACK_CENTER: GeoPoint = {
   label: '',
 };
 
+async function getCurrentCoords(
+  requestPermission: boolean
+): Promise<{ latitude: number; longitude: number } | null> {
+  if (Capacitor.isNativePlatform()) {
+    try {
+      let perms = await Geolocation.checkPermissions();
+      const isGranted = (p: typeof perms) =>
+        p.location === 'granted' || p.coarseLocation === 'granted';
+      if (!isGranted(perms) && requestPermission) {
+        perms = await Geolocation.requestPermissions();
+      }
+      if (!isGranted(perms)) return null;
+      const pos = await Geolocation.getCurrentPosition({
+        enableHighAccuracy: true,
+        timeout: 10000,
+      });
+      return {
+        latitude: pos.coords.latitude,
+        longitude: pos.coords.longitude,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  if (!navigator.geolocation) return null;
+  return new Promise((resolve) => {
+    navigator.geolocation.getCurrentPosition(
+      (pos) =>
+        resolve({
+          latitude: pos.coords.latitude,
+          longitude: pos.coords.longitude,
+        }),
+      () => resolve(null),
+      { timeout: 8000 }
+    );
+  });
+}
+
 export default function App() {
   // Form state
   const [mode, setMode] = useState<RouteMode>('roundtrip');
@@ -91,20 +132,18 @@ export default function App() {
 
   // Auto-detect user's GPS location on first load
   useEffect(() => {
-    if (!navigator.geolocation) return;
-    navigator.geolocation.getCurrentPosition(
-      async (pos) => {
-        const { latitude, longitude } = pos.coords;
-        const label = await reverseGeocode(latitude, longitude);
-        setStartPoint({ lat: latitude, lon: longitude, label });
-        setStartQuery(label);
-        setHasStart(true);
-      },
-      () => {
-        // User denied or GPS unavailable; keep empty so they can search
-      },
-      { timeout: 8000 }
-    );
+    let active = true;
+    getCurrentCoords(true).then(async (coords) => {
+      if (!active || !coords) return;
+      const label = await reverseGeocode(coords.latitude, coords.longitude);
+      if (!active) return;
+      setStartPoint({ lat: coords.latitude, lon: coords.longitude, label });
+      setStartQuery(label);
+      setHasStart(true);
+    });
+    return () => {
+      active = false;
+    };
   }, []);
 
   // Fetch live weather whenever startPoint is set
@@ -142,22 +181,17 @@ export default function App() {
     }
   };
 
-  const handleUseGps = () => {
-    if (!navigator.geolocation) {
-      setError('Geolocation is not supported by this browser.');
+  const handleUseGps = async () => {
+    const coords = await getCurrentCoords(true);
+    if (!coords) {
+      setError('Could not access GPS location. Please enable location permissions or enter a starting address.');
       return;
     }
-    navigator.geolocation.getCurrentPosition(
-      async (pos) => {
-        const { latitude, longitude } = pos.coords;
-        const label = await reverseGeocode(latitude, longitude);
-        setStartPoint({ lat: latitude, lon: longitude, label });
-        setStartQuery(label);
-        setHasStart(true);
-        setError(null);
-      },
-      () => setError('Could not access GPS location. Please enter a starting address.')
-    );
+    const label = await reverseGeocode(coords.latitude, coords.longitude);
+    setStartPoint({ lat: coords.latitude, lon: coords.longitude, label });
+    setStartQuery(label);
+    setHasStart(true);
+    setError(null);
   };
 
   const handleGenerate = async () => {

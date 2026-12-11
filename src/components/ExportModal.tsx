@@ -1,4 +1,7 @@
 import React from 'react';
+import { Capacitor } from '@capacitor/core';
+import { Directory, Encoding, Filesystem } from '@capacitor/filesystem';
+import { Share } from '@capacitor/share';
 import { Download, ExternalLink, Share2, Smartphone, X } from 'lucide-react';
 import type { GeneratedRoute } from '../types';
 
@@ -10,7 +13,47 @@ interface ExportModalProps {
 export const ExportModal: React.FC<ExportModalProps> = ({ route, onClose }) => {
   const [shareMsg, setShareMsg] = React.useState<string | null>(null);
 
-  const downloadFile = (content: string, filename: string, mime: string) => {
+  const shareNativeFile = async (
+    content: string,
+    filename: string,
+    title: string,
+    text: string
+  ) => {
+    try {
+      const { uri } = await Filesystem.writeFile({
+        path: filename,
+        data: content,
+        directory: Directory.Cache,
+        encoding: Encoding.UTF8,
+      });
+      await Share.share({
+        title,
+        text,
+        files: [uri],
+        dialogTitle: title,
+      });
+      setShareMsg(`Shared ${filename} successfully!`);
+    } catch (e: any) {
+      const msg = String(e?.message || e || '').toLowerCase();
+      if (msg.includes('cancel') || msg.includes('abort')) {
+        setShareMsg('Share cancelled.');
+      } else {
+        setShareMsg('Could not open Android share sheet. Please try again.');
+      }
+    }
+  };
+
+  const downloadFile = async (content: string, filename: string, mime: string) => {
+    if (Capacitor.isNativePlatform()) {
+      await shareNativeFile(
+        content,
+        filename,
+        `WWayfinder ${filename}`,
+        `TourDeWW cycling route (${filename})`
+      );
+      return;
+    }
+
     const blob = new Blob([content], { type: mime });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -23,7 +66,18 @@ export const ExportModal: React.FC<ExportModalProps> = ({ route, onClose }) => {
   };
 
   const handleAndroidShare = async () => {
-    const file = new File([route.gpx], `wwayfinder-${route.distKm}km.gpx`, {
+    const filename = `wwayfinder-${route.distKm}km.gpx`;
+    if (Capacitor.isNativePlatform()) {
+      await shareNativeFile(
+        route.gpx,
+        filename,
+        `WWayfinder ${route.distKm} km`,
+        'TourDeWW cycling route GPX for iGPSPORT / Komoot / Strava'
+      );
+      return;
+    }
+
+    const file = new File([route.gpx], filename, {
       type: 'application/gpx+xml',
     });
     if (navigator.share && navigator.canShare?.({ files: [file] })) {
@@ -40,7 +94,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({ route, onClose }) => {
         }
       }
     } else {
-      downloadFile(route.gpx, `wwayfinder-${route.distKm}km.gpx`, 'application/gpx+xml');
+      await downloadFile(route.gpx, filename, 'application/gpx+xml');
       setShareMsg('Direct Android Share unavailable on this browser; downloaded GPX instead.');
     }
   };

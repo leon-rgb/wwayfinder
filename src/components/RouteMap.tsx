@@ -1,0 +1,279 @@
+import React, { useEffect, useRef, useState } from 'react';
+import L from 'leaflet';
+import type { POI, Waypoint } from '../types';
+import { Layers, Plus } from 'lucide-react';
+
+interface RouteMapProps {
+  coords: [number, number, number][];
+  waypoints: Waypoint[];
+  pois: POI[];
+  hoverPoint: [number, number] | null; // [lon, lat]
+  addMode: boolean;
+  onToggleAddMode: () => void;
+  onMapClickAdd: (lat: number, lon: number) => void;
+  onMoveWaypoint: (id: string, lat: number, lon: number) => void;
+  onAddPoiWaypoint: (poi: POI) => void;
+}
+
+type TileLayerKey = 'cyclosm' | 'osm' | 'topo';
+
+const TILE_LAYERS: Record<TileLayerKey, { name: string; url: string; attr: string }> = {
+  cyclosm: {
+    name: 'CyclOSM (Cycling)',
+    url: 'https://{s}.tile-cyclosm.openstreetmap.fr/cyclosm/{z}/{x}/{y}.png',
+    attr: '© OpenStreetMap, CyclOSM',
+  },
+  osm: {
+    name: 'OpenStreetMap',
+    url: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+    attr: '© OpenStreetMap contributors',
+  },
+  topo: {
+    name: 'OpenTopoMap',
+    url: 'https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png',
+    attr: '© OpenTopoMap, OSM',
+  },
+};
+
+export const RouteMap: React.FC<RouteMapProps> = ({
+  coords,
+  waypoints,
+  pois,
+  hoverPoint,
+  addMode,
+  onToggleAddMode,
+  onMapClickAdd,
+  onMoveWaypoint,
+  onAddPoiWaypoint,
+}) => {
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const mapRef = useRef<L.Map | null>(null);
+  const tileRef = useRef<L.TileLayer | null>(null);
+  const routeLayerRef = useRef<L.LayerGroup | null>(null);
+  const wpLayerRef = useRef<L.LayerGroup | null>(null);
+  const poiLayerRef = useRef<L.LayerGroup | null>(null);
+  const hoverMarkerRef = useRef<L.CircleMarker | null>(null);
+
+  const [layerKey, setLayerKey] = useState<TileLayerKey>('cyclosm');
+  const addModeRef = useRef(addMode);
+  addModeRef.current = addMode;
+  const onMapClickRef = useRef(onMapClickAdd);
+  onMapClickRef.current = onMapClickAdd;
+
+  // Init map once
+  useEffect(() => {
+    if (!containerRef.current || mapRef.current) return;
+
+    const map = L.map(containerRef.current, {
+      center: [48.8612, 9.1855],
+      zoom: 12,
+      zoomControl: false,
+    });
+
+    L.control.zoom({ position: 'topright' }).addTo(map);
+
+    const tile = L.tileLayer(TILE_LAYERS.cyclosm.url, {
+      attribution: TILE_LAYERS.cyclosm.attr,
+      maxZoom: 19,
+    }).addTo(map);
+
+    const routeLayer = L.layerGroup().addTo(map);
+    const poiLayer = L.layerGroup().addTo(map);
+    const wpLayer = L.layerGroup().addTo(map);
+
+    map.on('click', (e: L.LeafletMouseEvent) => {
+      if (addModeRef.current) {
+        onMapClickRef.current(e.latlng.lat, e.latlng.lng);
+      }
+    });
+
+    mapRef.current = map;
+    tileRef.current = tile;
+    routeLayerRef.current = routeLayer;
+    poiLayerRef.current = poiLayer;
+    wpLayerRef.current = wpLayer;
+
+    return () => {
+      map.remove();
+      mapRef.current = null;
+    };
+  }, []);
+
+  // Switch tile layer
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map) return;
+    if (tileRef.current) {
+      map.removeLayer(tileRef.current);
+    }
+    tileRef.current = L.tileLayer(TILE_LAYERS[layerKey].url, {
+      attribution: TILE_LAYERS[layerKey].attr,
+      maxZoom: 19,
+    }).addTo(map);
+  }, [layerKey]);
+
+  // Update cursor style when addMode changes
+  useEffect(() => {
+    if (!containerRef.current) return;
+    containerRef.current.style.cursor = addMode ? 'crosshair' : '';
+  }, [addMode]);
+
+  // Render route polyline
+  useEffect(() => {
+    const map = mapRef.current;
+    const layer = routeLayerRef.current;
+    if (!map || !layer) return;
+    layer.clearLayers();
+
+    if (coords.length > 1) {
+      const latlngs: [number, number][] = coords.map(([lon, lat]) => [lat, lon]);
+      L.polyline(latlngs, {
+        color: '#0f172a',
+        weight: 7,
+        opacity: 0.55,
+      }).addTo(layer);
+
+      const mainLine = L.polyline(latlngs, {
+        color: '#38bdf8',
+        weight: 4,
+        opacity: 0.95,
+      }).addTo(layer);
+
+      map.fitBounds(mainLine.getBounds(), { padding: [36, 36], maxZoom: 14 });
+    }
+  }, [coords]);
+
+  // Render draggable waypoints
+  useEffect(() => {
+    const layer = wpLayerRef.current;
+    if (!layer) return;
+    layer.clearLayers();
+
+    waypoints.forEach((wp, idx) => {
+      const isStart = idx === 0;
+      const isEnd = idx === waypoints.length - 1 && waypoints.length > 1;
+      const bg = isStart ? '#22c55e' : isEnd ? '#f97316' : wp.isPoi ? '#a855f7' : '#0ea5e9';
+      const labelText = isStart ? 'S' : isEnd ? 'E' : String(idx);
+
+      const icon = L.divIcon({
+        className: 'custom-wp-icon',
+        html: `<div style="width:26px;height:26px;border-radius:9999px;background:${bg};color:#fff;font-weight:700;font-size:12px;display:flex;align-items:center;justify-content:center;border:2px solid #fff;box-shadow:0 2px 6px rgba(0,0,0,0.45);cursor:grab;">${labelText}</div>`,
+        iconSize: [26, 26],
+        iconAnchor: [13, 13],
+      });
+
+      const marker = L.marker([wp.lat, wp.lon], {
+        icon,
+        draggable: true,
+      }).addTo(layer);
+
+      marker.bindTooltip(wp.label, { direction: 'top', offset: [0, -10] });
+      marker.on('dragend', () => {
+        const pos = marker.getLatLng();
+        onMoveWaypoint(wp.id, pos.lat, pos.lng);
+      });
+    });
+  }, [waypoints, onMoveWaypoint]);
+
+  // Render POIs
+  useEffect(() => {
+    const layer = poiLayerRef.current;
+    if (!layer) return;
+    layer.clearLayers();
+
+    pois.slice(0, 25).forEach((poi) => {
+      const color =
+        poi.category === 'cafe'
+          ? '#f59e0b'
+          : poi.category === 'castle'
+            ? '#ec4899'
+            : '#a855f7';
+
+      const marker = L.circleMarker([poi.lat, poi.lon], {
+        radius: 5,
+        color: '#fff',
+        weight: 1.5,
+        fillColor: color,
+        fillOpacity: 0.9,
+      }).addTo(layer);
+
+      marker.bindPopup(
+        `<div style="color:#0f172a;font-size:12px;min-width:130px;">
+          <div style="font-weight:700;margin-bottom:2px;">${poi.name}</div>
+          <div style="color:#64748b;text-transform:capitalize;margin-bottom:6px;">${poi.category}</div>
+          <button id="add-poi-${poi.id}" style="background:#0284c7;color:#fff;border:none;border-radius:4px;padding:4px 8px;font-size:11px;cursor:pointer;width:100%;">+ Add to Route</button>
+        </div>`
+      );
+
+      marker.on('popupopen', () => {
+        const btn = document.getElementById(`add-poi-${poi.id}`);
+        if (btn) {
+          btn.onclick = () => {
+            onAddPoiWaypoint(poi);
+            marker.closePopup();
+          };
+        }
+      });
+    });
+  }, [pois, onAddPoiWaypoint]);
+
+  // Hover point from elevation profile
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map) return;
+    if (!hoverPoint) {
+      if (hoverMarkerRef.current) {
+        map.removeLayer(hoverMarkerRef.current);
+        hoverMarkerRef.current = null;
+      }
+      return;
+    }
+    const [lon, lat] = hoverPoint;
+    if (!hoverMarkerRef.current) {
+      hoverMarkerRef.current = L.circleMarker([lat, lon], {
+        radius: 6,
+        color: '#fff',
+        weight: 2,
+        fillColor: '#f59e0b',
+        fillOpacity: 1,
+      }).addTo(map);
+    } else {
+      hoverMarkerRef.current.setLatLng([lat, lon]);
+    }
+  }, [hoverPoint]);
+
+  const cycleLayer = () => {
+    const order: TileLayerKey[] = ['cyclosm', 'osm', 'topo'];
+    setLayerKey(order[(order.indexOf(layerKey) + 1) % order.length]);
+  };
+
+  return (
+    <div className="relative w-full h-full">
+      <div ref={containerRef} className="w-full h-full z-0" />
+
+      {/* Map Floating Controls */}
+      <div className="absolute top-3 left-3 z-[400] flex flex-wrap gap-2">
+        <button
+          onClick={onToggleAddMode}
+          className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium shadow-lg border transition ${
+            addMode
+              ? 'bg-sky-500 text-slate-950 border-sky-400'
+              : 'bg-slate-900/90 text-slate-100 border-slate-700 hover:bg-slate-800'
+          }`}
+        >
+          <Plus className="w-3.5 h-3.5" />
+          {addMode ? 'Click map to add point (Active)' : 'Add Waypoint on Map'}
+        </button>
+
+        <button
+          onClick={cycleLayer}
+          className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-slate-900/90 text-slate-100 border border-slate-700 hover:bg-slate-800 shadow-lg"
+          title="Switch Map Layer"
+        >
+          <Layers className="w-3.5 h-3.5 text-sky-400" />
+          <span>{TILE_LAYERS[layerKey].name}</span>
+        </button>
+      </div>
+    </div>
+  );
+};

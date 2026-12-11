@@ -1,0 +1,720 @@
+import { useCallback, useEffect, useState } from 'react';
+import {
+  ArrowLeftRight,
+  CloudRain,
+  CloudSun,
+  Compass,
+  Download,
+  Loader2,
+  MapPin,
+  Mountain,
+  Navigation,
+  Route as RouteIcon,
+  Search,
+  Sparkles,
+  Sun,
+  Trash2,
+  Wind,
+} from 'lucide-react';
+import type {
+  BikeType,
+  ElevationPreference,
+  GeneratedRoute,
+  GeoPoint,
+  POI,
+  RouteMode,
+  Waypoint,
+  WeatherData,
+  WeatherMode,
+} from './types';
+import { reverseGeocode, searchAddress } from './services/geocoder';
+import { fetchWeather } from './services/weather';
+import { fetchNearbyPois } from './services/poi';
+import { generateSmartRoute, routeFromWaypoints } from './services/router';
+import { RouteMap } from './components/RouteMap';
+import { ElevationProfile } from './components/ElevationProfile';
+import { ExportModal } from './components/ExportModal';
+
+const DEFAULT_START: GeoPoint = {
+  lat: 48.861221,
+  lon: 9.185509,
+  label: 'Stuttgarter Str. 58, Kornwestheim',
+};
+
+export default function App() {
+  // Form state
+  const [mode, setMode] = useState<RouteMode>('roundtrip');
+  const [startQuery, setStartQuery] = useState(DEFAULT_START.label);
+  const [startPoint, setStartPoint] = useState<GeoPoint>(DEFAULT_START);
+  const [startResults, setStartResults] = useState<GeoPoint[]>([]);
+
+  const [endQuery, setEndQuery] = useState('');
+  const [endPoint, setEndPoint] = useState<GeoPoint | undefined>(undefined);
+  const [endResults, setEndResults] = useState<GeoPoint[]>([]);
+
+  const [targetDistKm, setTargetDistKm] = useState(35);
+  const [elevationPref, setElevationPref] = useState<ElevationPreference>('rolling');
+  const [bikeType, setBikeType] = useState<BikeType>('race');
+  const [weatherMode, setWeatherMode] = useState<WeatherMode>('auto');
+  const [includePois, setIncludePois] = useState(true);
+
+  // Live data & route state
+  const [weather, setWeather] = useState<WeatherData | null>(null);
+  const [route, setRoute] = useState<GeneratedRoute | null>(null);
+  const [pois, setPois] = useState<POI[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  // Map & UI state
+  const [addMode, setAddMode] = useState(false);
+  const [hoverPoint, setHoverPoint] = useState<[number, number] | null>(null);
+  const [showExport, setShowExport] = useState(false);
+  const [mobileTab, setMobileTab] = useState<'plan' | 'waypoints' | 'map'>('plan');
+
+  // Fetch live weather whenever startPoint changes
+  useEffect(() => {
+    let active = true;
+    fetchWeather(startPoint.lat, startPoint.lon)
+      .then((w) => {
+        if (active) setWeather(w);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [startPoint]);
+
+  const handleSearchStart = async () => {
+    const res = await searchAddress(startQuery);
+    setStartResults(res);
+    if (res.length === 1) {
+      setStartPoint(res[0]);
+      setStartQuery(res[0].label);
+      setStartResults([]);
+    }
+  };
+
+  const handleSearchEnd = async () => {
+    const res = await searchAddress(endQuery);
+    setEndResults(res);
+    if (res.length === 1) {
+      setEndPoint(res[0]);
+      setEndQuery(res[0].label);
+      setEndResults([]);
+    }
+  };
+
+  const handleUseGps = () => {
+    if (!navigator.geolocation) {
+      setError('Geolocation is not supported by this browser.');
+      return;
+    }
+    navigator.geolocation.getCurrentPosition(
+      async (pos) => {
+        const { latitude, longitude } = pos.coords;
+        const label = await reverseGeocode(latitude, longitude);
+        setStartPoint({ lat: latitude, lon: longitude, label });
+        setStartQuery(label);
+      },
+      () => setError('Could not access GPS location.')
+    );
+  };
+
+  const handleGenerate = async () => {
+    if (mode === 'point_to_point' && !endPoint) {
+      setError('Please search and select a destination first.');
+      return;
+    }
+    setLoading(true);
+    setError(null);
+    try {
+      const searchRadiusM =
+        mode === 'roundtrip' ? Math.round((targetDistKm / 4) * 1000) : 12000;
+      const nearby = includePois
+        ? await fetchNearbyPois(startPoint.lat, startPoint.lon, searchRadiusM)
+        : [];
+      setPois(nearby);
+
+      const generated = await generateSmartRoute(
+        {
+          mode,
+          start: startPoint,
+          end: endPoint,
+          targetDistKm,
+          elevationPref,
+          bikeType,
+          weatherMode,
+          includePois,
+        },
+        weather,
+        nearby
+      );
+      setRoute(generated);
+      setMobileTab('map');
+    } catch (e: any) {
+      setError(e?.message || 'Failed to generate route.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const recalculate = useCallback(
+    async (newWaypoints: Waypoint[]) => {
+      if (newWaypoints.length < 2) return;
+      setLoading(true);
+      setError(null);
+      try {
+        const isDampOrCold =
+          weatherMode === 'cold_damp' ||
+          weatherMode === 'rainy' ||
+          (weatherMode === 'auto' && Boolean(weather?.isDampOrCold));
+        const updated = await routeFromWaypoints(
+          newWaypoints,
+          bikeType,
+          isDampOrCold,
+          pois
+        );
+        setRoute(updated);
+      } catch (e: any) {
+        setError(e?.message || 'Failed to recalculate route.');
+      } finally {
+        setLoading(false);
+      }
+    },
+    [bikeType, weatherMode, weather, pois]
+  );
+
+  const handleMoveWaypoint = useCallback(
+    (id: string, lat: number, lon: number) => {
+      if (!route) return;
+      const updated = route.waypoints.map((w) =>
+        w.id === id ? { ...w, lat, lon } : w
+      );
+      recalculate(updated);
+    },
+    [route, recalculate]
+  );
+
+  const handleMapClickAdd = useCallback(
+    async (lat: number, lon: number) => {
+      setAddMode(false);
+      const label = await reverseGeocode(lat, lon);
+      const newWp: Waypoint = {
+        id: `wp-custom-${Date.now()}`,
+        lat,
+        lon,
+        label,
+      };
+      if (!route) {
+        const wps: Waypoint[] = [
+          { id: 'wp-start', lat: startPoint.lat, lon: startPoint.lon, label: startPoint.label },
+          newWp,
+        ];
+        if (mode === 'roundtrip') {
+          wps.push({
+            id: 'wp-end',
+            lat: startPoint.lat,
+            lon: startPoint.lon,
+            label: `${startPoint.label} (Finish)`,
+          });
+        }
+        recalculate(wps);
+      } else {
+        const wps = [...route.waypoints];
+        const insertAt = Math.max(1, wps.length - 1);
+        wps.splice(insertAt, 0, newWp);
+        recalculate(wps);
+      }
+    },
+    [route, startPoint, mode, recalculate]
+  );
+
+  const handleAddPoiWaypoint = useCallback(
+    (poi: POI) => {
+      const newWp: Waypoint = {
+        id: `wp-poi-${poi.id}-${Date.now()}`,
+        lat: poi.lat,
+        lon: poi.lon,
+        label: poi.name,
+        isPoi: true,
+      };
+      if (!route) {
+        recalculate([
+          { id: 'wp-start', lat: startPoint.lat, lon: startPoint.lon, label: startPoint.label },
+          newWp,
+          { id: 'wp-end', lat: startPoint.lat, lon: startPoint.lon, label: `${startPoint.label} (Finish)` },
+        ]);
+      } else {
+        const wps = [...route.waypoints];
+        wps.splice(Math.max(1, wps.length - 1), 0, newWp);
+        recalculate(wps);
+      }
+    },
+    [route, startPoint, recalculate]
+  );
+
+  const handleRemoveWaypoint = (id: string) => {
+    if (!route || route.waypoints.length <= 2) return;
+    const filtered = route.waypoints.filter((w) => w.id !== id);
+    recalculate(filtered);
+  };
+
+  const handleReverseRoute = () => {
+    if (!route) return;
+    const reversed = [...route.waypoints].reverse();
+    recalculate(reversed);
+  };
+
+  return (
+    <div className="h-screen w-screen flex flex-col bg-slate-950 text-slate-100 overflow-hidden">
+      {/* Top Bar */}
+      <header className="h-13 shrink-0 bg-slate-900/95 border-b border-slate-800 px-4 flex items-center justify-between gap-3">
+        <div className="flex items-center gap-2.5">
+          <img src="/icon.svg" alt="WWayfinder" className="w-8 h-8 rounded-lg shadow" />
+          <div>
+            <h1 className="text-sm font-bold tracking-tight leading-none flex items-center gap-1.5">
+              <span>WWayfinder</span>
+              <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-yellow-400/15 text-yellow-300 border border-yellow-400/30">
+                TourDeWW
+              </span>
+            </h1>
+            <p className="text-[11px] text-slate-400 leading-tight hidden sm:block">
+              Smart Route Planner &amp; Suggestor · PC &amp; Android
+            </p>
+          </div>
+        </div>
+
+        {/* Route Summary Pills */}
+        {route && (
+          <div className="flex items-center gap-2 text-xs font-mono">
+            <span className="px-2.5 py-1 rounded-lg bg-slate-800 border border-slate-700 text-sky-300 font-semibold">
+              {route.distKm} km
+            </span>
+            <span className="px-2.5 py-1 rounded-lg bg-slate-800 border border-slate-700 text-emerald-300">
+              ↑ {route.ascentM} m
+            </span>
+            <span className="hidden md:inline px-2.5 py-1 rounded-lg bg-slate-800 border border-slate-700 text-slate-300">
+              ~{Math.floor(route.estMinutes / 60)}h {route.estMinutes % 60}m
+            </span>
+          </div>
+        )}
+
+        <div className="flex items-center gap-2">
+          <button
+            disabled={!route}
+            onClick={() => setShowExport(true)}
+            className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-sky-500 hover:bg-sky-400 disabled:opacity-40 disabled:pointer-events-none text-slate-950 font-semibold text-xs transition"
+          >
+            <Download className="w-3.5 h-3.5" />
+            <span>Export</span>
+          </button>
+        </div>
+      </header>
+
+      {/* Main Content */}
+      <div className="flex-1 flex flex-col lg:flex-row min-h-0 relative">
+        {/* Left Sidebar (Desktop) / Tab Panel (Mobile) */}
+        <aside
+          className={`w-full lg:w-[390px] shrink-0 bg-slate-900 border-r border-slate-800 flex flex-col min-h-0 ${
+            mobileTab === 'map' ? 'hidden lg:flex' : 'flex flex-1 lg:flex-none'
+          }`}
+        >
+          {/* Desktop Sub-tabs or Mobile header */}
+          <div className="flex-1 overflow-y-auto p-4 space-y-4">
+            {/* PLAN SECTION */}
+            <div className={mobileTab === 'waypoints' ? 'hidden lg:block space-y-4' : 'space-y-4'}>
+              {/* Mode Toggle */}
+              <div className="grid grid-cols-2 gap-1.5 p-1 bg-slate-950 rounded-xl border border-slate-800">
+                <button
+                  onClick={() => setMode('roundtrip')}
+                  className={`py-1.5 rounded-lg text-xs font-medium transition ${
+                    mode === 'roundtrip'
+                      ? 'bg-sky-500 text-slate-950 font-semibold'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  Round-Trip Loop
+                </button>
+                <button
+                  onClick={() => setMode('point_to_point')}
+                  className={`py-1.5 rounded-lg text-xs font-medium transition ${
+                    mode === 'point_to_point'
+                      ? 'bg-sky-500 text-slate-950 font-semibold'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  Start → End
+                </button>
+              </div>
+
+              {/* Start Address */}
+              <div className="space-y-1.5">
+                <label className="text-xs font-medium text-slate-300 flex items-center justify-between">
+                  <span>Starting Point</span>
+                  <button
+                    onClick={handleUseGps}
+                    className="text-[11px] text-sky-400 hover:text-sky-300 flex items-center gap-1"
+                  >
+                    <Navigation className="w-3 h-3" /> Use GPS
+                  </button>
+                </label>
+                <div className="flex gap-1.5">
+                  <input
+                    value={startQuery}
+                    onChange={(e) => setStartQuery(e.target.value)}
+                    onKeyDown={(e) => e.key === 'Enter' && handleSearchStart()}
+                    placeholder="Address or city..."
+                    className="flex-1 bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-xs text-slate-100 focus:outline-none focus:border-sky-500"
+                  />
+                  <button
+                    onClick={handleSearchStart}
+                    className="px-2.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200"
+                    title="Search Address"
+                  >
+                    <Search className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+                {startResults.length > 0 && (
+                  <div className="bg-slate-950 border border-slate-700 rounded-lg divide-y divide-slate-800 max-h-36 overflow-y-auto">
+                    {startResults.map((r, i) => (
+                      <button
+                        key={i}
+                        onClick={() => {
+                          setStartPoint(r);
+                          setStartQuery(r.label);
+                          setStartResults([]);
+                        }}
+                        className="w-full text-left px-3 py-2 text-xs hover:bg-slate-800 text-slate-200"
+                      >
+                        {r.label}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* End Address (Point-to-Point) */}
+              {mode === 'point_to_point' && (
+                <div className="space-y-1.5">
+                  <label className="text-xs font-medium text-slate-300">Destination</label>
+                  <div className="flex gap-1.5">
+                    <input
+                      value={endQuery}
+                      onChange={(e) => setEndQuery(e.target.value)}
+                      onKeyDown={(e) => e.key === 'Enter' && handleSearchEnd()}
+                      placeholder="Destination address..."
+                      className="flex-1 bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-xs text-slate-100 focus:outline-none focus:border-sky-500"
+                    />
+                    <button
+                      onClick={handleSearchEnd}
+                      className="px-2.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200"
+                    >
+                      <Search className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                  {endResults.length > 0 && (
+                    <div className="bg-slate-950 border border-slate-700 rounded-lg divide-y divide-slate-800 max-h-36 overflow-y-auto">
+                      {endResults.map((r, i) => (
+                        <button
+                          key={i}
+                          onClick={() => {
+                            setEndPoint(r);
+                            setEndQuery(r.label);
+                            setEndResults([]);
+                          }}
+                          className="w-full text-left px-3 py-2 text-xs hover:bg-slate-800 text-slate-200"
+                        >
+                          {r.label}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Distance Slider */}
+              {mode === 'roundtrip' && (
+                <div className="space-y-1.5">
+                  <div className="flex justify-between text-xs">
+                    <span className="text-slate-300 font-medium">Target Distance</span>
+                    <span className="font-mono text-sky-400 font-semibold">{targetDistKm} km</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={15}
+                    max={120}
+                    step={5}
+                    value={targetDistKm}
+                    onChange={(e) => setTargetDistKm(Number(e.target.value))}
+                    className="w-full accent-sky-500"
+                  />
+                </div>
+              )}
+
+              {/* Path / Bike Type */}
+              <div className="space-y-1.5">
+                <label className="text-xs font-medium text-slate-300">Bike & Surface Type</label>
+                <div className="grid grid-cols-2 gap-1.5">
+                  {(
+                    [
+                      { id: 'race', label: 'Race (Fast Asphalt)' },
+                      { id: 'asphalt_tour', label: 'Asphalt (Low Traffic)' },
+                      { id: 'gravel', label: 'Gravel / All-Road' },
+                      { id: 'mtb', label: 'MTB / Trail' },
+                    ] as { id: BikeType; label: string }[]
+                  ).map((b) => (
+                    <button
+                      key={b.id}
+                      onClick={() => setBikeType(b.id)}
+                      className={`py-2 px-2.5 rounded-lg text-xs border text-left transition ${
+                        bikeType === b.id
+                          ? 'bg-sky-500/15 border-sky-400 text-sky-300 font-semibold'
+                          : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      {b.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Elevation Preference */}
+              <div className="space-y-1.5">
+                <label className="text-xs font-medium text-slate-300 flex items-center gap-1.5">
+                  <Mountain className="w-3.5 h-3.5 text-slate-400" />
+                  Elevation Profile
+                </label>
+                <div className="grid grid-cols-3 gap-1.5">
+                  {(['flat', 'rolling', 'hilly'] as ElevationPreference[]).map((ev) => (
+                    <button
+                      key={ev}
+                      onClick={() => setElevationPref(ev)}
+                      className={`py-1.5 rounded-lg text-xs capitalize border transition ${
+                        elevationPref === ev
+                          ? 'bg-sky-500/15 border-sky-400 text-sky-300 font-semibold'
+                          : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      {ev}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Weather Condition & Live Card */}
+              <div className="space-y-2">
+                <label className="text-xs font-medium text-slate-300">Weather & Road Conditions</label>
+                <div className="grid grid-cols-5 gap-1">
+                  {(
+                    [
+                      { id: 'auto', label: 'Auto', icon: Sparkles },
+                      { id: 'sunny_dry', label: 'Dry', icon: Sun },
+                      { id: 'cold_damp', label: 'Damp', icon: CloudSun },
+                      { id: 'windy', label: 'Wind', icon: Wind },
+                      { id: 'rainy', label: 'Rain', icon: CloudRain },
+                    ] as { id: WeatherMode; label: string; icon: any }[]
+                  ).map((w) => {
+                    const Icon = w.icon;
+                    return (
+                      <button
+                        key={w.id}
+                        onClick={() => setWeatherMode(w.id)}
+                        className={`py-1.5 px-1 rounded-lg text-[11px] border flex flex-col items-center gap-0.5 transition ${
+                          weatherMode === w.id
+                            ? 'bg-sky-500/15 border-sky-400 text-sky-300 font-semibold'
+                            : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-slate-200'
+                        }`}
+                      >
+                        <Icon className="w-3.5 h-3.5" />
+                        <span>{w.label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {weather && (
+                  <div className="bg-slate-950/80 border border-slate-800 rounded-xl p-2.5 text-xs space-y-1">
+                    <div className="font-medium text-slate-200">{weather.summary}</div>
+                    <div className="text-[11px] text-slate-400 leading-relaxed">{weather.advice}</div>
+                  </div>
+                )}
+              </div>
+
+              {/* POI Toggle */}
+              <label className="flex items-center justify-between bg-slate-950/70 border border-slate-800 rounded-xl px-3 py-2 cursor-pointer">
+                <span className="text-xs text-slate-300 flex items-center gap-1.5">
+                  <Compass className="w-3.5 h-3.5 text-purple-400" />
+                  Route via Popular POIs & Highlights
+                </span>
+                <input
+                  type="checkbox"
+                  checked={includePois}
+                  onChange={(e) => setIncludePois(e.target.checked)}
+                  className="accent-sky-500 w-4 h-4"
+                />
+              </label>
+
+              {/* Generate Button */}
+              <button
+                onClick={handleGenerate}
+                disabled={loading}
+                className="w-full py-2.5 px-4 rounded-xl bg-sky-500 hover:bg-sky-400 disabled:opacity-60 text-slate-950 font-bold text-sm flex items-center justify-center gap-2 shadow-lg shadow-sky-500/20 transition"
+              >
+                {loading ? (
+                  <>
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                    Generating Route...
+                  </>
+                ) : (
+                  <>
+                    <RouteIcon className="w-4 h-4" />
+                    Generate Ideal Route
+                  </>
+                )}
+              </button>
+
+              {error && (
+                <div className="p-2.5 rounded-xl bg-rose-500/15 border border-rose-500/40 text-xs text-rose-300">
+                  {error}
+                </div>
+              )}
+            </div>
+
+            {/* WAYPOINTS SECTION */}
+            {route && (
+              <div
+                className={`pt-3 border-t border-slate-800 space-y-2 ${
+                  mobileTab === 'plan' ? 'hidden lg:block' : 'block'
+                }`}
+              >
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-semibold text-slate-200">
+                    Waypoints ({route.waypoints.length})
+                  </span>
+                  <button
+                    onClick={handleReverseRoute}
+                    className="text-[11px] text-sky-400 hover:text-sky-300 flex items-center gap-1"
+                  >
+                    <ArrowLeftRight className="w-3 h-3" /> Reverse
+                  </button>
+                </div>
+
+                <div className="space-y-1.5">
+                  {route.waypoints.map((wp, idx) => (
+                    <div
+                      key={wp.id}
+                      className="flex items-center justify-between gap-2 bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-1.5 text-xs"
+                    >
+                      <div className="flex items-center gap-2 min-w-0">
+                        <span
+                          className={`w-5 h-5 rounded-full shrink-0 flex items-center justify-center text-[10px] font-bold text-white ${
+                            idx === 0
+                              ? 'bg-emerald-500'
+                              : idx === route.waypoints.length - 1
+                                ? 'bg-orange-500'
+                                : wp.isPoi
+                                  ? 'bg-purple-500'
+                                  : 'bg-sky-500'
+                          }`}
+                        >
+                          {idx === 0 ? 'S' : idx === route.waypoints.length - 1 ? 'E' : idx}
+                        </span>
+                        <span className="truncate text-slate-200">{wp.label}</span>
+                      </div>
+                      {route.waypoints.length > 2 && (
+                        <button
+                          onClick={() => handleRemoveWaypoint(wp.id)}
+                          className="p-1 text-slate-500 hover:text-rose-400 shrink-0"
+                          title="Remove waypoint & recalculate"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                </div>
+                <p className="text-[11px] text-slate-500">
+                  Tip: Drag markers on the map or click &ldquo;Add Waypoint on Map&rdquo; to reshape the route.
+                </p>
+              </div>
+            )}
+          </div>
+        </aside>
+
+        {/* Right Map + Elevation Area */}
+        <main
+          className={`flex-1 flex flex-col min-h-0 ${
+            mobileTab === 'map' ? 'flex' : 'hidden lg:flex'
+          }`}
+        >
+          <div className="flex-1 min-h-0 relative">
+            <RouteMap
+              coords={route?.coords || []}
+              waypoints={
+                route?.waypoints || [
+                  {
+                    id: 'preview-start',
+                    lat: startPoint.lat,
+                    lon: startPoint.lon,
+                    label: startPoint.label,
+                  },
+                ]
+              }
+              pois={pois}
+              hoverPoint={hoverPoint}
+              addMode={addMode}
+              onToggleAddMode={() => setAddMode((v) => !v)}
+              onMapClickAdd={handleMapClickAdd}
+              onMoveWaypoint={handleMoveWaypoint}
+              onAddPoiWaypoint={handleAddPoiWaypoint}
+            />
+          </div>
+
+          {route && (
+            <ElevationProfile
+              coords={route.coords}
+              cumDistKm={route.cumDistKm}
+              surfaces={route.surfaces}
+              onHoverPoint={setHoverPoint}
+            />
+          )}
+        </main>
+      </div>
+
+      {/* Mobile Bottom Navigation Bar (Android PWA friendly) */}
+      <nav className="lg:hidden h-13 shrink-0 bg-slate-900 border-t border-slate-800 grid grid-cols-3 text-xs">
+        <button
+          onClick={() => setMobileTab('plan')}
+          className={`flex flex-col items-center justify-center gap-0.5 ${
+            mobileTab === 'plan' ? 'text-sky-400 font-semibold' : 'text-slate-400'
+          }`}
+        >
+          <RouteIcon className="w-4 h-4" />
+          <span>Plan</span>
+        </button>
+        <button
+          onClick={() => setMobileTab('map')}
+          className={`flex flex-col items-center justify-center gap-0.5 ${
+            mobileTab === 'map' ? 'text-sky-400 font-semibold' : 'text-slate-400'
+          }`}
+        >
+          <MapPin className="w-4 h-4" />
+          <span>Map</span>
+        </button>
+        <button
+          onClick={() => setMobileTab('waypoints')}
+          className={`flex flex-col items-center justify-center gap-0.5 ${
+            mobileTab === 'waypoints' ? 'text-sky-400 font-semibold' : 'text-slate-400'
+          }`}
+        >
+          <Compass className="w-4 h-4" />
+          <span>Waypoints {route ? `(${route.waypoints.length})` : ''}</span>
+        </button>
+      </nav>
+
+      {showExport && route && (
+        <ExportModal route={route} onClose={() => setShowExport(false)} />
+      )}
+    </div>
+  );
+}

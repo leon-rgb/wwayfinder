@@ -1,0 +1,51 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0f172a"/>
+      <stop offset="100%" stop-color="#020617"/>
+    </linearGradient>
+    <linearGradient id="road" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="50%" stop-color="#facc15"/>
+      <stop offset="100%" stop-color="#fb923c"/>
+    </linearGradient>
+  </defs>
+
+  <!-- App badge -->
+  <rect width="128" height="128" rx="28" fill="url(#bg)"/>
+
+  <!-- Subtle WorldWide globe meridians -->
+  <circle cx="64" cy="64" r="44" fill="none" stroke="#1e293b" stroke-width="2.5"/>
+  <ellipse cx="64" cy="64" rx="22" ry="44" fill="none" stroke="#1e293b" stroke-width="2"/>
+  <path d="M22 52 Q64 44 106 52" fill="none" stroke="#1e293b" stroke-width="2"/>
+  <path d="M22 76 Q64 84 106 76" fill="none" stroke="#1e293b" stroke-width="2"/>
+
+  <!-- Subtle alpine / Tour mountain silhouette -->
+  <path d="M18 88 L42 52 L64 74 L86 44 L110 88 Z" fill="#1e293b" opacity="0.55"/>
+
+  <!-- Winding cycling route (double-valley wave echoing WW purely as a road) -->
+  <path
+    d="M20 46 C28 84, 38 86, 46 58 C52 38, 60 38, 64 60 C70 86, 80 86, 88 54 C94 34, 102 38, 108 42"
+    fill="none"
+    stroke="#020617"
+    stroke-width="12"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+    opacity="0.7"
+  />
+  <path
+    d="M20 46 C28 84, 38 86, 46 58 C52 38, 60 38, 64 60 C70 86, 80 86, 88 54 C94 34, 102 38, 108 42"
+    fill="none"
+    stroke="url(#road)"
+    stroke-width="7.5"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+
+  <!-- Start dot (emerald) -->
+  <circle cx="20" cy="46" r="7" fill="#22c55e" stroke="#0f172a" stroke-width="2.5"/>
+
+  <!-- Destination compass/Tour-yellow marker -->
+  <circle cx="108" cy="42" r="8" fill="#facc15" stroke="#0f172a" stroke-width="2.5"/>
+  <circle cx="108" cy="42" r="2.5" fill="#0f172a"/>
+</svg>

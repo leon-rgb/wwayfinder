@@ -1,0 +1,72 @@
+export type BikeType = 'race' | 'asphalt_tour' | 'gravel' | 'mtb';
+export type ElevationPreference = 'flat' | 'rolling' | 'hilly';
+export type WeatherMode = 'auto' | 'sunny_dry' | 'cold_damp' | 'windy' | 'rainy';
+export type RouteMode = 'roundtrip' | 'point_to_point';
+
+export interface GeoPoint {
+  lat: number;
+  lon: number;
+  label: string;
+}
+
+export interface Waypoint {
+  id: string;
+  lat: number;
+  lon: number;
+  label: string;
+  isPoi?: boolean;
+}
+
+export interface POI {
+  id: string;
+  lat: number;
+  lon: number;
+  name: string;
+  category: 'viewpoint' | 'castle' | 'cafe' | 'peak';
+}
+
+export interface WeatherData {
+  tempC: number;
+  windKmh: number;
+  windDirDeg: number;
+  precipMm: number;
+  recentRainMm: number;
+  weatherCode: number;
+  summary: string;
+  advice: string;
+  isDampOrCold: boolean;
+}
+
+export interface SurfaceBreakdown {
+  asphalt: number;
+  paved: number;
+  gravel: number;
+  unpaved: number;
+  cobbles: number;
+  other: number;
+}
+
+export interface GeneratedRoute {
+  coords: [number, number, number][]; // [lon, lat, ele]
+  cumDistKm: number[];
+  distKm: number;
+  ascentM: number;
+  descentM: number;
+  estMinutes: number;
+  surfaces: SurfaceBreakdown;
+  gpx: string;
+  tcx: string;
+  waypoints: Waypoint[];
+  poisNearby: POI[];
+}
+
+export interface RouteRequestConfig {
+  mode: RouteMode;
+  start: GeoPoint;
+  end?: GeoPoint;
+  targetDistKm: number;
+  elevationPref: ElevationPreference;
+  bikeType: BikeType;
+  weatherMode: WeatherMode;
+  includePois: boolean;
+}

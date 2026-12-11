@@ -1,0 +1,18 @@
+{
+  "name": "WWayfinder — TourDeWW Route Planner",
+  "short_name": "WWayfinder",
+  "description": "Weather-aware cycling route planner & suggestor for TourDeWW with POI discovery, live waypoint editing, and GPX/TCX export for iGPSPORT, Strava & Komoot.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#020617",
+  "theme_color": "#0f172a",
+  "orientation": "any",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

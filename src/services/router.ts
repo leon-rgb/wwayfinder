@@ -1,0 +1,366 @@
+import type {
+  BikeType,
+  GeneratedRoute,
+  POI,
+  RouteRequestConfig,
+  SurfaceBreakdown,
+  Waypoint,
+  WeatherData,
+} from '../types';
+
+function haversineKm(lat1: number, lon1: number, lat2: number, lon2: number): number {
+  const R = 6371.0;
+  const dLat = ((lat2 - lat1) * Math.PI) / 180;
+  const dLon = ((lon2 - lon1) * Math.PI) / 180;
+  const a =
+    Math.sin(dLat / 2) ** 2 +
+    Math.cos((lat1 * Math.PI) / 180) *
+      Math.cos((lat2 * Math.PI) / 180) *
+      Math.sin(dLon / 2) ** 2;
+  return R * 2 * Math.asin(Math.sqrt(a));
+}
+
+function destinationPoint(
+  lat: number,
+  lon: number,
+  bearingDeg: number,
+  distKm: number
+): { lat: number; lon: number } {
+  const R = 6371.0;
+  const brng = (bearingDeg * Math.PI) / 180;
+  const lat1 = (lat * Math.PI) / 180;
+  const lon1 = (lon * Math.PI) / 180;
+  const dR = distKm / R;
+
+  const lat2 = Math.asin(
+    Math.sin(lat1) * Math.cos(dR) + Math.cos(lat1) * Math.sin(dR) * Math.cos(brng)
+  );
+  const lon2 =
+    lon1 +
+    Math.atan2(
+      Math.sin(brng) * Math.sin(dR) * Math.cos(lat1),
+      Math.cos(dR) - Math.sin(lat1) * Math.sin(lat2)
+    );
+
+  return {
+    lat: (lat2 * 180) / Math.PI,
+    lon: (lon2 * 180) / Math.PI,
+  };
+}
+
+export function selectBrouterProfile(
+  bikeType: BikeType,
+  isDampOrCold: boolean
+): string {
+  switch (bikeType) {
+    case 'race':
+      return isDampOrCold ? 'fastbike' : 'fastbike-lowtraffic';
+    case 'asphalt_tour':
+      return 'fastbike-lowtraffic';
+    case 'gravel':
+      return 'trekking';
+    case 'mtb':
+      return 'mtb-zossebart';
+    default:
+      return 'fastbike-lowtraffic';
+  }
+}
+
+function parseSurfaces(messages: any[]): SurfaceBreakdown {
+  const result: SurfaceBreakdown = {
+    asphalt: 0,
+    paved: 0,
+    gravel: 0,
+    unpaved: 0,
+    cobbles: 0,
+    other: 0,
+  };
+  if (!Array.isArray(messages) || messages.length < 2) return result;
+  const header: string[] = messages[0];
+  const idxTags = header.indexOf('WayTags');
+  const idxDist = header.indexOf('Distance');
+  if (idxTags === -1 || idxDist === -1) return result;
+
+  for (let i = 1; i < messages.length; i++) {
+    const row = messages[i];
+    const dist = Number(row[idxDist]) || 0;
+    const tagStr: string = row[idxTags] || '';
+    const match = tagStr.match(/surface=([^\s]+)/);
+    const s = match ? match[1] : 'unknown';
+
+    if (s === 'asphalt') result.asphalt += dist;
+    else if (s === 'paved' || s === 'concrete' || s === 'paving_stones') result.paved += dist;
+    else if (s === 'gravel' || s === 'fine_gravel' || s === 'compacted') result.gravel += dist;
+    else if (s === 'dirt' || s === 'ground' || s === 'grass' || s === 'mud' || s === 'unpaved')
+      result.unpaved += dist;
+    else if (s === 'sett' || s === 'cobblestone') result.cobbles += dist;
+    else result.other += dist;
+  }
+  return result;
+}
+
+export function buildGpx(coords: [number, number, number][], name: string): string {
+  const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  const trkpts = coords
+    .map(
+      ([lon, lat, ele]) =>
+        `      <trkpt lat="${lat.toFixed(6)}" lon="${lon.toFixed(6)}"><ele>${ele.toFixed(1)}</ele></trkpt>`
+    )
+    .join('\n');
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<gpx version="1.1" creator="WWayfinder Planner" xmlns="http://www.topografix.com/GPX/1/1">
+  <metadata>
+    <name>${esc(name)}</name>
+    <time>${new Date().toISOString()}</time>
+  </metadata>
+  <trk>
+    <name>${esc(name)}</name>
+    <trkseg>
+${trkpts}
+    </trkseg>
+  </trk>
+</gpx>`;
+}
+
+export function buildTcx(
+  coords: [number, number, number][],
+  cumDistKm: number[],
+  name: string
+): string {
+  const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  const startIso = new Date().toISOString();
+  const pts = coords
+    .map(([lon, lat, ele], idx) => {
+      const distM = Math.round((cumDistKm[idx] || 0) * 1000);
+      return `          <Trackpoint>
+            <Time>${startIso}</Time>
+            <Position>
+              <LatitudeDegrees>${lat.toFixed(6)}</LatitudeDegrees>
+              <LongitudeDegrees>${lon.toFixed(6)}</LongitudeDegrees>
+            </Position>
+            <AltitudeMeters>${ele.toFixed(1)}</AltitudeMeters>
+            <DistanceMeters>${distM}</DistanceMeters>
+          </Trackpoint>`;
+    })
+    .join('\n');
+
+  const totalDistM = Math.round((cumDistKm[cumDistKm.length - 1] || 0) * 1000);
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<TrainingCenterDatabase xmlns="http://www.garmin.com/xmlschemas/TrainingCenterDatabase/v2">
+  <Courses>
+    <Course>
+      <Name>${esc(name.slice(0, 15))}</Name>
+      <Lap>
+        <TotalTimeSeconds>3600</TotalTimeSeconds>
+        <DistanceMeters>${totalDistM}</DistanceMeters>
+        <Intensity>Active</Intensity>
+      </Lap>
+      <Track>
+${pts}
+      </Track>
+    </Course>
+  </Courses>
+</TrainingCenterDatabase>`;
+}
+
+export async function routeFromWaypoints(
+  waypoints: Waypoint[],
+  bikeType: BikeType,
+  isDampOrCold: boolean,
+  poisNearby: POI[] = [],
+  routeName = 'WWayfinder Ride'
+): Promise<GeneratedRoute> {
+  if (waypoints.length < 2) {
+    throw new Error('At least 2 waypoints are required.');
+  }
+  const profile = selectBrouterProfile(bikeType, isDampOrCold);
+  const lonlats = waypoints.map((w) => `${w.lon.toFixed(6)},${w.lat.toFixed(6)}`).join('|');
+  const url = `https://brouter.de/brouter?lonlats=${lonlats}&profile=${profile}&alternativeidx=0&format=geojson`;
+
+  const res = await fetch(url);
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    throw new Error(`Routing failed (${res.status}): ${errText || 'Check waypoint placement'}`);
+  }
+  const data = await res.json();
+  const feature = data.features?.[0];
+  if (!feature) throw new Error('No route found between selected waypoints.');
+
+  const props = feature.properties || {};
+  const coords: [number, number, number][] = feature.geometry.coordinates;
+
+  const cumDistKm: number[] = [0];
+  let descentM = 0;
+  for (let i = 1; i < coords.length; i++) {
+    cumDistKm.push(
+      cumDistKm[i - 1] + haversineKm(coords[i - 1][1], coords[i - 1][0], coords[i][1], coords[i][0])
+    );
+    const diff = coords[i][2] - coords[i - 1][2];
+    if (diff < 0) descentM += Math.abs(diff);
+  }
+
+  const distKm = Math.round((Number(props['track-length']) / 1000) * 10) / 10;
+  const ascentM = Math.round(Number(props['filtered ascend']) || 0);
+  const estMinutes = Math.round((Number(props['total-time']) || 0) / 60);
+  const surfaces = parseSurfaces(props.messages || []);
+
+  const gpx = buildGpx(coords, routeName);
+  const tcx = buildTcx(coords, cumDistKm, routeName);
+
+  return {
+    coords,
+    cumDistKm,
+    distKm,
+    ascentM,
+    descentM: Math.round(descentM),
+    estMinutes,
+    surfaces,
+    gpx,
+    tcx,
+    waypoints,
+    poisNearby,
+  };
+}
+
+function pickBestPoiInSector(
+  startLat: number,
+  startLon: number,
+  targetLat: number,
+  targetLon: number,
+  pois: POI[],
+  usedIds: Set<string>,
+  maxRadiusKm: number
+): POI | null {
+  let best: POI | null = null;
+  let bestScore = Infinity;
+
+  for (const poi of pois) {
+    if (usedIds.has(poi.id)) continue;
+    const distFromTarget = haversineKm(targetLat, targetLon, poi.lat, poi.lon);
+    const distFromStart = haversineKm(startLat, startLon, poi.lat, poi.lon);
+    if (distFromStart < 2.0 || distFromTarget > maxRadiusKm * 0.65) continue;
+
+    // Prefer viewpoints & castles slightly over cafes
+    const bonus = poi.category === 'viewpoint' || poi.category === 'castle' ? 0.75 : 1.0;
+    const score = distFromTarget * bonus;
+    if (score < bestScore) {
+      bestScore = score;
+      best = poi;
+    }
+  }
+  return best;
+}
+
+export async function generateSmartRoute(
+  config: RouteRequestConfig,
+  weather: WeatherData | null,
+  pois: POI[]
+): Promise<GeneratedRoute> {
+  const isDampOrCold =
+    config.weatherMode === 'cold_damp' ||
+    config.weatherMode === 'rainy' ||
+    (config.weatherMode === 'auto' && Boolean(weather?.isDampOrCold));
+
+  if (config.mode === 'point_to_point' && config.end) {
+    const waypoints: Waypoint[] = [
+      { id: 'start', lat: config.start.lat, lon: config.start.lon, label: config.start.label },
+      { id: 'end', lat: config.end.lat, lon: config.end.lon, label: config.end.label },
+    ];
+    return routeFromWaypoints(
+      waypoints,
+      config.bikeType,
+      isDampOrCold,
+      pois,
+      `${config.start.label} → ${config.end.label}`
+    );
+  }
+
+  // Round-trip smart loop generation
+  // Estimate chord radius accounting for road tortuosity (~1.35x)
+  let radiusKm = Math.max(2.0, config.targetDistKm / (2 * Math.PI * 1.35));
+
+  // Choose initial bearing based on weather:
+  // If windy, head into the wind first so return is a tailwind;
+  // If cold/damp, bias slightly east/south-east for sun-exposed open roads.
+  let baseBearing = 65;
+  if (config.weatherMode === 'windy' || (weather && weather.windKmh >= 15)) {
+    baseBearing = weather ? weather.windDirDeg : 240;
+  } else if (isDampOrCold) {
+    baseBearing = 55;
+  } else {
+    baseBearing = Math.floor(Math.random() * 360);
+  }
+
+  const buildLoopWaypoints = (rad: number): Waypoint[] => {
+    const bearings = [baseBearing, (baseBearing + 95) % 360, (baseBearing + 210) % 360];
+    const usedIds = new Set<string>();
+    const wps: Waypoint[] = [
+      { id: 'wp-start', lat: config.start.lat, lon: config.start.lon, label: config.start.label },
+    ];
+
+    bearings.forEach((b, idx) => {
+      const target = destinationPoint(config.start.lat, config.start.lon, b, rad);
+      if (config.includePois && pois.length > 0) {
+        const poi = pickBestPoiInSector(
+          config.start.lat,
+          config.start.lon,
+          target.lat,
+          target.lon,
+          pois,
+          usedIds,
+          rad
+        );
+        if (poi) {
+          usedIds.add(poi.id);
+          wps.push({
+            id: `wp-poi-${poi.id}`,
+            lat: poi.lat,
+            lon: poi.lon,
+            label: poi.name,
+            isPoi: true,
+          });
+          return;
+        }
+      }
+      wps.push({
+        id: `wp-${idx + 1}`,
+        lat: target.lat,
+        lon: target.lon,
+        label: `Via Point ${idx + 1}`,
+      });
+    });
+
+    wps.push({
+      id: 'wp-end',
+      lat: config.start.lat,
+      lon: config.start.lon,
+      label: `${config.start.label} (Finish)`,
+    });
+    return wps;
+  };
+
+  let waypoints = buildLoopWaypoints(radiusKm);
+  let route = await routeFromWaypoints(
+    waypoints,
+    config.bikeType,
+    isDampOrCold,
+    pois,
+    `VeloRoute ${config.targetDistKm}km Loop`
+  );
+
+  // One-pass distance calibration if off by >18%
+  const ratio = config.targetDistKm / Math.max(route.distKm, 1);
+  if (ratio < 0.82 || ratio > 1.18) {
+    radiusKm = Math.max(1.8, radiusKm * ratio);
+    waypoints = buildLoopWaypoints(radiusKm);
+    route = await routeFromWaypoints(
+      waypoints,
+      config.bikeType,
+      isDampOrCold,
+      pois,
+      `VeloRoute ${config.targetDistKm}km Loop`
+    );
+  }
+
+  return route;
+}

@@ -6,7 +6,8 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build",
-    "lint": "oxlint",
+    "lint": "oxlint --deny-warnings",
+    "typecheck": "tsc -b",
     "preview": "vite preview",
     "cap:sync": "npm run build && npx cap sync android"
   },

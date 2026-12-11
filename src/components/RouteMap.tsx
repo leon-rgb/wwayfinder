@@ -64,11 +64,14 @@ export const RouteMap: React.FC<RouteMapProps> = ({
 
   const [layerKey, setLayerKey] = useState<TileLayerKey>('cyclosm');
   const addModeRef = useRef(addMode);
-  addModeRef.current = addMode;
   const onMapClickRef = useRef(onMapClickAdd);
-  onMapClickRef.current = onMapClickAdd;
   const onHoverIndexRef = useRef(onHoverIndex);
-  onHoverIndexRef.current = onHoverIndex;
+
+  useEffect(() => {
+    addModeRef.current = addMode;
+    onMapClickRef.current = onMapClickAdd;
+    onHoverIndexRef.current = onHoverIndex;
+  }, [addMode, onMapClickAdd, onHoverIndex]);
 
   // Init map once
   useEffect(() => {

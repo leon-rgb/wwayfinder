@@ -18,6 +18,7 @@ import {
   Sun,
   Trash2,
   Wind,
+  X,
 } from 'lucide-react';
 import type {
   BikeType,
@@ -32,7 +33,12 @@ import type {
 } from './types';
 import { reverseGeocode, searchAddress } from './services/geocoder';
 import { fetchWeather } from './services/weather';
-import { fetchNearbyPois, findBestStopAlongRoute, type StopCategory } from './services/poi';
+import {
+  fetchNearbyPois,
+  findTopStopsAlongRoute,
+  type StopCandidate,
+  type StopCategory,
+} from './services/poi';
 import { generateSmartRoute, routeFromWaypoints } from './services/router';
 import { RouteMap } from './components/RouteMap';
 import { ElevationProfile, type SurfaceFilter } from './components/ElevationProfile';
@@ -68,6 +74,10 @@ export default function App() {
   const [pois, setPois] = useState<POI[]>([]);
   const [loading, setLoading] = useState(false);
   const [stopLoading, setStopLoading] = useState<StopCategory | null>(null);
+  const [stopCandidates, setStopCandidates] = useState<{
+    category: StopCategory;
+    items: StopCandidate[];
+  } | null>(null);
   const [stopStatus, setStopStatus] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -305,8 +315,8 @@ export default function App() {
     setStopStatus(null);
     setError(null);
     try {
-      const found = await findBestStopAlongRoute(route.coords, route.waypoints, category);
-      if (!found) {
+      const items = await findTopStopsAlongRoute(route.coords, route.waypoints, category, 5);
+      if (items.length === 0) {
         const label =
           category === 'water'
             ? 'water refill'
@@ -316,24 +326,30 @@ export default function App() {
         setStopStatus(`No ${label} found within 2.5 km of this route.`);
         return;
       }
-      const wps = [...route.waypoints];
-      wps.splice(found.insertIndex, 0, {
-        id: `wp-stop-${found.poi.id}-${Date.now()}`,
-        lat: found.poi.lat,
-        lon: found.poi.lon,
-        label: found.poi.name,
-        isPoi: true,
-      });
-      setPois((prev) =>
-        prev.some((p) => p.id === found.poi.id) ? prev : [...prev, found.poi]
-      );
-      await recalculate(wps);
-      setStopStatus(`Added: ${found.poi.name} (~${found.detourKm} km detour)`);
+      setStopCandidates({ category, items });
     } catch (e: any) {
-      setError(e?.message || 'Failed to find stop along route.');
+      setError(e?.message || 'Failed to find stops along route.');
     } finally {
       setStopLoading(null);
     }
+  };
+
+  const handleConfirmStop = async (cand: StopCandidate) => {
+    if (!route) return;
+    setStopCandidates(null);
+    const wps = [...route.waypoints];
+    wps.splice(cand.insertIndex, 0, {
+      id: `wp-stop-${cand.poi.id}-${Date.now()}`,
+      lat: cand.poi.lat,
+      lon: cand.poi.lon,
+      label: cand.poi.name,
+      isPoi: true,
+    });
+    setPois((prev) =>
+      prev.some((p) => p.id === cand.poi.id) ? prev : [...prev, cand.poi]
+    );
+    await recalculate(wps);
+    setStopStatus(`Added: ${cand.poi.name} (~${cand.detourKm} km detour)`);
   };
 
   return (
@@ -883,6 +899,52 @@ export default function App() {
           <span>Waypoints {route ? `(${route.waypoints.length})` : ''}</span>
         </button>
       </nav>
+
+      {stopCandidates && (
+        <div className="fixed inset-0 z-[1000] bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="bg-slate-900 border border-slate-700 rounded-2xl max-w-md w-full p-5 shadow-2xl space-y-3">
+            <div className="flex items-center justify-between">
+              <h3 className="text-base font-semibold text-slate-100">
+                {stopCandidates.category === 'water'
+                  ? 'Select Water Refill Stop'
+                  : stopCandidates.category === 'supermarket'
+                    ? 'Select Supermarket Stop'
+                    : 'Select Bakery / Café Stop'}
+              </h3>
+              <button
+                onClick={() => setStopCandidates(null)}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-100 hover:bg-slate-800"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <p className="text-xs text-slate-400">
+              Top {stopCandidates.items.length} options along your route:
+            </p>
+            <div className="space-y-2">
+              {stopCandidates.items.map((cand) => (
+                <button
+                  key={cand.poi.id}
+                  onClick={() => handleConfirmStop(cand)}
+                  className="w-full text-left flex items-center justify-between gap-3 p-3 rounded-xl bg-slate-950 hover:bg-slate-800 border border-slate-800 hover:border-sky-500/50 transition"
+                >
+                  <div className="min-w-0">
+                    <div className="text-sm font-semibold text-slate-100 truncate">
+                      {cand.poi.name}
+                    </div>
+                    <div className="text-xs text-slate-400 mt-0.5">
+                      ~{cand.routePct}% into ride · +{cand.detourKm} km detour
+                    </div>
+                  </div>
+                  <span className="shrink-0 text-xs font-semibold px-2.5 py-1 rounded-lg bg-sky-500/15 text-sky-300 border border-sky-500/30">
+                    Add
+                  </span>
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
 
       {showExport && route && (
         <ExportModal route={route} onClose={() => setShowExport(false)} />

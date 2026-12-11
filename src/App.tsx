@@ -338,17 +338,17 @@ export default function App() {
   return (
     <div className="h-screen w-screen flex flex-col bg-slate-950 text-slate-100 overflow-hidden">
       {/* Top Bar */}
-      <header className="h-13 shrink-0 bg-slate-900/95 border-b border-slate-800 px-4 flex items-center justify-between gap-3">
-        <div className="flex items-center gap-2.5">
-          <img src="/icon.svg" alt="WWayfinder" className="w-8 h-8 rounded-lg shadow" />
+      <header className="h-16 shrink-0 bg-slate-900/95 border-b border-slate-800 px-4 flex items-center justify-between gap-3">
+        <div className="flex items-center gap-3">
+          <img src="/icon.svg" alt="WWayfinder" className="w-9 h-9 rounded-lg shadow" />
           <div>
-            <h1 className="text-sm font-bold tracking-tight leading-none flex items-center gap-1.5">
+            <h1 className="text-base font-bold tracking-tight leading-none flex items-center gap-2">
               <span>WWayfinder</span>
-              <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-yellow-400/15 text-yellow-300 border border-yellow-400/30">
+              <span className="text-[11px] font-semibold px-2 py-0.5 rounded bg-yellow-400/15 text-yellow-300 border border-yellow-400/30">
                 TourDeWW
               </span>
             </h1>
-            <p className="text-[11px] text-slate-400 leading-tight hidden sm:block">
+            <p className="text-xs text-slate-400 leading-tight hidden sm:block mt-0.5">
               Smart Route Planner &amp; Suggestor · PC &amp; Android
             </p>
           </div>
@@ -356,14 +356,14 @@ export default function App() {
 
         {/* Route Summary Pills */}
         {route && (
-          <div className="flex items-center gap-2 text-xs font-mono">
-            <span className="px-2.5 py-1 rounded-lg bg-slate-800 border border-slate-700 text-sky-300 font-semibold">
+          <div className="flex items-center gap-2 text-sm font-mono">
+            <span className="px-3 py-1.5 rounded-lg bg-slate-800 border border-slate-700 text-sky-300 font-semibold">
               {route.distKm} km
             </span>
-            <span className="px-2.5 py-1 rounded-lg bg-slate-800 border border-slate-700 text-emerald-300">
+            <span className="px-3 py-1.5 rounded-lg bg-slate-800 border border-slate-700 text-emerald-300">
               ↑ {route.ascentM} m
             </span>
-            <span className="hidden md:inline px-2.5 py-1 rounded-lg bg-slate-800 border border-slate-700 text-slate-300">
+            <span className="hidden md:inline px-3 py-1.5 rounded-lg bg-slate-800 border border-slate-700 text-slate-300">
               ~{Math.floor(route.estMinutes / 60)}h {route.estMinutes % 60}m
             </span>
           </div>
@@ -373,10 +373,10 @@ export default function App() {
           <button
             disabled={!route}
             onClick={() => setShowExport(true)}
-            className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-sky-500 hover:bg-sky-400 disabled:opacity-40 disabled:pointer-events-none text-slate-950 font-semibold text-xs transition"
+            className="flex items-center gap-2 px-4 py-2 rounded-xl bg-sky-500 hover:bg-sky-400 disabled:opacity-40 disabled:pointer-events-none text-slate-950 font-bold text-sm shadow-lg shadow-sky-500/20 transition"
           >
-            <Download className="w-3.5 h-3.5" />
-            <span>Export</span>
+            <Download className="w-4 h-4" />
+            <span>Export GPX</span>
           </button>
         </div>
       </header>

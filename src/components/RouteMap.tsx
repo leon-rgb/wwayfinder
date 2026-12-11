@@ -263,22 +263,22 @@ export const RouteMap: React.FC<RouteMapProps> = ({
       <div className="absolute top-3 left-3 z-[400] flex flex-wrap gap-2">
         <button
           onClick={onToggleAddMode}
-          className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium shadow-lg border transition ${
+          className={`flex items-center gap-2 px-3.5 py-2 rounded-xl text-sm font-medium shadow-lg border transition ${
             addMode
               ? 'bg-sky-500 text-slate-950 border-sky-400'
               : 'bg-slate-900/90 text-slate-100 border-slate-700 hover:bg-slate-800'
           }`}
         >
-          <Plus className="w-3.5 h-3.5" />
+          <Plus className="w-4 h-4" />
           {addMode ? 'Click map to add point (Active)' : 'Add Waypoint on Map'}
         </button>
 
         <button
           onClick={cycleLayer}
-          className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-slate-900/90 text-slate-100 border border-slate-700 hover:bg-slate-800 shadow-lg"
+          className="flex items-center gap-2 px-3.5 py-2 rounded-xl text-sm font-medium bg-slate-900/90 text-slate-100 border border-slate-700 hover:bg-slate-800 shadow-lg"
           title="Switch Map Layer"
         >
-          <Layers className="w-3.5 h-3.5 text-sky-400" />
+          <Layers className="w-4 h-4 text-sky-400" />
           <span>{TILE_LAYERS[layerKey].name}</span>
         </button>
       </div>

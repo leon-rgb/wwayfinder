@@ -98,7 +98,6 @@ export async function findBestStopAlongRoute(
     filterBlock = `
       node["shop"="supermarket"](${bbox});
       way["shop"="supermarket"](${bbox});
-      node["shop"="convenience"](${bbox});
     `;
   } else {
     defaultName = 'Bakery / Café';
@@ -113,7 +112,7 @@ export async function findBestStopAlongRoute(
     (
       ${filterBlock}
     );
-    out center 60;
+    out center 100;
   `;
 
   const res = await fetch('https://overpass-api.de/api/interpreter', {
@@ -124,6 +123,9 @@ export async function findBestStopAlongRoute(
   if (!res.ok) return null;
   const data = await res.json();
   const elements = data.elements || [];
+
+  const majorSupermarketRe =
+    /\b(rewe|edeka|lidl|aldi|kaufland|penny|netto|norma|tegut|globus|hit|real|e\s?center|nahkauf|dm|rossmann)\b/i;
 
   // Sample route points every ~15 pts for fast distance scoring
   const sampleStep = Math.max(1, Math.floor(coords.length / 80));
@@ -161,10 +163,13 @@ export async function findBestStopAlongRoute(
 
     // Prefer stops in the middle 20%-80% of the ride (away from start/end)
     const middlePenalty = bestFrac < 0.15 || bestFrac > 0.85 ? 0.8 : 0.0;
-    const score = minD + middlePenalty;
+    const rawName = `${el.tags?.name || ''} ${el.tags?.brand || ''}`;
+    const majorBonus =
+      category === 'supermarket' && majorSupermarketRe.test(rawName) ? -1.4 : 0.0;
+    const score = minD + middlePenalty + majorBonus;
 
     if (!bestCandidate || score < bestCandidate.score) {
-      const name = el.tags?.name || defaultName;
+      const name = el.tags?.name || el.tags?.brand || defaultName;
       bestCandidate = {
         poi: {
           id: String(el.id),

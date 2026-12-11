@@ -63,12 +63,20 @@ function haversineKm(lat1: number, lon1: number, lat2: number, lon2: number): nu
   return R * 2 * Math.asin(Math.sqrt(a));
 }
 
-export async function findBestStopAlongRoute(
+export interface StopCandidate {
+  poi: POI;
+  detourKm: number;
+  routePct: number;
+  insertIndex: number;
+}
+
+export async function findTopStopsAlongRoute(
   coords: [number, number, number][],
   existingWaypoints: Waypoint[],
-  category: StopCategory
-): Promise<{ poi: POI; detourKm: number; insertIndex: number } | null> {
-  if (coords.length < 2) return null;
+  category: StopCategory,
+  limit = 5
+): Promise<StopCandidate[]> {
+  if (coords.length < 2) return [];
 
   let minLat = Infinity,
     maxLat = -Infinity,
@@ -120,7 +128,7 @@ export async function findBestStopAlongRoute(
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
     body: `data=${encodeURIComponent(query)}`,
   });
-  if (!res.ok) return null;
+  if (!res.ok) return [];
   const data = await res.json();
   const elements = data.elements || [];
 
@@ -134,7 +142,7 @@ export async function findBestStopAlongRoute(
     sampled.push({ lon: coords[i][0], lat: coords[i][1], frac: i / (coords.length - 1) });
   }
 
-  let bestCandidate: { poi: POI; detourKm: number; score: number } | null = null;
+  const candidates: { poi: POI; detourKm: number; routePct: number; score: number }[] = [];
 
   for (const el of elements) {
     const lat = el.lat ?? el.center?.lat;
@@ -161,51 +169,61 @@ export async function findBestStopAlongRoute(
     // Must be within 2.5 km of the route
     if (minD > 2.5) continue;
 
-    // Prefer stops in the middle 20%-80% of the ride (away from start/end)
     const middlePenalty = bestFrac < 0.15 || bestFrac > 0.85 ? 0.8 : 0.0;
     const rawName = `${el.tags?.name || ''} ${el.tags?.brand || ''}`;
     const majorBonus =
       category === 'supermarket' && majorSupermarketRe.test(rawName) ? -1.4 : 0.0;
     const score = minD + middlePenalty + majorBonus;
+    const name = el.tags?.name || el.tags?.brand || defaultName;
 
-    if (!bestCandidate || score < bestCandidate.score) {
-      const name = el.tags?.name || el.tags?.brand || defaultName;
-      bestCandidate = {
-        poi: {
-          id: String(el.id),
-          lat,
-          lon,
-          name,
-          category,
-        },
-        detourKm: Math.round(minD * 2 * 10) / 10, // rough out-and-back detour estimate
-        score,
-      };
-    }
+    candidates.push({
+      poi: {
+        id: String(el.id),
+        lat,
+        lon,
+        name,
+        category,
+      },
+      detourKm: Math.round(minD * 2 * 10) / 10,
+      routePct: Math.round(bestFrac * 100),
+      score,
+    });
   }
 
-  if (!bestCandidate) return null;
+  candidates.sort((a, b) => a.score - b.score);
 
-  // Find best insertion index among existingWaypoints (minimizing added straight-line distance)
-  let bestInsertIdx = Math.max(1, existingWaypoints.length - 1);
-  let minAddedDist = Infinity;
-  for (let i = 0; i < existingWaypoints.length - 1; i++) {
-    const a = existingWaypoints[i];
-    const b = existingWaypoints[i + 1];
-    const orig = haversineKm(a.lat, a.lon, b.lat, b.lon);
-    const via =
-      haversineKm(a.lat, a.lon, bestCandidate.poi.lat, bestCandidate.poi.lon) +
-      haversineKm(bestCandidate.poi.lat, bestCandidate.poi.lon, b.lat, b.lon);
-    const added = via - orig;
-    if (added < minAddedDist) {
-      minAddedDist = added;
-      bestInsertIdx = i + 1;
+  // Deduplicate candidates within 180m of a higher-ranked one
+  const top: StopCandidate[] = [];
+  for (const cand of candidates) {
+    const dup = top.some(
+      (t) => haversineKm(t.poi.lat, t.poi.lon, cand.poi.lat, cand.poi.lon) < 0.18
+    );
+    if (dup) continue;
+
+    let bestInsertIdx = Math.max(1, existingWaypoints.length - 1);
+    let minAddedDist = Infinity;
+    for (let i = 0; i < existingWaypoints.length - 1; i++) {
+      const a = existingWaypoints[i];
+      const b = existingWaypoints[i + 1];
+      const orig = haversineKm(a.lat, a.lon, b.lat, b.lon);
+      const via =
+        haversineKm(a.lat, a.lon, cand.poi.lat, cand.poi.lon) +
+        haversineKm(cand.poi.lat, cand.poi.lon, b.lat, b.lon);
+      const added = via - orig;
+      if (added < minAddedDist) {
+        minAddedDist = added;
+        bestInsertIdx = i + 1;
+      }
     }
+
+    top.push({
+      poi: cand.poi,
+      detourKm: cand.detourKm,
+      routePct: cand.routePct,
+      insertIndex: bestInsertIdx,
+    });
+    if (top.length >= limit) break;
   }
 
-  return {
-    poi: bestCandidate.poi,
-    detourKm: bestCandidate.detourKm,
-    insertIndex: bestInsertIdx,
-  };
+  return top;
 }

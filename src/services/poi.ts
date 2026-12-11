@@ -2,6 +2,49 @@ import type { POI, Waypoint } from '../types';
 
 export type StopCategory = 'water' | 'supermarket' | 'bakery';
 
+export interface StopCandidate {
+  poi: POI;
+  detourKm: number;
+  routePct: number;
+  insertIndex: number;
+}
+
+const OVERPASS_MIRRORS = [
+  'https://overpass.private.coffee/api/interpreter',
+  'https://overpass-api.de/api/interpreter',
+  'https://lz4.overpass-api.de/api/interpreter',
+];
+
+const stopCache = new Map<string, StopCandidate[]>();
+
+async function queryOverpassMirrors(
+  query: string,
+  perMirrorTimeoutMs = 4500
+): Promise<any[] | null> {
+  for (const endpoint of OVERPASS_MIRRORS) {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), perMirrorTimeoutMs);
+    try {
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: `data=${encodeURIComponent(query)}`,
+        signal: controller.signal,
+      });
+      if (!res.ok) continue;
+      const data = await res.json();
+      if (Array.isArray(data?.elements)) {
+        return data.elements;
+      }
+    } catch {
+      // Try next mirror on CORS, timeout, or network failure
+    } finally {
+      clearTimeout(timeoutId);
+    }
+  }
+  return null;
+}
+
 export async function fetchNearbyPois(
   lat: number,
   lon: number,
@@ -17,40 +60,24 @@ export async function fetchNearbyPois(
     out body 30;
   `;
 
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), 4500);
+  const elements = await queryOverpassMirrors(query, 4000);
+  if (!elements) return [];
 
-  try {
-    const res = await fetch('https://overpass-api.de/api/interpreter', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: `data=${encodeURIComponent(query)}`,
-      signal: controller.signal,
+  return elements
+    .filter((el: any) => el.lat && el.lon && el.tags?.name)
+    .map((el: any): POI => {
+      const t = el.tags;
+      let category: POI['category'] = 'viewpoint';
+      if (t.historic) category = 'castle';
+
+      return {
+        id: String(el.id),
+        lat: el.lat,
+        lon: el.lon,
+        name: t.name,
+        category,
+      };
     });
-    if (!res.ok) return [];
-    const data = await res.json();
-    const elements = data.elements || [];
-
-    return elements
-      .filter((el: any) => el.lat && el.lon && el.tags?.name)
-      .map((el: any): POI => {
-        const t = el.tags;
-        let category: POI['category'] = 'viewpoint';
-        if (t.historic) category = 'castle';
-
-        return {
-          id: String(el.id),
-          lat: el.lat,
-          lon: el.lon,
-          name: t.name,
-          category,
-        };
-      });
-  } catch {
-    return [];
-  } finally {
-    clearTimeout(timeoutId);
-  }
 }
 
 function haversineKm(lat1: number, lon1: number, lat2: number, lon2: number): number {
@@ -65,11 +92,98 @@ function haversineKm(lat1: number, lon1: number, lat2: number, lon2: number): nu
   return R * 2 * Math.asin(Math.sqrt(a));
 }
 
-export interface StopCandidate {
-  poi: POI;
-  detourKm: number;
-  routePct: number;
-  insertIndex: number;
+function defaultLabelForCategory(category: StopCategory): string {
+  if (category === 'water') return 'Drinking Water';
+  if (category === 'supermarket') return 'Supermarket';
+  return 'Bakery / Café';
+}
+
+function nominatimMatchesCategory(it: any, category: StopCategory): boolean {
+  const t = it?.type || '';
+  if (category === 'supermarket') return t === 'supermarket';
+  if (category === 'bakery') return t === 'bakery' || t === 'cafe';
+  return t === 'drinking_water' || t === 'spring' || t === 'water_point';
+}
+
+async function runNominatimSearch(
+  q: string,
+  minLat: number,
+  minLon: number,
+  maxLat: number,
+  maxLon: number
+): Promise<{ ok: boolean; items: any[] }> {
+  const viewbox = `${minLon.toFixed(4)},${maxLat.toFixed(4)},${maxLon.toFixed(4)},${minLat.toFixed(4)}`;
+  const url =
+    `https://nominatim.openstreetmap.org/search?q=${encodeURIComponent(q)}` +
+    `&viewbox=${viewbox}&bounded=1&limit=40&format=json`;
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 7000);
+  try {
+    const res = await fetch(url, { signal: controller.signal });
+    if (!res.ok) return { ok: false, items: [] };
+    const data = await res.json();
+    return { ok: true, items: Array.isArray(data) ? data : [] };
+  } catch {
+    return { ok: false, items: [] };
+  } finally {
+    clearTimeout(timeoutId);
+  }
+}
+
+async function fetchStopsViaNominatim(
+  minLat: number,
+  minLon: number,
+  maxLat: number,
+  maxLon: number,
+  category: StopCategory
+): Promise<{ ok: boolean; elements: any[] }> {
+  const primaryQuery =
+    category === 'supermarket'
+      ? 'supermarket'
+      : category === 'bakery'
+        ? 'bakery'
+        : 'drinking water';
+
+  const first = await runNominatimSearch(primaryQuery, minLat, minLon, maxLat, maxLon);
+  let matched = first.items.filter((it) => nominatimMatchesCategory(it, category));
+  let anyOk = first.ok;
+
+  if (category === 'water' && matched.length === 0) {
+    const second = await runNominatimSearch('Trinkwasser', minLat, minLon, maxLat, maxLon);
+    anyOk = anyOk || second.ok;
+    matched = second.items.filter((it) => nominatimMatchesCategory(it, category));
+  }
+
+  const defaultName = defaultLabelForCategory(category);
+  const elements = matched
+    .map((it: any) => {
+      const lat = parseFloat(it.lat);
+      const lon = parseFloat(it.lon);
+      if (!Number.isFinite(lat) || !Number.isFinite(lon)) return null;
+      const displayParts = String(it.display_name || '')
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const placeSummary = displayParts.slice(0, 2).join(', ');
+      const rawName = String(it.name || '').trim();
+      const name = rawName
+        ? placeSummary && !rawName.includes(placeSummary) && category === 'water'
+          ? `${rawName} · ${placeSummary}`
+          : rawName
+        : placeSummary
+          ? `${defaultName} · ${placeSummary}`
+          : defaultName;
+
+      return {
+        id: it.osm_id || it.place_id,
+        lat,
+        lon,
+        tags: { name },
+      };
+    })
+    .filter(Boolean);
+
+  return { ok: anyOk, elements };
 }
 
 export async function findTopStopsAlongRoute(
@@ -91,26 +205,37 @@ export async function findTopStopsAlongRoute(
     if (lon > maxLon) maxLon = lon;
   }
 
-  // Add ~2 km padding around route bbox
   const pad = 0.02;
   const bbox = `${(minLat - pad).toFixed(4)},${(minLon - pad).toFixed(4)},${(maxLat + pad).toFixed(4)},${(maxLon + pad).toFixed(4)}`;
+  const cacheKey = `${category}:${bbox}`;
+
+  const cached = stopCache.get(cacheKey);
+  if (cached) {
+    return cached
+      .filter(
+        (c) =>
+          !existingWaypoints.some(
+            (w) => haversineKm(w.lat, w.lon, c.poi.lat, c.poi.lon) < 0.15
+          )
+      )
+      .slice(0, limit);
+  }
 
   let filterBlock = '';
-  let defaultName = 'Water Refill';
+  const defaultName = defaultLabelForCategory(category);
   if (category === 'water') {
-    defaultName = 'Drinking Water';
     filterBlock = `
       node["amenity"="drinking_water"](${bbox});
       node["natural"="spring"]["drinking_water"!="no"](${bbox});
+      node["man_made"="water_tap"]["drinking_water"!="no"](${bbox});
+      node["amenity"="fountain"]["drinking_water"="yes"](${bbox});
     `;
   } else if (category === 'supermarket') {
-    defaultName = 'Supermarket';
     filterBlock = `
       node["shop"="supermarket"](${bbox});
       way["shop"="supermarket"](${bbox});
     `;
   } else {
-    defaultName = 'Bakery / Café';
     filterBlock = `
       node["shop"="bakery"](${bbox});
       node["amenity"="cafe"](${bbox});
@@ -118,26 +243,36 @@ export async function findTopStopsAlongRoute(
   }
 
   const query = `
-    [out:json][timeout:12];
+    [out:json][timeout:8];
     (
       ${filterBlock}
     );
-    out center 100;
+    out center 80;
   `;
 
-  const res = await fetch('https://overpass-api.de/api/interpreter', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body: `data=${encodeURIComponent(query)}`,
-  });
-  if (!res.ok) return [];
-  const data = await res.json();
-  const elements = data.elements || [];
+  let elements = await queryOverpassMirrors(query, 4500);
+  const overpassFailed = elements === null;
+
+  if (!elements || elements.length === 0) {
+    const nom = await fetchStopsViaNominatim(
+      minLat - pad,
+      minLon - pad,
+      maxLat + pad,
+      maxLon + pad,
+      category
+    );
+    if (nom.ok && nom.elements.length > 0) {
+      elements = nom.elements;
+    } else if (overpassFailed && !nom.ok) {
+      throw new Error('Stop search servers are temporarily unreachable. Please try again in a moment.');
+    } else {
+      elements = elements || [];
+    }
+  }
 
   const majorSupermarketRe =
     /\b(rewe|edeka|lidl|aldi|kaufland|penny|netto|norma|tegut|globus|hit|real|e\s?center|nahkauf|dm|rossmann)\b/i;
 
-  // Sample route points every ~15 pts for fast distance scoring
   const sampleStep = Math.max(1, Math.floor(coords.length / 80));
   const sampled: { lon: number; lat: number; frac: number }[] = [];
   for (let i = 0; i < coords.length; i += sampleStep) {
@@ -151,13 +286,6 @@ export async function findTopStopsAlongRoute(
     const lon = el.lon ?? el.center?.lon;
     if (!lat || !lon) continue;
 
-    // Skip if already very close to an existing waypoint (< 150m)
-    const alreadyAdded = existingWaypoints.some(
-      (w) => haversineKm(w.lat, w.lon, lat, lon) < 0.15
-    );
-    if (alreadyAdded) continue;
-
-    // Find closest point on route
     let minD = Infinity;
     let bestFrac = 0.5;
     for (const s of sampled) {
@@ -168,7 +296,6 @@ export async function findTopStopsAlongRoute(
       }
     }
 
-    // Must be within 2.5 km of the route
     if (minD > 2.5) continue;
 
     const middlePenalty = bestFrac < 0.15 || bestFrac > 0.85 ? 0.8 : 0.0;
@@ -176,7 +303,11 @@ export async function findTopStopsAlongRoute(
     const majorBonus =
       category === 'supermarket' && majorSupermarketRe.test(rawName) ? -1.4 : 0.0;
     const score = minD + middlePenalty + majorBonus;
-    const name = el.tags?.name || el.tags?.brand || defaultName;
+
+    const addrParts = [el.tags?.['addr:street'], el.tags?.['addr:city']].filter(Boolean);
+    const addr = addrParts.join(', ');
+    const baseName = el.tags?.name || el.tags?.brand;
+    const name = baseName || (addr ? `${defaultName} · ${addr}` : defaultName);
 
     candidates.push({
       poi: {
@@ -194,10 +325,9 @@ export async function findTopStopsAlongRoute(
 
   candidates.sort((a, b) => a.score - b.score);
 
-  // Deduplicate candidates within 180m of a higher-ranked one
-  const top: StopCandidate[] = [];
+  const dedupedAll: StopCandidate[] = [];
   for (const cand of candidates) {
-    const dup = top.some(
+    const dup = dedupedAll.some(
       (t) => haversineKm(t.poi.lat, t.poi.lon, cand.poi.lat, cand.poi.lon) < 0.18
     );
     if (dup) continue;
@@ -218,14 +348,24 @@ export async function findTopStopsAlongRoute(
       }
     }
 
-    top.push({
+    dedupedAll.push({
       poi: cand.poi,
       detourKm: cand.detourKm,
       routePct: cand.routePct,
       insertIndex: bestInsertIdx,
     });
-    if (top.length >= limit) break;
   }
 
-  return top;
+  if (dedupedAll.length > 0) {
+    stopCache.set(cacheKey, dedupedAll);
+  }
+
+  return dedupedAll
+    .filter(
+      (c) =>
+        !existingWaypoints.some(
+          (w) => haversineKm(w.lat, w.lon, c.poi.lat, c.poi.lon) < 0.15
+        )
+    )
+    .slice(0, limit);
 }

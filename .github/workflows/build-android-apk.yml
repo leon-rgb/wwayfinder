@@ -1,0 +1,91 @@
+name: Build Android APK
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - 'README.md'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: android-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-apk:
+    name: Build APK
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Setup Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build web bundle and sync Capacitor Android
+        run: npm run build && npx cap sync android
+
+      - name: Accept Android SDK licenses
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
+
+      - name: Build Android debug APK
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+
+      - name: Stage WWayfinder.apk
+        run: |
+          cp android/app/build/outputs/apk/debug/app-debug.apk WWayfinder.apk
+          ls -lh WWayfinder.apk
+
+      - name: Upload APK workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: WWayfinder-apk
+          path: WWayfinder.apk
+          retention-days: 30
+
+      - name: Publish rolling latest GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -f latest "$GITHUB_SHA"
+          git push -f origin latest
+
+          SHORT_SHA="${GITHUB_SHA::7}"
+          NOTES=$(printf '%s\n' \
+            "Automated Android APK build for **WWayfinder (TourDeWW)** from commit \`${SHORT_SHA}\`." \
+            "" \
+            "### Install on Android" \
+            "1. Tap **WWayfinder.apk** below to download it on your phone." \
+            "2. Open the downloaded file and allow **Install unknown apps** for your browser / Files app when prompted." \
+            "3. *(Note: this debug APK uses an ephemeral CI signing key, so if updating from an earlier build, uninstall any previous debug APK first if Android reports a signature conflict.)*")
+
+          if gh release view latest > /dev/null 2>&1; then
+            gh release upload latest WWayfinder.apk --clobber
+            gh release edit latest --title "WWayfinder Android APK (Latest)" --notes "$NOTES" --latest
+          else
+            gh release create latest WWayfinder.apk --title "WWayfinder Android APK (Latest)" --notes "$NOTES" --latest
+          fi

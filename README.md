@@ -24,12 +24,16 @@ npm run dev
 ```
 
 ## Running on Android
-1. **Install as Android PWA (Recommended)**: Host the built `dist/` folder over HTTPS (e.g. GitHub Pages, Cloudflare Pages, Vercel, or Netlify), open in Android Chrome, and tap **Add to Home Screen / Install App**.
-2. **Optional Native APK via Capacitor**:
+1. **Direct APK Download (Recommended)**:
+   - Every push to `main` automatically builds an installable Android APK via [`.github/workflows/build-android-apk.yml`](.github/workflows/build-android-apk.yml) and updates the rolling `latest` release:
+   - Download directly on your phone: [WWayfinder.apk (Latest Release)](https://github.com/leon-rgb/wwayfinder/releases/latest/download/WWayfinder.apk)
+   - On Android, open the downloaded `WWayfinder.apk` and allow **Install unknown apps** for your browser or Files app when prompted. *(Debug CI APKs use an ephemeral signing key, so uninstall any previous debug APK before installing a newer build if Android warns about a signature conflict.)*
+2. **Install as Android PWA**: Host the built `dist/` folder over HTTPS (e.g. GitHub Pages, Cloudflare Pages, Vercel, or Netlify), open in Android Chrome, and tap **Add to Home Screen / Install App**.
+3. **Build APK Locally with Capacitor**:
    ```bash
-   npm run build
-   npm install @capacitor/core @capacitor/cli @capacitor/android
-   npx cap init WWayfinder com.tourdeww.wwayfinder --web-dir dist
-   npx cap add android
+   npm install
+   npm run cap:sync
    npx cap open android
+   # Or via Gradle CLI (requires Android SDK + Java 21):
+   cd android && ./gradlew assembleDebug
    ```

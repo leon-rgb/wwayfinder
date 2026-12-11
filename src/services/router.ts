@@ -254,7 +254,7 @@ function computeCumDist(coords: [number, number, number][]): {
   return { cumDistKm, descentM };
 }
 
-function trimResidualBacktracks(
+export function trimResidualBacktracks(
   coords: [number, number, number][],
   coordSurfaces: SurfaceCategory[],
   cumDistKm: number[],
@@ -526,7 +526,7 @@ function pickBestAnchorOrPoi(
   return null;
 }
 
-function snapWaypointsOutOfSpurs(
+export function snapWaypointsOutOfSpurs(
   waypoints: Waypoint[],
   coords: [number, number, number][],
   cumDistKm: number[]

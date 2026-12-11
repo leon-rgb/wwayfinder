@@ -17,6 +17,10 @@ const OVERPASS_MIRRORS = [
 
 const stopCache = new Map<string, StopCandidate[]>();
 
+export function clearStopCache(): void {
+  stopCache.clear();
+}
+
 async function queryOverpassMirrors(
   query: string,
   perMirrorTimeoutMs = 4500

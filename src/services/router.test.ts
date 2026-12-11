@@ -1,0 +1,216 @@
+import { describe, expect, it, vi } from 'vitest';
+import type { RouteRequestConfig, Waypoint, WeatherData } from '../types';
+import {
+  buildGpx,
+  buildTcx,
+  generateSmartRoute,
+  routeFromWaypoints,
+  selectBrouterProfile,
+  trimResidualBacktracks,
+} from './router';
+
+describe('selectBrouterProfile', () => {
+  it('maps each bike type to the expected BRouter profile', () => {
+    expect(selectBrouterProfile('race', false)).toBe('fastbike-lowtraffic');
+    expect(selectBrouterProfile('asphalt_tour', true)).toBe('fastbike-verylowtraffic');
+    expect(selectBrouterProfile('gravel', false)).toBe('trekking');
+    expect(selectBrouterProfile('mtb', false)).toBe('mtb-zossebart');
+  });
+});
+
+describe('buildGpx and buildTcx', () => {
+  const sampleCoords: [number, number, number][] = [
+    [9.1812346, 48.8612346, 295.44],
+    [9.1912346, 48.8712346, 310.12],
+  ];
+
+  it('generates valid GPX 1.1 XML with escaped names and formatted coordinates', () => {
+    const gpx = buildGpx(sampleCoords, 'Tour <W&W>');
+    expect(gpx).toContain('<gpx version="1.1"');
+    expect(gpx).toContain('<name>Tour &lt;W&amp;W&gt;</name>');
+    expect(gpx).toContain('<trkpt lat="48.861235" lon="9.181235"><ele>295.4</ele></trkpt>');
+    expect(gpx).toContain('<trkpt lat="48.871235" lon="9.191235"><ele>310.1</ele></trkpt>');
+  });
+
+  it('generates valid TCX v2 XML with 15-char course name and cumulative distances', () => {
+    const tcx = buildTcx(sampleCoords, [0, 1.456], 'WWayfinder & Co Long Name');
+    expect(tcx).toContain('<TrainingCenterDatabase');
+    expect(tcx).toContain('<Name>WWayfinder &amp; Co</Name>');
+    expect(tcx).toContain('<DistanceMeters>1456</DistanceMeters>');
+  });
+});
+
+describe('trimResidualBacktracks', () => {
+  function buildTrackWithSpur(): {
+    coords: [number, number, number][];
+    surfaces: ('asphalt' | 'gravel')[];
+    cumDistKm: number[];
+    spurTip: { lat: number; lon: number };
+  } {
+    const coords: [number, number, number][] = [];
+    const stepLon = 0.001; // ~73 m at lat 48.86
+    for (let k = 0; k < 14; k++) {
+      coords.push([9.18 + k * stepLon, 48.86, 280]);
+    }
+    // Out-and-back spur (~440 m total detour returning within 11 m of index 13)
+    const baseLon = 9.18 + 13 * stepLon;
+    coords.push([baseLon, 48.861, 282]);
+    coords.push([baseLon, 48.862, 284]);
+    const spurTip = { lat: 48.862, lon: baseLon };
+    coords.push([baseLon + 0.0001, 48.861, 282]);
+    coords.push([baseLon + 0.00015, 48.86005, 280]);
+    for (let k = 14; k < 28; k++) {
+      coords.push([9.18 + k * stepLon, 48.86, 280]);
+    }
+
+    const cumDistKm: number[] = [0];
+    for (let i = 1; i < coords.length; i++) {
+      const dx = (coords[i][0] - coords[i - 1][0]) * 73.2;
+      const dy = (coords[i][1] - coords[i - 1][1]) * 111.3;
+      cumDistKm.push(cumDistKm[i - 1] + Math.hypot(dx, dy));
+    }
+    const surfaces = coords.map(() => 'asphalt' as const);
+    return { coords, surfaces, cumDistKm, spurTip };
+  }
+
+  it('removes an unprotected short out-and-back spur', () => {
+    const { coords, surfaces, cumDistKm } = buildTrackWithSpur();
+    const wps: Waypoint[] = [
+      { id: 'wp-start', lat: 48.86, lon: 9.18, label: 'Start' },
+      { id: 'wp-end', lat: 48.86, lon: 9.207, label: 'End' },
+    ];
+
+    const res = trimResidualBacktracks(coords, surfaces, cumDistKm, wps);
+    expect(res.trimmed).toBe(true);
+    expect(res.coords.length).toBeLessThan(coords.length);
+  });
+
+  it('preserves a spur when a user-selected stop sits inside it', () => {
+    const { coords, surfaces, cumDistKm, spurTip } = buildTrackWithSpur();
+    const wps: Waypoint[] = [
+      { id: 'wp-start', lat: 48.86, lon: 9.18, label: 'Start' },
+      { id: 'wp-stop-water-1', lat: spurTip.lat, lon: spurTip.lon, label: 'Water Tap', isPoi: true },
+      { id: 'wp-end', lat: 48.86, lon: 9.207, label: 'End' },
+    ];
+
+    const res = trimResidualBacktracks(coords, surfaces, cumDistKm, wps);
+    expect(res.trimmed).toBe(false);
+    expect(res.coords.length).toBe(coords.length);
+  });
+});
+
+describe('routeFromWaypoints and generateSmartRoute', () => {
+  function makeMockBrouterResponse(lengthMeters = 35000) {
+    return new Response(
+      JSON.stringify({
+        features: [
+          {
+            geometry: {
+              coordinates: [
+                [9.18, 48.86, 280],
+                [9.20, 48.87, 305],
+                [9.22, 48.88, 290],
+                [9.18, 48.86, 280],
+              ],
+            },
+            properties: {
+              'track-length': String(lengthMeters),
+              'filtered ascend': '240',
+              'total-time': '5400',
+              messages: [
+                ['Longitude', 'Latitude', 'Distance', 'WayTags'],
+                ['9200000', '48870000', '20000', 'highway=cycleway surface=asphalt'],
+                ['9220000', '48880000', '15000', 'highway=track surface=gravel'],
+              ],
+            },
+          },
+        ],
+      }),
+      { status: 200 }
+    );
+  }
+
+  it('requires at least two waypoints', async () => {
+    await expect(
+      routeFromWaypoints([{ id: 'only', lat: 48.86, lon: 9.18, label: 'Start' }], 'race', false)
+    ).rejects.toThrow('At least 2 waypoints are required.');
+  });
+
+  it('parses BRouter GeoJSON route, surface breakdown, elevation, and exports', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(makeMockBrouterResponse(35000)));
+    const wps: Waypoint[] = [
+      { id: 'wp-start', lat: 48.86, lon: 9.18, label: 'Start' },
+      { id: 'wp-end', lat: 48.88, lon: 9.22, label: 'End' },
+    ];
+
+    const route = await routeFromWaypoints(wps, 'race', false);
+    expect(route.distKm).toBe(35);
+    expect(route.ascentM).toBe(240);
+    expect(route.descentM).toBe(25);
+    expect(route.estMinutes).toBe(90);
+    expect(route.surfaces.asphalt).toBe(20000);
+    expect(route.surfaces.gravel).toBe(15000);
+    expect(route.gpx).toContain('<trkpt');
+    expect(route.tcx).toContain('<Course>');
+  });
+
+  it('builds point-to-point route directly from start and end', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(makeMockBrouterResponse(18500));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const cfg: RouteRequestConfig = {
+      mode: 'point_to_point',
+      start: { lat: 48.86, lon: 9.18, label: 'Kornwestheim' },
+      end: { lat: 48.89, lon: 9.20, label: 'Ludwigsburg' },
+      targetDistKm: 20,
+      elevationPref: 'flat',
+      bikeType: 'asphalt_tour',
+      weatherMode: 'auto',
+      includePois: false,
+      windAware: false,
+    };
+
+    const route = await generateSmartRoute(cfg, null, []);
+    expect(route.waypoints).toHaveLength(2);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const calledUrl = String(fetchMock.mock.calls[0][0]);
+    expect(calledUrl).toContain('profile=fastbike-verylowtraffic');
+  });
+
+  it('builds a 6-waypoint Pentagon-on-Perimeter roundtrip loop with wind-aware bearing', async () => {
+    const fetchMock = vi.fn().mockImplementation(() => Promise.resolve(makeMockBrouterResponse(35000)));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const weather: WeatherData = {
+      tempC: 14,
+      windKmh: 22,
+      windDirDeg: 270,
+      windDirLabel: 'W',
+      tailwindDirLabel: 'E',
+      precipMm: 0,
+      recentRainMm: 0,
+      weatherCode: 0,
+      summary: 'Clear',
+      advice: 'Breezy',
+      isDampOrCold: false,
+    };
+
+    const cfg: RouteRequestConfig = {
+      mode: 'roundtrip',
+      start: { lat: 48.86, lon: 9.18, label: 'Kornwestheim' },
+      targetDistKm: 35,
+      elevationPref: 'rolling',
+      bikeType: 'race',
+      weatherMode: 'auto',
+      includePois: true,
+      windAware: true,
+    };
+
+    const route = await generateSmartRoute(cfg, weather, []);
+    expect(route.waypoints).toHaveLength(6);
+    expect(route.waypoints[0].id).toBe('wp-start');
+    expect(route.waypoints[5].id).toBe('wp-end');
+    // Headwind out (~West -> lower lon)
+    expect(route.waypoints[1].lon).toBeLessThan(cfg.start.lon + 0.05);
+  });
+});

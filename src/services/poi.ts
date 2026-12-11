@@ -7,23 +7,25 @@ export async function fetchNearbyPois(
   lon: number,
   radiusMeters: number
 ): Promise<POI[]> {
-  const clampedRadius = Math.min(Math.max(radiusMeters, 3000), 25000);
+  const clampedRadius = Math.min(Math.max(radiusMeters, 3000), 12000);
   const query = `
-    [out:json][timeout:10];
+    [out:json][timeout:4];
     (
       node["tourism"="viewpoint"]["name"](around:${clampedRadius},${lat},${lon});
-      node["historic"="castle"]["name"](around:${clampedRadius},${lat},${lon});
-      node["amenity"="cafe"]["name"](around:${clampedRadius},${lat},${lon});
-      node["natural"="peak"]["name"](around:${clampedRadius},${lat},${lon});
+      node["historic"~"^(castle|monument|ruins)$"]["name"](around:${clampedRadius},${lat},${lon});
     );
-    out body 40;
+    out body 30;
   `;
+
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 4500);
 
   try {
     const res = await fetch('https://overpass-api.de/api/interpreter', {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: `data=${encodeURIComponent(query)}`,
+      signal: controller.signal,
     });
     if (!res.ok) return [];
     const data = await res.json();
@@ -34,9 +36,7 @@ export async function fetchNearbyPois(
       .map((el: any): POI => {
         const t = el.tags;
         let category: POI['category'] = 'viewpoint';
-        if (t.historic === 'castle') category = 'castle';
-        else if (t.amenity === 'cafe') category = 'cafe';
-        else if (t.natural === 'peak') category = 'peak';
+        if (t.historic) category = 'castle';
 
         return {
           id: String(el.id),
@@ -48,6 +48,8 @@ export async function fetchNearbyPois(
       });
   } catch {
     return [];
+  } finally {
+    clearTimeout(timeoutId);
   }
 }
 

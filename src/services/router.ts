@@ -405,21 +405,45 @@ export async function routeFromWaypoints(
   };
 }
 
-function chooseLoopBearing(config: RouteRequestConfig, weather: WeatherData | null): number {
+function chooseLoopBearing(
+  config: RouteRequestConfig,
+  weather: WeatherData | null
+): { theta: number; clockwise: boolean } {
+  const useWind =
+    config.windAware &&
+    (config.weatherMode === 'windy' || (weather !== null && weather.windKmh >= 12));
+
+  const distToStuttgartCenter = haversineKm(config.start.lat, config.start.lon, 48.778, 9.180);
+  const nearStuttgartSuburbs = distToStuttgartCenter > 2.5 && distToStuttgartCenter < 18.0;
+  const bearingToStuttgart = nearStuttgartSuburbs
+    ? bearingDeg(config.start.lat, config.start.lon, 48.778, 9.180)
+    : 0;
+
+  if (useWind) {
+    const windFrom = weather ? weather.windDirDeg : 240;
+    const offsets = [0, 0, 22, -22, 38, -38];
+    const offset = offsets[loopVariationCounter % offsets.length];
+    let theta = (windFrom + offset + 360) % 360;
+    const clockwise = loopVariationCounter % 2 === 0;
+
+    if (nearStuttgartSuburbs && angularDiff(theta, bearingToStuttgart) < 28) {
+      const nudge = ((theta - bearingToStuttgart + 360) % 360) < 180 ? 32 : -32;
+      theta = (theta + nudge + 360) % 360;
+    }
+
+    loopVariationCounter++;
+    return { theta, clockwise };
+  }
+
   let candidates = [45, 305, 105, 250, 15, 335, 75, 215];
 
-  // If starting near Stuttgart (within 18 km of Schlossplatz, outside immediate center > 2.5 km),
-  // avoid pointing loops directly through downtown Stuttgart traffic.
-  const distToStuttgartCenter = haversineKm(config.start.lat, config.start.lon, 48.778, 9.180);
-  if (distToStuttgartCenter > 2.5 && distToStuttgartCenter < 18.0) {
-    const bearingToStuttgart = bearingDeg(config.start.lat, config.start.lon, 48.778, 9.180);
+  if (nearStuttgartSuburbs) {
     const filtered = candidates.filter((b) => angularDiff(b, bearingToStuttgart) > 38);
     if (filtered.length >= 2) {
       candidates = filtered;
     }
   }
 
-  // Order candidates by elevation preference
   if (config.elevationPref === 'flat') {
     const valleyBearings = new Set([15, 45, 75, 305, 335]);
     candidates.sort((a, b) => Number(valleyBearings.has(b)) - Number(valleyBearings.has(a)));
@@ -432,18 +456,10 @@ function chooseLoopBearing(config: RouteRequestConfig, weather: WeatherData | nu
     });
   }
 
-  // On windy days, prioritize starting roughly into the headwind on the first variation
-  if (
-    loopVariationCounter === 0 &&
-    (config.weatherMode === 'windy' || (weather && weather.windKmh >= 15))
-  ) {
-    const windDir = weather ? weather.windDirDeg : 240;
-    candidates.sort((a, b) => angularDiff(a, windDir) - angularDiff(b, windDir));
-  }
-
-  const chosen = candidates[loopVariationCounter % candidates.length];
+  const idx = loopVariationCounter % candidates.length;
+  const clockwise = Math.floor(loopVariationCounter / candidates.length) % 2 === 0;
   loopVariationCounter++;
-  return chosen;
+  return { theta: candidates[idx], clockwise };
 }
 
 function pickBestAnchorOrPoi(
@@ -590,17 +606,24 @@ export async function generateSmartRoute(
     );
   }
 
-  const theta = chooseLoopBearing(config, weather);
+  const { theta, clockwise } = chooseLoopBearing(config, weather);
   let radiusKm = Math.max(1.5, config.targetDistKm / (5.878 * 1.28));
 
   const buildLoopWaypoints = (rad: number): Waypoint[] => {
     const center = destinationPoint(config.start.lat, config.start.lon, theta, rad);
-    const angles = [
-      (theta - 108 + 360) % 360,
-      (theta - 36 + 360) % 360,
-      (theta + 36) % 360,
-      (theta + 108) % 360,
-    ];
+    const angles = clockwise
+      ? [
+          (theta - 108 + 360) % 360,
+          (theta - 36 + 360) % 360,
+          (theta + 36) % 360,
+          (theta + 108) % 360,
+        ]
+      : [
+          (theta + 108) % 360,
+          (theta + 36) % 360,
+          (theta - 36 + 360) % 360,
+          (theta - 108 + 360) % 360,
+        ];
     const usedIds = new Set<string>();
 
     const viaWps: Waypoint[] = angles.map((angle, idx) => {

@@ -29,6 +29,8 @@ export interface WeatherData {
   tempC: number;
   windKmh: number;
   windDirDeg: number;
+  windDirLabel: string;
+  tailwindDirLabel: string;
   precipMm: number;
   recentRainMm: number;
   weatherCode: number;
@@ -72,4 +74,5 @@ export interface RouteRequestConfig {
   bikeType: BikeType;
   weatherMode: WeatherMode;
   includePois: boolean;
+  windAware: boolean;
 }

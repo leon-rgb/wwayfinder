@@ -9,6 +9,40 @@ import type {
   WeatherData,
 } from '../types';
 
+interface RegionalAnchor {
+  id: string;
+  lat: number;
+  lon: number;
+  name: string;
+}
+
+// Curated through-road cycling corridor anchors around Stuttgart, Kornwestheim & Ludwigsburg
+// (Neckartal-Radweg, Glemstal-Radweg, Remstal-Radweg, Solitudeallee, Strohgäu & Bottwartal edge)
+const REGIONAL_CYCLING_ANCHORS: RegionalAnchor[] = [
+  { id: 'anchor-aldingen', lat: 48.8712, lon: 9.2555, name: 'Neckartal-Radweg · Remseck-Aldingen' },
+  { id: 'anchor-zugwiesen', lat: 48.8878, lon: 9.2665, name: 'Neckarbiotop Zugwiesen' },
+  { id: 'anchor-hochdorf', lat: 48.9020, lon: 9.2990, name: 'Hochdorf Panorama Ridge' },
+  { id: 'anchor-affalterbach', lat: 48.9205, lon: 9.3190, name: 'Affalterbach Plateau' },
+  { id: 'anchor-marbach', lat: 48.9425, lon: 9.2485, name: 'Marbach–Benningen Neckar Bridge' },
+  { id: 'anchor-hoheneck', lat: 48.9125, lon: 9.2115, name: 'Ludwigsburg-Hoheneck Neckar' },
+  { id: 'anchor-freiberg', lat: 48.9345, lon: 9.1930, name: 'Freiberg am Neckar' },
+  { id: 'anchor-hohenasperg', lat: 48.9100, lon: 9.1380, name: 'Hohenasperg Ridge' },
+  { id: 'anchor-markgroeningen', lat: 48.9045, lon: 9.0805, name: 'Glemstal-Radweg · Markgröningen' },
+  { id: 'anchor-nippenburg', lat: 48.8750, lon: 9.0550, name: 'Schwieberdingen · Nippenburg' },
+  { id: 'anchor-unterriexingen', lat: 48.9365, lon: 9.0525, name: 'Enztal · Unterriexingen' },
+  { id: 'anchor-solitudeallee', lat: 48.8475, lon: 9.1670, name: 'Solitudeallee Cycleway' },
+  { id: 'anchor-solitude', lat: 48.7868, lon: 9.0842, name: 'Schloss Solitude Road' },
+  { id: 'anchor-krummbachtal', lat: 48.7650, lon: 9.0760, name: 'Krummbachtal Road' },
+  { id: 'anchor-baerensee', lat: 48.7585, lon: 9.0970, name: 'Rotwildpark · Bärensee Road' },
+  { id: 'anchor-neckarrems', lat: 48.8675, lon: 9.2775, name: 'Remstal-Radweg · Neckarrems' },
+  { id: 'anchor-waiblingen', lat: 48.8330, lon: 9.3175, name: 'Waiblingen Talaue · Rems' },
+  { id: 'anchor-muehlhausen', lat: 48.8415, lon: 9.2285, name: 'Neckartal-Radweg · Mühlhausen' },
+  { id: 'anchor-poppenweiler', lat: 48.9065, lon: 9.2610, name: 'Poppenweiler Neckar Slope' },
+  { id: 'anchor-ditzingen', lat: 48.8265, lon: 9.0675, name: 'Glemstal · Ditzingen' },
+];
+
+let loopVariationCounter = 0;
+
 function haversineKm(lat1: number, lon1: number, lat2: number, lon2: number): number {
   const R = 6371.0;
   const dLat = ((lat2 - lat1) * Math.PI) / 180;
@@ -24,11 +58,11 @@ function haversineKm(lat1: number, lon1: number, lat2: number, lon2: number): nu
 function destinationPoint(
   lat: number,
   lon: number,
-  bearingDeg: number,
+  bearingDegVal: number,
   distKm: number
 ): { lat: number; lon: number } {
   const R = 6371.0;
-  const brng = (bearingDeg * Math.PI) / 180;
+  const brng = (bearingDegVal * Math.PI) / 180;
   const lat1 = (lat * Math.PI) / 180;
   const lon1 = (lon * Math.PI) / 180;
   const dR = distKm / R;
@@ -49,15 +83,30 @@ function destinationPoint(
   };
 }
 
+function bearingDeg(lat1: number, lon1: number, lat2: number, lon2: number): number {
+  const y = Math.sin(((lon2 - lon1) * Math.PI) / 180) * Math.cos((lat2 * Math.PI) / 180);
+  const x =
+    Math.cos((lat1 * Math.PI) / 180) * Math.sin((lat2 * Math.PI) / 180) -
+    Math.sin((lat1 * Math.PI) / 180) *
+      Math.cos((lat2 * Math.PI) / 180) *
+      Math.cos(((lon2 - lon1) * Math.PI) / 180);
+  return ((Math.atan2(y, x) * 180) / Math.PI + 360) % 360;
+}
+
+function angularDiff(a: number, b: number): number {
+  const diff = Math.abs(a - b) % 360;
+  return diff > 180 ? 360 - diff : diff;
+}
+
 export function selectBrouterProfile(
   bikeType: BikeType,
-  isDampOrCold: boolean
+  _isDampOrCold: boolean
 ): string {
   switch (bikeType) {
     case 'race':
-      return isDampOrCold ? 'fastbike' : 'fastbike-lowtraffic';
-    case 'asphalt_tour':
       return 'fastbike-lowtraffic';
+    case 'asphalt_tour':
+      return 'fastbike-verylowtraffic';
     case 'gravel':
       return 'trekking';
     case 'mtb':
@@ -189,6 +238,105 @@ ${pts}
 </TrainingCenterDatabase>`;
 }
 
+function computeCumDist(coords: [number, number, number][]): {
+  cumDistKm: number[];
+  descentM: number;
+} {
+  const cumDistKm: number[] = [0];
+  let descentM = 0;
+  for (let i = 1; i < coords.length; i++) {
+    cumDistKm.push(
+      cumDistKm[i - 1] + haversineKm(coords[i - 1][1], coords[i - 1][0], coords[i][1], coords[i][0])
+    );
+    const diff = coords[i][2] - coords[i - 1][2];
+    if (diff < 0) descentM += Math.abs(diff);
+  }
+  return { cumDistKm, descentM };
+}
+
+function trimResidualBacktracks(
+  coords: [number, number, number][],
+  coordSurfaces: SurfaceCategory[],
+  cumDistKm: number[],
+  waypoints: Waypoint[]
+): {
+  coords: [number, number, number][];
+  coordSurfaces: SurfaceCategory[];
+  cumDistKm: number[];
+  descentM: number;
+  trimmed: boolean;
+} {
+  if (coords.length < 24) {
+    const { descentM } = computeCumDist(coords);
+    return { coords, coordSurfaces, cumDistKm, descentM, trimmed: false };
+  }
+
+  const protectedWps = waypoints.slice(1, -1).filter(
+    (wp) => wp.isPoi || wp.id.startsWith('wp-custom-') || wp.id.startsWith('wp-stop-')
+  );
+
+  const removeRanges: [number, number][] = [];
+  let i = 8;
+  while (i < coords.length - 9) {
+    let bestJ = -1;
+    for (let j = Math.min(coords.length - 8, i + 100); j >= i + 3; j--) {
+      const span = cumDistKm[j] - cumDistKm[i];
+      if (span < 0.06 || span > 2.5) continue;
+      const d = haversineKm(coords[i][1], coords[i][0], coords[j][1], coords[j][0]);
+      if (d < 0.022) {
+        bestJ = j;
+        break;
+      }
+    }
+
+    if (bestJ !== -1) {
+      const stubPoints = coords.slice(i + 1, bestJ);
+      const hasProtectedStop = protectedWps.some((wp) =>
+        stubPoints.some(([lon, lat]) => haversineKm(wp.lat, wp.lon, lat, lon) < 0.12)
+      );
+      if (!hasProtectedStop) {
+        removeRanges.push([i + 1, bestJ]);
+      }
+      i = bestJ + 1;
+    } else {
+      i++;
+    }
+  }
+
+  if (removeRanges.length === 0) {
+    const { descentM } = computeCumDist(coords);
+    return { coords, coordSurfaces, cumDistKm, descentM, trimmed: false };
+  }
+
+  const newCoords: [number, number, number][] = [];
+  const newSurfaces: SurfaceCategory[] = [];
+  let rangeIdx = 0;
+
+  for (let idx = 0; idx < coords.length; idx++) {
+    while (rangeIdx < removeRanges.length && idx >= removeRanges[rangeIdx][1]) {
+      rangeIdx++;
+    }
+    if (
+      rangeIdx < removeRanges.length &&
+      idx >= removeRanges[rangeIdx][0] &&
+      idx < removeRanges[rangeIdx][1]
+    ) {
+      continue;
+    }
+    newCoords.push(coords[idx]);
+    newSurfaces.push(coordSurfaces[idx] ?? 'other');
+  }
+
+  const recomputed = computeCumDist(newCoords);
+  return {
+    coords: newCoords,
+    coordSurfaces: newSurfaces,
+    cumDistKm: recomputed.cumDistKm,
+    descentM: recomputed.descentM,
+    trimmed: true,
+  };
+}
+
 export async function routeFromWaypoints(
   waypoints: Waypoint[],
   bikeType: BikeType,
@@ -213,22 +361,30 @@ export async function routeFromWaypoints(
   if (!feature) throw new Error('No route found between selected waypoints.');
 
   const props = feature.properties || {};
-  const coords: [number, number, number][] = feature.geometry.coordinates;
+  const rawCoords: [number, number, number][] = feature.geometry.coordinates;
+  const rawMetrics = computeCumDist(rawCoords);
 
-  const cumDistKm: number[] = [0];
-  let descentM = 0;
-  for (let i = 1; i < coords.length; i++) {
-    cumDistKm.push(
-      cumDistKm[i - 1] + haversineKm(coords[i - 1][1], coords[i - 1][0], coords[i][1], coords[i][0])
-    );
-    const diff = coords[i][2] - coords[i - 1][2];
-    if (diff < 0) descentM += Math.abs(diff);
-  }
+  const { surfaces, coordSurfaces: rawCoordSurfaces } = parseSurfaces(
+    props.messages || [],
+    rawMetrics.cumDistKm
+  );
 
-  const distKm = Math.round((Number(props['track-length']) / 1000) * 10) / 10;
+  const trimmedResult = trimResidualBacktracks(
+    rawCoords,
+    rawCoordSurfaces,
+    rawMetrics.cumDistKm,
+    waypoints
+  );
+
+  const coords = trimmedResult.coords;
+  const coordSurfaces = trimmedResult.coordSurfaces;
+  const cumDistKm = trimmedResult.cumDistKm;
+
+  const rawDistKm = Number(props['track-length']) / 1000;
+  const finalTrackKm = cumDistKm[cumDistKm.length - 1] || rawDistKm;
+  const distKm = Math.round((trimmedResult.trimmed ? finalTrackKm : rawDistKm) * 10) / 10;
   const ascentM = Math.round(Number(props['filtered ascend']) || 0);
   const estMinutes = Math.round((Number(props['total-time']) || 0) / 60);
-  const { surfaces, coordSurfaces } = parseSurfaces(props.messages || [], cumDistKm);
 
   const gpx = buildGpx(coords, routeName);
   const tcx = buildTcx(coords, cumDistKm, routeName);
@@ -239,7 +395,7 @@ export async function routeFromWaypoints(
     cumDistKm,
     distKm,
     ascentM,
-    descentM: Math.round(descentM),
+    descentM: Math.round(trimmedResult.descentM),
     estMinutes,
     surfaces,
     gpx,
@@ -249,82 +405,165 @@ export async function routeFromWaypoints(
   };
 }
 
-function pickBestPoiInSector(
+function chooseLoopBearing(config: RouteRequestConfig, weather: WeatherData | null): number {
+  let candidates = [45, 305, 105, 250, 15, 335, 75, 215];
+
+  // If starting near Stuttgart (within 18 km of Schlossplatz, outside immediate center > 2.5 km),
+  // avoid pointing loops directly through downtown Stuttgart traffic.
+  const distToStuttgartCenter = haversineKm(config.start.lat, config.start.lon, 48.778, 9.180);
+  if (distToStuttgartCenter > 2.5 && distToStuttgartCenter < 18.0) {
+    const bearingToStuttgart = bearingDeg(config.start.lat, config.start.lon, 48.778, 9.180);
+    const filtered = candidates.filter((b) => angularDiff(b, bearingToStuttgart) > 38);
+    if (filtered.length >= 2) {
+      candidates = filtered;
+    }
+  }
+
+  // Order candidates by elevation preference
+  if (config.elevationPref === 'flat') {
+    const valleyBearings = new Set([15, 45, 75, 305, 335]);
+    candidates.sort((a, b) => Number(valleyBearings.has(b)) - Number(valleyBearings.has(a)));
+  } else if (config.elevationPref === 'hilly') {
+    const hillOrder = [250, 105, 45, 215];
+    candidates.sort((a, b) => {
+      const ia = hillOrder.indexOf(a);
+      const ib = hillOrder.indexOf(b);
+      return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
+    });
+  }
+
+  // On windy days, prioritize starting roughly into the headwind on the first variation
+  if (
+    loopVariationCounter === 0 &&
+    (config.weatherMode === 'windy' || (weather && weather.windKmh >= 15))
+  ) {
+    const windDir = weather ? weather.windDirDeg : 240;
+    candidates.sort((a, b) => angularDiff(a, windDir) - angularDiff(b, windDir));
+  }
+
+  const chosen = candidates[loopVariationCounter % candidates.length];
+  loopVariationCounter++;
+  return chosen;
+}
+
+function pickBestAnchorOrPoi(
   startLat: number,
   startLon: number,
-  targetLat: number,
-  targetLon: number,
+  vertexLat: number,
+  vertexLon: number,
   pois: POI[],
   usedIds: Set<string>,
-  maxRadiusKm: number
-): POI | null {
-  let best: POI | null = null;
+  radKm: number
+): { id: string; lat: number; lon: number; label: string; isPoi: boolean } | null {
+  const maxAnchorDist = Math.min(2.0, radKm * 0.48);
+  let bestAnchor: RegionalAnchor | null = null;
+  let bestAnchorDist = Infinity;
+
+  for (const anchor of REGIONAL_CYCLING_ANCHORS) {
+    if (usedIds.has(anchor.id)) continue;
+    const distFromStart = haversineKm(startLat, startLon, anchor.lat, anchor.lon);
+    const distFromVertex = haversineKm(vertexLat, vertexLon, anchor.lat, anchor.lon);
+    if (distFromStart <= 2.0 || distFromVertex > maxAnchorDist) continue;
+    if (distFromVertex < bestAnchorDist) {
+      bestAnchorDist = distFromVertex;
+      bestAnchor = anchor;
+    }
+  }
+
+  if (bestAnchor) {
+    return {
+      id: `wp-poi-${bestAnchor.id}`,
+      lat: bestAnchor.lat,
+      lon: bestAnchor.lon,
+      label: bestAnchor.name,
+      isPoi: true,
+    };
+  }
+
+  const maxPoiDist = Math.min(1.8, radKm * 0.42);
+  let bestPoi: POI | null = null;
   let bestScore = Infinity;
 
   for (const poi of pois) {
     if (usedIds.has(poi.id)) continue;
-    const distFromTarget = haversineKm(targetLat, targetLon, poi.lat, poi.lon);
     const distFromStart = haversineKm(startLat, startLon, poi.lat, poi.lon);
-    if (distFromStart < 2.0 || distFromTarget > maxRadiusKm * 0.65) continue;
-
-    // Prefer viewpoints & castles slightly over cafes
-    const bonus = poi.category === 'viewpoint' || poi.category === 'castle' ? 0.75 : 1.0;
-    const score = distFromTarget * bonus;
+    const distFromVertex = haversineKm(vertexLat, vertexLon, poi.lat, poi.lon);
+    if (distFromStart <= 2.0 || distFromVertex > maxPoiDist) continue;
+    const bonus = poi.category === 'viewpoint' || poi.category === 'castle' ? 0.8 : 1.0;
+    const score = distFromVertex * bonus;
     if (score < bestScore) {
       bestScore = score;
-      best = poi;
+      bestPoi = poi;
     }
   }
-  return best;
+
+  if (bestPoi) {
+    return {
+      id: `wp-poi-${bestPoi.id}`,
+      lat: bestPoi.lat,
+      lon: bestPoi.lon,
+      label: bestPoi.name,
+      isPoi: true,
+    };
+  }
+
+  return null;
 }
 
-function bearingDeg(lat1: number, lon1: number, lat2: number, lon2: number): number {
-  const y = Math.sin(((lon2 - lon1) * Math.PI) / 180) * Math.cos((lat2 * Math.PI) / 180);
-  const x =
-    Math.cos((lat1 * Math.PI) / 180) * Math.sin((lat2 * Math.PI) / 180) -
-    Math.sin((lat1 * Math.PI) / 180) *
-      Math.cos((lat2 * Math.PI) / 180) *
-      Math.cos(((lon2 - lon1) * Math.PI) / 180);
-  return ((Math.atan2(y, x) * 180) / Math.PI + 360) % 360;
-}
-
-function findUturnSpikes(
+function snapWaypointsOutOfSpurs(
+  waypoints: Waypoint[],
   coords: [number, number, number][],
   cumDistKm: number[]
-): [number, number][] {
-  const spikes: [number, number][] = [];
-  for (let i = 0; i < coords.length - 6; i += 2) {
-    for (let j = i + 4; j < Math.min(coords.length, i + 220); j += 2) {
-      const pathDist = cumDistKm[j] - cumDistKm[i];
-      if (pathDist < 0.14 || pathDist > 10.0) continue;
-      const straight = haversineKm(coords[i][1], coords[i][0], coords[j][1], coords[j][0]);
-      if (straight < 0.065) {
-        const mid = Math.floor((i + j) / 2);
-        spikes.push([coords[mid][1], coords[mid][0]]);
-        i = j;
-        break;
+): { waypoints: Waypoint[]; changed: boolean; removedKm: number } {
+  const newWps = waypoints.map((w) => ({ ...w }));
+  let changed = false;
+  let removedKm = 0;
+  const n = coords.length;
+  if (n < 10) return { waypoints: newWps, changed: false, removedKm: 0 };
+
+  for (let idx = 1; idx < newWps.length - 1; idx++) {
+    const wp = newWps[idx];
+    let p = 0;
+    let minWpDist = Infinity;
+    for (let k = 0; k < n; k++) {
+      const d = haversineKm(wp.lat, wp.lon, coords[k][1], coords[k][0]);
+      if (d < minWpDist) {
+        minWpDist = d;
+        p = k;
       }
     }
-  }
-  return spikes;
-}
 
-async function snapToThroughRoad(lat: number, lon: number): Promise<{ lat: number; lon: number }> {
-  const query = `[out:json][timeout:5];way["highway"~"^(secondary|tertiary|unclassified)$"](around:900,${lat.toFixed(5)},${lon.toFixed(5)});node(w);out qt 1;`;
-  try {
-    const res = await fetch('https://overpass-api.de/api/interpreter', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: `data=${encodeURIComponent(query)}`,
-    });
-    if (!res.ok) return { lat, lon };
-    const data = await res.json();
-    const el = data.elements?.[0];
-    if (el?.lat && el?.lon) return { lat: el.lat, lon: el.lon };
-  } catch {
-    // fallback to original coordinate
+    let bestNeck: { i: number; j: number; d: number; span: number } | null = null;
+    const iStart = Math.max(0, p - 240);
+    const jEnd = Math.min(n - 1, p + 240);
+
+    for (let i = iStart; i < p; i++) {
+      if (cumDistKm[p] - cumDistKm[i] > 6.5) continue;
+      for (let j = p + 1; j <= jEnd; j++) {
+        const span = cumDistKm[j] - cumDistKm[i];
+        if (span < 0.08 || span > 11.0) continue;
+        const d = haversineKm(coords[i][1], coords[i][0], coords[j][1], coords[j][0]);
+        if ((d < 0.032 && span > 0.08) || (d < 0.075 && span > Math.max(0.22, d * 10.0))) {
+          if (!bestNeck || span > bestNeck.span) {
+            bestNeck = { i, j, d, span };
+          }
+        }
+      }
+    }
+
+    if (bestNeck) {
+      const pick = Math.min(n - 1, bestNeck.j + 1);
+      newWps[idx] = {
+        ...wp,
+        lat: coords[pick][1],
+        lon: coords[pick][0],
+      };
+      changed = true;
+      removedKm += Math.max(0, bestNeck.span - bestNeck.d);
+    }
   }
-  return { lat, lon };
+
+  return { waypoints: newWps, changed, removedKm };
 }
 
 export async function generateSmartRoute(
@@ -351,67 +590,42 @@ export async function generateSmartRoute(
     );
   }
 
-  let radiusKm = Math.max(2.0, config.targetDistKm / (2 * Math.PI * 1.35));
+  const theta = chooseLoopBearing(config, weather);
+  let radiusKm = Math.max(1.5, config.targetDistKm / (5.878 * 1.28));
 
-  let baseBearing = 65;
-  if (config.weatherMode === 'windy' || (weather && weather.windKmh >= 15)) {
-    baseBearing = weather ? weather.windDirDeg : 240;
-  } else if (isDampOrCold) {
-    baseBearing = 55;
-  } else {
-    baseBearing = Math.floor(Math.random() * 360);
-  }
-
-  const excludedPoiIds = new Set<string>();
-
-  const buildLoopWaypoints = async (rad: number): Promise<Waypoint[]> => {
-    const bearings = [
-      baseBearing,
-      (baseBearing + 85) % 360,
-      (baseBearing + 175) % 360,
-      (baseBearing + 265) % 360,
+  const buildLoopWaypoints = (rad: number): Waypoint[] => {
+    const center = destinationPoint(config.start.lat, config.start.lon, theta, rad);
+    const angles = [
+      (theta - 108 + 360) % 360,
+      (theta - 36 + 360) % 360,
+      (theta + 36) % 360,
+      (theta + 108) % 360,
     ];
-    const usedIds = new Set<string>(excludedPoiIds);
+    const usedIds = new Set<string>();
 
-    const viaWps = await Promise.all(
-      bearings.map(async (b, idx): Promise<Waypoint> => {
-        const target = destinationPoint(config.start.lat, config.start.lon, b, rad);
-        if (config.includePois && pois.length > 0) {
-          const poi = pickBestPoiInSector(
-            config.start.lat,
-            config.start.lon,
-            target.lat,
-            target.lon,
-            pois,
-            usedIds,
-            rad
-          );
-          if (poi) {
-            usedIds.add(poi.id);
-            return {
-              id: `wp-poi-${poi.id}`,
-              lat: poi.lat,
-              lon: poi.lon,
-              label: poi.name,
-              isPoi: true,
-            };
-          }
+    const viaWps: Waypoint[] = angles.map((angle, idx) => {
+      const vertex = destinationPoint(center.lat, center.lon, angle, rad);
+      if (config.includePois) {
+        const picked = pickBestAnchorOrPoi(
+          config.start.lat,
+          config.start.lon,
+          vertex.lat,
+          vertex.lon,
+          pois,
+          usedIds,
+          rad
+        );
+        if (picked) {
+          usedIds.add(picked.id.replace('wp-poi-', ''));
+          return picked;
         }
-        const snapped = await snapToThroughRoad(target.lat, target.lon);
-        return {
-          id: `wp-${idx + 1}`,
-          lat: snapped.lat,
-          lon: snapped.lon,
-          label: `Via Point ${idx + 1}`,
-        };
-      })
-    );
-
-    // Sort intermediate waypoints monotonically around baseBearing so the loop never crosses itself
-    viaWps.sort((a, b) => {
-      const ba = (bearingDeg(config.start.lat, config.start.lon, a.lat, a.lon) - baseBearing + 360) % 360;
-      const bb = (bearingDeg(config.start.lat, config.start.lon, b.lat, b.lon) - baseBearing + 360) % 360;
-      return ba - bb;
+      }
+      return {
+        id: `wp-${idx + 1}`,
+        lat: vertex.lat,
+        lon: vertex.lon,
+        label: `Via Point ${idx + 1}`,
+      };
     });
 
     return [
@@ -426,60 +640,29 @@ export async function generateSmartRoute(
     ];
   };
 
-  const cleanSpikes = async (
-    wps: Waypoint[],
-    currentRoute: GeneratedRoute
-  ): Promise<{ waypoints: Waypoint[]; route: GeneratedRoute }> => {
-    const spikes = findUturnSpikes(currentRoute.coords, currentRoute.cumDistKm);
-    if (spikes.length === 0 || wps.length <= 4) {
-      return { waypoints: wps, route: currentRoute };
-    }
-    const cleaned = wps.filter((wp, idx) => {
-      if (idx === 0 || idx === wps.length - 1) return true;
-      const nearSpike = spikes.some(([sLat, sLon]) => haversineKm(wp.lat, wp.lon, sLat, sLon) < 0.75);
-      if (nearSpike) {
-        if (wp.isPoi) excludedPoiIds.add(wp.id.replace('wp-poi-', ''));
-        return false;
-      }
-      return true;
-    });
-    if (cleaned.length !== wps.length && cleaned.length >= 4) {
-      const rerouted = await routeFromWaypoints(
-        cleaned,
-        config.bikeType,
-        isDampOrCold,
-        pois,
-        `WWayfinder ${config.targetDistKm}km Loop`
-      );
-      return { waypoints: cleaned, route: rerouted };
-    }
-    return { waypoints: wps, route: currentRoute };
-  };
+  const routeName = `WWayfinder ${config.targetDistKm}km Loop`;
+  let waypoints = buildLoopWaypoints(radiusKm);
+  let route = await routeFromWaypoints(waypoints, config.bikeType, isDampOrCold, pois, routeName);
 
-  let waypoints = await buildLoopWaypoints(radiusKm);
-  let route = await routeFromWaypoints(
-    waypoints,
-    config.bikeType,
-    isDampOrCold,
-    pois,
-    `WWayfinder ${config.targetDistKm}km Loop`
-  );
-  ({ waypoints, route } = await cleanSpikes(waypoints, route));
+  let snap = snapWaypointsOutOfSpurs(waypoints, route.coords, route.cumDistKm);
+  const estCleanKm = Math.max(2.0, route.distKm - snap.removedKm);
+  const ratio = config.targetDistKm / estCleanKm;
 
-  // Calibrate radius up to 2 passes so final route stays close to targetDistKm
-  for (let pass = 0; pass < 2; pass++) {
-    const ratio = config.targetDistKm / Math.max(route.distKm, 1);
-    if (ratio >= 0.85 && ratio <= 1.15) break;
-    radiusKm = Math.max(1.5, radiusKm * ratio);
-    waypoints = await buildLoopWaypoints(radiusKm);
-    route = await routeFromWaypoints(
-      waypoints,
-      config.bikeType,
-      isDampOrCold,
-      pois,
-      `WWayfinder ${config.targetDistKm}km Loop`
-    );
-    ({ waypoints, route } = await cleanSpikes(waypoints, route));
+  if (ratio < 0.87 || ratio > 1.13) {
+    radiusKm = Math.max(1.5, radiusKm * Math.pow(ratio, 0.9));
+    waypoints = buildLoopWaypoints(radiusKm);
+    route = await routeFromWaypoints(waypoints, config.bikeType, isDampOrCold, pois, routeName);
+    snap = snapWaypointsOutOfSpurs(waypoints, route.coords, route.cumDistKm);
+  }
+
+  if (snap.changed) {
+    waypoints = snap.waypoints;
+    route = await routeFromWaypoints(waypoints, config.bikeType, isDampOrCold, pois, routeName);
+    const snap2 = snapWaypointsOutOfSpurs(waypoints, route.coords, route.cumDistKm);
+    if (snap2.changed) {
+      waypoints = snap2.waypoints;
+      route = await routeFromWaypoints(waypoints, config.bikeType, isDampOrCold, pois, routeName);
+    }
   }
 
   return route;

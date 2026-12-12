@@ -8,6 +8,8 @@ import {
   isNonCyclingSubject,
   isValidPhotoUrl,
   isVisibleLandmarkText,
+  KM_PER_PHOTO,
+  MAX_ROUTE_PHOTOS,
   scoreCyclingScenicText,
   selectPhotoSampleSpots,
 } from './photos';
@@ -68,7 +70,7 @@ describe('distanceToRoutePolylineM', () => {
 });
 
 describe('cycling & nature subject classification', () => {
-  it('blocks train stations, generic town articles, hospitals, civic buildings, and orthophotos while allowing scenic landmarks', () => {
+  it('blocks train stations, libraries, prisons, car shots, street signs, hospitals, and orthophotos while allowing scenic landmarks', () => {
     expect(isNonCyclingSubject('Bahnhof Kornwestheim', 'Bahnhof in Deutschland')).toBe(true);
     expect(isNonCyclingSubject('Bahnhof Asperg', 'Bahnhof in Deutschland')).toBe(true);
     expect(isNonCyclingSubject('Stadtbahnhaltestelle Brückenstraße')).toBe(true);
@@ -79,16 +81,22 @@ describe('cycling & nature subject classification', () => {
     expect(isNonCyclingSubject('Marbach am Neckar, Strohgasse 33')).toBe(true);
     expect(isNonCyclingSubject('Asperg', 'Stadt in Deutschland')).toBe(true);
     expect(isNonCyclingSubject('Justizvollzugskrankenhaus Hohenasperg', 'Krankenhaus zur Versorgung')).toBe(true);
+    expect(isNonCyclingSubject('Stadtbibliothek Freiberg am Neckar')).toBe(true);
+    expect(isNonCyclingSubject('JVA Stuttgart Stammheim 2')).toBe(true);
+    expect(isNonCyclingSubject('Mastschild 28042013 1')).toBe(true);
+    expect(isNonCyclingSubject('MG HS PHEV IMG 5522')).toBe(true);
 
-    // Scenic castles & fortresses stay allowed even when descriptions mention Stadtteil/Landkreis
+    // Scenic castles, fortresses & historic fountains stay allowed even when descriptions mention Stadtteil/Landkreis
     expect(isNonCyclingSubject('Festung Hohenasperg', 'Festung und Gefängnis in Baden-Württemberg')).toBe(false);
     expect(isNonCyclingSubject('Schloss Remseck', 'Schloss im Stadtteil Neckarrems im Landkreis Ludwigsburg')).toBe(false);
     expect(isNonCyclingSubject('Staustufe Aldingen', 'Schleuse am Neckar mit Stauwehr')).toBe(false);
+    expect(isNonCyclingSubject('Wettebrunnen Markgröningen Web')).toBe(false);
     expect(isNonCyclingSubject('Solitudeallee 2011')).toBe(false);
   });
 
-  it('scores cycling roads, castles, fortresses, and nature positively while ignoring bare panoramio town uploads', () => {
+  it('scores cycling roads, castles, fortresses, streams, and nature positively while ignoring bare panoramio town uploads', () => {
     expect(scoreCyclingScenicText('Neckarradweg bei Remseck')).toBeGreaterThanOrEqual(10);
+    expect(scoreCyclingScenicText('Metter (Fluss)')).toBeGreaterThan(0);
     expect(scoreCyclingScenicText('Festung Hohenasperg')).toBeGreaterThan(0);
     expect(scoreCyclingScenicText('Schloss Remseck')).toBeGreaterThan(0);
     expect(scoreCyclingScenicText('Solitudeallee')).toBeGreaterThan(0);
@@ -105,7 +113,10 @@ describe('cycling & nature subject classification', () => {
 });
 
 describe('selectPhotoSampleSpots', () => {
-  it('enforces max 5 spots and at most 1 spot per 10 km across route lengths', () => {
+  it('enforces max 10 spots and at most 1 spot per 5 km across route lengths', () => {
+    expect(MAX_ROUTE_PHOTOS).toBe(10);
+    expect(KM_PER_PHOTO).toBe(5);
+
     const wps: Waypoint[] = [
       { id: 'wp-start', lat: 48.86, lon: 9.18, label: 'Start' },
       { id: 'wp-end', lat: 49.06, lon: 9.38, label: 'End' },
@@ -115,27 +126,38 @@ describe('selectPhotoSampleSpots', () => {
     expect(selectPhotoSampleSpots(r8.coords, r8.cumDistKm, wps)).toHaveLength(1);
 
     const r15 = buildLinearRoute(15);
-    expect(selectPhotoSampleSpots(r15.coords, r15.cumDistKm, wps)).toHaveLength(1);
+    const spots15 = selectPhotoSampleSpots(r15.coords, r15.cumDistKm, wps);
+    expect(spots15).toHaveLength(3);
+    for (let i = 1; i < spots15.length; i++) {
+      expect(spots15[i].routeKm - spots15[i - 1].routeKm).toBeGreaterThanOrEqual(5);
+    }
 
     const r25 = buildLinearRoute(25);
     const spots25 = selectPhotoSampleSpots(r25.coords, r25.cumDistKm, wps);
-    expect(spots25).toHaveLength(2);
-    expect(spots25[1].routeKm - spots25[0].routeKm).toBeGreaterThanOrEqual(10);
+    expect(spots25).toHaveLength(5);
+    for (let i = 1; i < spots25.length; i++) {
+      expect(spots25[i].routeKm - spots25[i - 1].routeKm).toBeGreaterThanOrEqual(5);
+    }
 
     const r35 = buildLinearRoute(35);
     const spots35 = selectPhotoSampleSpots(r35.coords, r35.cumDistKm, wps);
-    expect(spots35).toHaveLength(3);
-    expect(spots35[1].routeKm - spots35[0].routeKm).toBeGreaterThanOrEqual(10);
-    expect(spots35[2].routeKm - spots35[1].routeKm).toBeGreaterThanOrEqual(10);
+    expect(spots35).toHaveLength(7);
+    for (let i = 1; i < spots35.length; i++) {
+      expect(spots35[i].routeKm - spots35[i - 1].routeKm).toBeGreaterThanOrEqual(5);
+    }
 
     const r55 = buildLinearRoute(55);
-    expect(selectPhotoSampleSpots(r55.coords, r55.cumDistKm, wps)).toHaveLength(5);
+    const spots55 = selectPhotoSampleSpots(r55.coords, r55.cumDistKm, wps);
+    expect(spots55).toHaveLength(10);
+    for (let i = 1; i < spots55.length; i++) {
+      expect(spots55[i].routeKm - spots55[i - 1].routeKm).toBeGreaterThanOrEqual(5);
+    }
 
     const r110 = buildLinearRoute(110);
     const spots110 = selectPhotoSampleSpots(r110.coords, r110.cumDistKm, wps);
-    expect(spots110).toHaveLength(5);
+    expect(spots110).toHaveLength(10);
     for (let i = 1; i < spots110.length; i++) {
-      expect(spots110[i].routeKm - spots110[i - 1].routeKm).toBeGreaterThanOrEqual(10);
+      expect(spots110[i].routeKm - spots110[i - 1].routeKm).toBeGreaterThanOrEqual(5);
     }
   });
 });
@@ -145,8 +167,8 @@ describe('fetchRoutePhotos', () => {
     clearPhotoCache();
   });
 
-  it('prefers on-path Panoramax views (<= 55m) and rejects far off-route shots', async () => {
-    const { coords, cumDistKm } = buildLinearRoute(14);
+  it('prefers on-path Panoramax views (<= 60m) and rejects far off-route shots', async () => {
+    const { coords, cumDistKm } = buildLinearRoute(8);
     const surfaces: SurfaceCategory[] = coords.map(() => 'asphalt');
     const wps: Waypoint[] = [
       { id: 'wp-start', lat: 48.86, lon: 9.18, label: 'Start' },
@@ -203,7 +225,7 @@ describe('fetchRoutePhotos', () => {
   });
 
   it('shows visible nearby landmarks like Festung Hohenasperg while blocking Bahnhof Asperg and hospitals', async () => {
-    const { coords, cumDistKm } = buildLinearRoute(14);
+    const { coords, cumDistKm } = buildLinearRoute(8);
     const wps: Waypoint[] = [
       { id: 'wp-start', lat: 48.86, lon: 9.18, label: 'Start' },
       { id: 'wp-end', lat: 49.06, lon: 9.38, label: 'End' },
@@ -267,8 +289,8 @@ describe('fetchRoutePhotos', () => {
     expect(photos[0].distanceFromRouteM).toBeLessThanOrEqual(750);
   });
 
-  it('rejects train stations, DOP tiles, and unrelated far Commons items while blending on-path Commons/landmarks', async () => {
-    const { coords, cumDistKm } = buildLinearRoute(14);
+  it('rejects train stations, DOP tiles, and unrelated Commons items while keeping scenic Commons views', async () => {
+    const { coords, cumDistKm } = buildLinearRoute(8);
     const wps: Waypoint[] = [
       { id: 'wp-start', lat: 48.86, lon: 9.18, label: 'Start' },
       { id: 'wp-end', lat: 49.06, lon: 9.38, label: 'End' },
@@ -333,64 +355,59 @@ describe('fetchRoutePhotos', () => {
     expect(photos[0].categoryLabel).toBe('Cycling & Nature');
   });
 
-  it('blends on-path Panoramax shots and named landmarks across multi-spot routes', async () => {
-    const { coords, cumDistKm } = buildLinearRoute(25);
+  it('collects up to 10 photos spaced >= 5 km apart mixing dense Panoramax views and scenic landmarks', async () => {
+    const { coords, cumDistKm } = buildLinearRoute(60, 121);
     const wps: Waypoint[] = [
       { id: 'wp-start', lat: 48.86, lon: 9.18, label: 'Start' },
-      { id: 'wp-mid', lat: 49.0, lon: 9.32, label: 'Schloss Solitude', isPoi: true },
       { id: 'wp-end', lat: 49.06, lon: 9.38, label: 'End' },
     ];
 
+    // Return 7 on-track Panoramax features + 4 scenic Wikipedia landmarks spread every 5+ km
     vi.stubGlobal(
       'fetch',
       vi.fn().mockImplementation((url: string) => {
-        if (url.includes('api.panoramax.xyz') && url.includes('48.91')) {
-          return Promise.resolve(
-            new Response(
-              JSON.stringify({
-                features: [
-                  {
-                    id: 'px-early',
-                    geometry: { coordinates: [9.2333, 48.9133] },
-                    assets: { thumb: { href: 'https://panoramax.openstreetmap.fr/early.jpg' } },
-                  },
-                ],
-              }),
-              { status: 200 }
-            )
-          );
-        }
         if (url.includes('api.panoramax.xyz')) {
-          return Promise.resolve(new Response(JSON.stringify({ features: [] }), { status: 200 }));
+          const features = [0.05, 0.14, 0.23, 0.32, 0.42, 0.52, 0.62].map((frac, idx) => ({
+            id: `px-${idx}`,
+            geometry: { coordinates: [9.18 + frac * 0.2, 48.86 + frac * 0.2] },
+            assets: { thumb: { href: `https://panoramax.openstreetmap.fr/p-${idx}.jpg` } },
+          }));
+          return Promise.resolve(new Response(JSON.stringify({ features }), { status: 200 }));
         }
-        if (url.includes('de.wikipedia.org') && (url.includes('48.99') || url.includes('49.00'))) {
-          return Promise.resolve(
-            new Response(
-              JSON.stringify({
-                query: {
-                  pages: {
-                    20: {
-                      pageid: 20,
-                      title: 'Schloss Solitude',
-                      description: 'Schloss in Württemberg',
-                      thumbnail: { source: 'https://upload.wikimedia.org/solitude.jpg', width: 640, height: 419 },
-                      coordinates: [{ lat: 49.0, lon: 9.32 }],
-                    },
-                  },
-                },
-              }),
-              { status: 200 }
-            )
-          );
+        if (url.includes('de.wikipedia.org')) {
+          const landmarks = [
+            { pageid: 1, title: 'Schloss Solitude', frac: 0.72 },
+            { pageid: 2, title: 'Bärensee', frac: 0.81 },
+            { pageid: 3, title: 'Festung Hohenasperg', frac: 0.90 },
+            { pageid: 4, title: 'Wunnenstein Gipfel', frac: 0.98 },
+          ];
+          const pages: Record<string, unknown> = {};
+          for (const lm of landmarks) {
+            pages[String(lm.pageid)] = {
+              pageid: lm.pageid,
+              title: lm.title,
+              description: 'Sehenswürdigkeit',
+              thumbnail: {
+                source: `https://upload.wikimedia.org/${lm.pageid}.jpg`,
+                width: 640,
+                height: 420,
+              },
+              coordinates: [{ lat: 48.86 + lm.frac * 0.2, lon: 9.18 + lm.frac * 0.2 }],
+            };
+          }
+          return Promise.resolve(new Response(JSON.stringify({ query: { pages } }), { status: 200 }));
         }
-        return Promise.resolve(new Response(JSON.stringify({}), { status: 200 }));
+        return Promise.resolve(new Response(JSON.stringify({ query: { pages: {} } }), { status: 200 }));
       })
     );
 
     const photos = await fetchRoutePhotos(coords, cumDistKm, wps);
-    expect(photos).toHaveLength(2);
+    expect(photos).toHaveLength(10);
     expect(photos.some((p) => p.source === 'panoramax')).toBe(true);
-    expect(photos.some((p) => p.source === 'wikipedia' && p.title === 'Schloss Solitude')).toBe(true);
+    expect(photos.some((p) => p.source === 'wikipedia')).toBe(true);
+    for (let i = 1; i < photos.length; i++) {
+      expect(photos[i].routeKm - photos[i - 1].routeKm).toBeGreaterThanOrEqual(5);
+    }
   });
 
   it('returns empty array cleanly when all photo APIs fail', async () => {

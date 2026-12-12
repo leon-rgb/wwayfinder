@@ -20,6 +20,7 @@ import {
   EyeOff,
   GripVertical,
   History,
+  Link2,
   Loader2,
   MapPin,
   Mountain,
@@ -68,6 +69,10 @@ import {
 import { generateSmartRoute, routeFromWaypoints } from './services/router';
 import { generateRouteName } from './utils/routeName';
 import {
+  extractSharedRouteFromLocation,
+  type SharedRoutePayload,
+} from './utils/routeShare';
+import {
   cloneRouteSnapshot,
   popUndoSnapshot,
   pushUndoSnapshot,
@@ -83,6 +88,7 @@ import { RouteMap } from './components/RouteMap';
 import { AddWaypointSearch } from './components/AddWaypointSearch';
 import { ElevationProfile, type SurfaceFilter } from './components/ElevationProfile';
 import { ExportModal } from './components/ExportModal';
+import { ImportSharedRouteModal } from './components/ImportSharedRouteModal';
 
 const FALLBACK_CENTER: GeoPoint = {
   lat: 51.1657,
@@ -176,6 +182,7 @@ export default function App() {
   const [hoverIndex, setHoverIndex] = useState<number | null>(null);
   const [selectedSurface, setSelectedSurface] = useState<SurfaceFilter | null>(null);
   const [showExport, setShowExport] = useState(false);
+  const [showImportShared, setShowImportShared] = useState(false);
   const [sidebarTab, setSidebarTab] = useState<'plan' | 'history'>('plan');
   const [mobileTab, setMobileTab] = useState<'plan' | 'waypoints' | 'map' | 'history'>('plan');
 
@@ -525,6 +532,81 @@ export default function App() {
     setSidebarTab('plan');
     setMobileTab('map');
   };
+
+  const handleLoadSharedRoute = useCallback(
+    async (payload: SharedRoutePayload) => {
+      setShowImportShared(false);
+      setLoading(true);
+      setError(null);
+      setStopStatus(null);
+      setStopCandidates(null);
+      setPendingWaypoint(null);
+      setSelectedSurface(null);
+
+      try {
+        setMode(payload.mode);
+        setBikeType(payload.bikeType);
+        setElevationPref(payload.elevationPref);
+        setRouteName(payload.name);
+        setIsCustomRouteName(true);
+        setEditingRouteName(false);
+
+        const firstWp = payload.waypoints[0];
+        if (firstWp) {
+          setStartPoint({ lat: firstWp.lat, lon: firstWp.lon, label: firstWp.label });
+          setStartQuery(firstWp.label);
+          setHasStart(true);
+        }
+        if (payload.mode === 'point_to_point' && payload.waypoints.length >= 2) {
+          const lastWp = payload.waypoints[payload.waypoints.length - 1];
+          setEndPoint({ lat: lastWp.lat, lon: lastWp.lon, label: lastWp.label });
+          setEndQuery(lastWp.label);
+        } else {
+          setEndPoint(undefined);
+          setEndQuery('');
+        }
+
+        const rebuilt = await routeFromWaypoints(
+          payload.waypoints,
+          payload.bikeType,
+          false,
+          [],
+          payload.name,
+          payload.elevationPref
+        );
+        const named: GeneratedRoute = { ...rebuilt, name: payload.name };
+        setRoute(named);
+        setPois([]);
+
+        const saved = saveRouteToHistory({
+          name: payload.name,
+          mode: payload.mode,
+          bikeType: payload.bikeType,
+          elevationPref: payload.elevationPref,
+          route: named,
+        });
+        setActiveHistoryId(saved.entry.id);
+        setHistory(saved.history);
+        setSidebarTab('plan');
+        setMobileTab('map');
+        setStopStatus(`Loaded shared route: ${payload.name}`);
+      } catch (e: any) {
+        setError(e?.message || 'Failed to load shared route.');
+      } finally {
+        setLoading(false);
+      }
+    },
+    []
+  );
+
+  useEffect(() => {
+    const shared = extractSharedRouteFromLocation(window.location.search, window.location.hash);
+    if (!shared) return;
+    if (window.history?.replaceState) {
+      window.history.replaceState({}, '', window.location.pathname);
+    }
+    void Promise.resolve().then(() => handleLoadSharedRoute(shared));
+  }, [handleLoadSharedRoute]);
 
   const handleDeleteHistoryEntry = (id: string) => {
     const next = deleteRouteFromHistory(id);
@@ -905,6 +987,15 @@ export default function App() {
         <div className="flex items-center gap-2 shrink-0">
           <button
             type="button"
+            onClick={() => setShowImportShared(true)}
+            title="Open a shared WWayfinder route link or code"
+            className="flex items-center gap-1.5 px-2.5 py-1.5 sm:px-3 sm:py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-sky-300 border border-slate-700 text-xs sm:text-sm font-medium transition shrink-0"
+          >
+            <Link2 className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0" />
+            <span className="hidden sm:inline">Open Shared</span>
+          </button>
+          <button
+            type="button"
             disabled={undoStack.length === 0}
             onClick={handleUndo}
             title={
@@ -923,7 +1014,7 @@ export default function App() {
             className="flex items-center gap-1.5 sm:gap-2 px-3 py-1.5 sm:px-4 sm:py-2 rounded-xl bg-sky-500 hover:bg-sky-400 disabled:opacity-40 disabled:pointer-events-none text-slate-950 font-bold text-xs sm:text-sm whitespace-nowrap shrink-0 shadow-lg shadow-sky-500/20 transition"
           >
             <Download className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0" />
-            <span>Export GPX</span>
+            <span>Share / Export</span>
           </button>
         </div>
       </header>
@@ -2106,9 +2197,19 @@ export default function App() {
           route={route}
           routeName={routeName}
           suggestedName={suggestedRouteName}
+          mode={mode}
+          bikeType={bikeType}
+          elevationPref={elevationPref}
           onChangeRouteName={handleChangeRouteName}
           onResetRouteName={handleResetRouteName}
           onClose={() => setShowExport(false)}
+        />
+      )}
+
+      {showImportShared && (
+        <ImportSharedRouteModal
+          onImport={handleLoadSharedRoute}
+          onClose={() => setShowImportShared(false)}
         />
       )}
     </div>

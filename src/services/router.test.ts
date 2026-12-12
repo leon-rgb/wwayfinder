@@ -7,26 +7,33 @@ import {
   generateSmartRoute,
   routeFromWaypoints,
   selectBrouterProfile,
+  selectFallbackBrouterProfile,
   trimResidualBacktracks,
 } from './router';
 
 describe('selectBrouterProfile & buildBrouterTerrainParams', () => {
-  it('maps each bike type to the expected BRouter profile', () => {
+  it('maps each bike type to the expected BRouter profile and fallback profile', () => {
     expect(selectBrouterProfile('race', false)).toBe('fastbike-lowtraffic');
     expect(selectBrouterProfile('asphalt_tour', true)).toBe('fastbike-verylowtraffic');
-    expect(selectBrouterProfile('gravel', false)).toBe('trekking');
-    expect(selectBrouterProfile('mtb', false)).toBe('mtb-zossebart');
+    expect(selectBrouterProfile('gravel', false)).toBe('gravel');
+    expect(selectBrouterProfile('mtb', false)).toBe('mtb');
+
+    expect(selectFallbackBrouterProfile('race')).toBe('fastbike');
+    expect(selectFallbackBrouterProfile('asphalt_tour')).toBe('fastbike-lowtraffic');
+    expect(selectFallbackBrouterProfile('gravel')).toBe('mtb');
+    expect(selectFallbackBrouterProfile('mtb')).toBeNull();
   });
 
-  it('applies BRouter elevation cost overrides for flat and hilly modes except MTB', () => {
+  it('applies BRouter elevation cost overrides for flat and hilly modes except built-in gravel profile', () => {
     expect(buildBrouterTerrainParams('race', 'flat')).toContain('profile:uphillcost=450');
     expect(buildBrouterTerrainParams('asphalt_tour', 'flat')).toContain('profile:downhillcost=180');
-    expect(buildBrouterTerrainParams('gravel', 'hilly')).toBe(
+    expect(buildBrouterTerrainParams('mtb', 'hilly')).toBe(
       '&profile:uphillcost=0&profile:downhillcost=0'
     );
     expect(buildBrouterTerrainParams('race', 'rolling')).toBe('');
-    expect(buildBrouterTerrainParams('mtb', 'flat')).toBe('');
-    expect(buildBrouterTerrainParams('mtb', 'hilly')).toBe('');
+    expect(buildBrouterTerrainParams('gravel', 'flat')).toBe('');
+    expect(buildBrouterTerrainParams('gravel', 'hilly')).toBe('');
+    expect(buildBrouterTerrainParams('gravel', 'flat', 'mtb')).toContain('profile:uphillcost=450');
   });
 });
 
@@ -112,7 +119,15 @@ describe('trimResidualBacktracks', () => {
 });
 
 describe('routeFromWaypoints and generateSmartRoute', () => {
-  function makeMockBrouterResponse(lengthMeters = 35000) {
+  function makeMockBrouterResponse(lengthMeters = 35000, gravelMeters = 15000) {
+    const asphaltMeters = Math.max(0, lengthMeters - gravelMeters);
+    const rows = [
+      ['Longitude', 'Latitude', 'Distance', 'WayTags'],
+      ['9200000', '48870000', String(asphaltMeters), 'highway=cycleway surface=asphalt'],
+    ];
+    if (gravelMeters > 0) {
+      rows.push(['9220000', '48880000', String(gravelMeters), 'highway=track surface=gravel']);
+    }
     return new Response(
       JSON.stringify({
         features: [
@@ -129,11 +144,7 @@ describe('routeFromWaypoints and generateSmartRoute', () => {
               'track-length': String(lengthMeters),
               'filtered ascend': '240',
               'total-time': '5400',
-              messages: [
-                ['Longitude', 'Latitude', 'Distance', 'WayTags'],
-                ['9200000', '48870000', '20000', 'highway=cycleway surface=asphalt'],
-                ['9220000', '48880000', '15000', 'highway=track surface=gravel'],
-              ],
+              messages: rows,
             },
           },
         ],
@@ -167,7 +178,7 @@ describe('routeFromWaypoints and generateSmartRoute', () => {
   });
 
   it('builds point-to-point route directly from start and end', async () => {
-    const fetchMock = vi.fn().mockResolvedValue(makeMockBrouterResponse(18500));
+    const fetchMock = vi.fn().mockResolvedValue(makeMockBrouterResponse(18500, 0));
     vi.stubGlobal('fetch', fetchMock);
 
     const cfg: RouteRequestConfig = {
@@ -377,5 +388,69 @@ describe('routeFromWaypoints and generateSmartRoute', () => {
 
     expect(route.distKm).toBe(35);
     expect(route.ascentM).toBe(480);
+  });
+
+  it('automatically falls back to fastbike when a race route exceeds 2.5% gravel', async () => {
+    const fetchMock = vi.fn().mockImplementation((url: string) => {
+      const isFallback = url.includes('profile=fastbike&');
+      const messages = isFallback
+        ? [
+            ['Longitude', 'Latitude', 'Elevation', 'Distance', 'WayTags'],
+            ['9.18', '48.86', '295', '35000', 'highway=secondary surface=asphalt'],
+          ]
+        : [
+            ['Longitude', 'Latitude', 'Elevation', 'Distance', 'WayTags'],
+            ['9.18', '48.86', '295', '31850', 'highway=secondary surface=asphalt'],
+            ['9.19', '48.87', '300', '3150', 'highway=track surface=gravel'],
+          ];
+      return Promise.resolve(
+        new Response(
+          JSON.stringify({
+            features: [
+              {
+                properties: {
+                  'track-length': '35000',
+                  'filtered ascend': '220',
+                  'total-time': '4800',
+                  messages,
+                },
+                geometry: {
+                  coordinates: [
+                    [9.18, 48.86, 295],
+                    [9.19, 48.87, 300],
+                    [9.18, 48.86, 295],
+                  ],
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        )
+      );
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const route = await generateSmartRoute(
+      {
+        mode: 'roundtrip',
+        start: { lat: 48.8612, lon: 9.1855, label: 'Kornwestheim' },
+        targetDistKm: 35,
+        elevationPref: 'rolling',
+        bikeType: 'race',
+        weatherMode: 'auto',
+        includePois: false,
+        windAware: false,
+      },
+      null,
+      []
+    );
+
+    expect(fetchMock.mock.calls.some(([u]) => String(u).includes('profile=fastbike-lowtraffic'))).toBe(
+      true
+    );
+    expect(fetchMock.mock.calls.some(([u]) => String(u).includes('profile=fastbike&'))).toBe(true);
+    expect(route.quality?.passed).toBe(true);
+    expect(route.quality?.metrics.gravelPct).toBe(0);
+    expect(route.quality?.metrics.asphaltPct).toBe(100);
   });
 });

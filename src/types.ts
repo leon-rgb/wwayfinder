@@ -50,6 +50,8 @@ export interface SurfaceBreakdown {
   other: number;
 }
 
+import type { RouteQualityReport } from './services/routeQuality';
+
 export interface GeneratedRoute {
   name?: string;
   coords: [number, number, number][]; // [lon, lat, ele]
@@ -60,6 +62,7 @@ export interface GeneratedRoute {
   descentM: number;
   estMinutes: number;
   surfaces: SurfaceBreakdown;
+  quality?: RouteQualityReport;
   gpx: string;
   tcx: string;
   waypoints: Waypoint[];

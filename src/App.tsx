@@ -883,6 +883,22 @@ export default function App() {
             <span className="px-3 py-1.5 rounded-lg bg-slate-800 border border-slate-700 text-slate-300">
               ~{Math.floor(route.estMinutes / 60)}h {route.estMinutes % 60}m
             </span>
+            {route.quality && (
+              <span
+                title={
+                  route.quality.violations.length > 0
+                    ? `${route.quality.summary}\n${route.quality.violations.join('\n')}`
+                    : route.quality.summary
+                }
+                className={`px-2.5 py-1.5 rounded-lg border text-xs font-semibold ${
+                  route.quality.passed
+                    ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                    : 'bg-amber-500/15 border-amber-500/40 text-amber-300'
+                }`}
+              >
+                {route.quality.passed ? '✓' : '⚠'} {route.quality.grade}
+              </span>
+            )}
           </div>
         )}
 
@@ -924,6 +940,22 @@ export default function App() {
           <span className="px-2.5 py-0.5 rounded-md bg-slate-800 border border-slate-700 text-slate-300">
             ~{Math.floor(route.estMinutes / 60)}h {route.estMinutes % 60}m
           </span>
+          {route.quality && (
+            <span
+              title={
+                route.quality.violations.length > 0
+                  ? `${route.quality.summary}\n${route.quality.violations.join('\n')}`
+                  : route.quality.summary
+              }
+              className={`px-2 py-0.5 rounded-md border font-semibold ${
+                route.quality.passed
+                  ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                  : 'bg-amber-500/15 border-amber-500/40 text-amber-300'
+              }`}
+            >
+              {route.quality.passed ? '✓' : '⚠'} {route.quality.grade}
+            </span>
+          )}
         </div>
       )}
 

@@ -9,6 +9,7 @@ import type {
   Waypoint,
   WeatherData,
 } from '../types';
+import { classifySurfaceTag, evaluateRouteQuality } from './routeQuality';
 
 type AnchorTerrain = 'flat' | 'rolling' | 'hilly';
 
@@ -19,6 +20,7 @@ interface RegionalAnchor {
   name: string;
   terrain: AnchorTerrain;
   eleM: number;
+  surface?: 'road' | 'offroad';
 }
 
 // Curated through-road cycling corridor anchors around Stuttgart, Kornwestheim, Ludwigsburg & Heilbronn
@@ -44,6 +46,17 @@ const REGIONAL_CYCLING_ANCHORS: RegionalAnchor[] = [
   { id: 'anchor-hohenasperg', lat: 48.9102, lon: 9.1388, name: 'Hohenasperg Ridge', terrain: 'hilly', eleM: 348 },
   { id: 'anchor-hochdorf', lat: 48.9020, lon: 9.2990, name: 'Hochdorf Panorama Ridge', terrain: 'hilly', eleM: 325 },
   { id: 'anchor-affalterbach', lat: 48.9205, lon: 9.3190, name: 'Affalterbach Plateau', terrain: 'hilly', eleM: 315 },
+
+  // Forest & gravel/MTB off-road trail anchors (skipped by race / asphalt_tour)
+  { id: 'anchor-rotwildpark-forest', lat: 48.7655, lon: 9.0880, name: 'Rotwildpark Forest Tracks', terrain: 'rolling', eleM: 445, surface: 'offroad' },
+  { id: 'anchor-glemswald-trails', lat: 48.7485, lon: 9.0550, name: 'Glemswald Gravel Trails', terrain: 'hilly', eleM: 465, surface: 'offroad' },
+  { id: 'anchor-hartwald-forest', lat: 48.8425, lon: 9.2890, name: 'Hartwald · Remseck Forest', terrain: 'rolling', eleM: 295, surface: 'offroad' },
+  { id: 'anchor-lemberg-forest', lat: 48.9480, lon: 9.3380, name: 'Lemberg · Affalterbach Forest', terrain: 'hilly', eleM: 365, surface: 'offroad' },
+  { id: 'anchor-stromberg-gravel', lat: 49.0185, lon: 9.0480, name: 'Stromberg Forest Tracks', terrain: 'hilly', eleM: 390, surface: 'offroad' },
+  { id: 'anchor-schurwald-gravel', lat: 48.7810, lon: 9.3650, name: 'Schurwald Gravel Ridge', terrain: 'hilly', eleM: 460, surface: 'offroad' },
+  { id: 'anchor-hardtwald-gravel', lat: 48.9830, lon: 9.2590, name: 'Hardtwald · Steinheim Forest', terrain: 'rolling', eleM: 270, surface: 'offroad' },
+  { id: 'anchor-enz-gravel', lat: 48.9380, lon: 9.0210, name: 'Enztal Gravel Towpath', terrain: 'flat', eleM: 205, surface: 'offroad' },
+  { id: 'anchor-neckar-gravel', lat: 48.9265, lon: 9.2355, name: 'Neckar Gravel Bank', terrain: 'flat', eleM: 202, surface: 'offroad' },
 
   // Rolling corridors & scenic mixed terrain
   { id: 'anchor-baerensee', lat: 48.7585, lon: 9.0970, name: 'Rotwildpark · Bärensee Road', terrain: 'rolling', eleM: 435 },
@@ -149,35 +162,41 @@ export function selectBrouterProfile(
     case 'asphalt_tour':
       return 'fastbike-verylowtraffic';
     case 'gravel':
-      return 'trekking';
+      return 'gravel';
     case 'mtb':
-      return 'mtb-zossebart';
+      return 'mtb';
     default:
       return 'fastbike-lowtraffic';
   }
 }
 
+export function selectFallbackBrouterProfile(bikeType: BikeType): string | null {
+  switch (bikeType) {
+    case 'race':
+      return 'fastbike';
+    case 'asphalt_tour':
+      return 'fastbike-lowtraffic';
+    case 'gravel':
+      return 'mtb';
+    case 'mtb':
+      return null;
+    default:
+      return null;
+  }
+}
+
 export function buildBrouterTerrainParams(
   bikeType: BikeType,
-  elevationPref: ElevationPreference = 'rolling'
+  elevationPref: ElevationPreference = 'rolling',
+  profileOverride?: string
 ): string {
-  if (bikeType === 'mtb' || elevationPref === 'rolling') return '';
+  const activeProfile = profileOverride || selectBrouterProfile(bikeType, false);
+  // BRouter's built-in `gravel` profile does not declare uphillcost/downhillcost variables (HTTP 500)
+  if (activeProfile === 'gravel' || elevationPref === 'rolling') return '';
   if (elevationPref === 'flat') {
     return '&profile:uphillcost=450&profile:uphillcutoff=0.5&profile:downhillcost=180';
   }
   return '&profile:uphillcost=0&profile:downhillcost=0';
-}
-
-function classifySurfaceTag(tagStr: string): SurfaceCategory {
-  const match = tagStr.match(/surface=([^\s]+)/);
-  const s = match ? match[1] : 'unknown';
-  if (s === 'asphalt') return 'asphalt';
-  if (s === 'paved' || s === 'concrete' || s === 'paving_stones') return 'paved';
-  if (s === 'gravel' || s === 'fine_gravel' || s === 'compacted') return 'gravel';
-  if (s === 'dirt' || s === 'ground' || s === 'grass' || s === 'mud' || s === 'unpaved')
-    return 'unpaved';
-  if (s === 'sett' || s === 'cobblestone') return 'cobbles';
-  return 'other';
 }
 
 function parseSurfaces(
@@ -395,13 +414,14 @@ export async function routeFromWaypoints(
   isDampOrCold: boolean,
   poisNearby: POI[] = [],
   routeName = 'WWayfinder Ride',
-  elevationPref: ElevationPreference = 'rolling'
+  elevationPref: ElevationPreference = 'rolling',
+  profileOverride?: string
 ): Promise<GeneratedRoute> {
   if (waypoints.length < 2) {
     throw new Error('At least 2 waypoints are required.');
   }
-  const profile = selectBrouterProfile(bikeType, isDampOrCold);
-  const terrainParams = buildBrouterTerrainParams(bikeType, elevationPref);
+  const profile = profileOverride || selectBrouterProfile(bikeType, isDampOrCold);
+  const terrainParams = buildBrouterTerrainParams(bikeType, elevationPref, profile);
   const lonlats = waypoints.map((w) => `${w.lon.toFixed(6)},${w.lat.toFixed(6)}`).join('|');
   const url = `https://brouter.de/brouter?lonlats=${lonlats}&profile=${profile}${terrainParams}&alternativeidx=0&format=geojson`;
 
@@ -439,6 +459,7 @@ export async function routeFromWaypoints(
   const distKm = Math.round((trimmedResult.trimmed ? finalTrackKm : rawDistKm) * 10) / 10;
   const ascentM = Math.round(Number(props['filtered ascend']) || 0);
   const estMinutes = Math.round((Number(props['total-time']) || 0) / 60);
+  const quality = evaluateRouteQuality(surfaces, bikeType);
 
   const gpx = buildGpx(coords, routeName);
   const tcx = buildTcx(coords, cumDistKm, routeName);
@@ -452,6 +473,7 @@ export async function routeFromWaypoints(
     descentM: Math.round(trimmedResult.descentM),
     estMinutes,
     surfaces,
+    quality,
     gpx,
     tcx,
     waypoints,
@@ -538,7 +560,18 @@ async function selectTerrainBearings(
   radiusKm: number
 ): Promise<{ bearings: { theta: number; clockwise: boolean }[]; startEle: number | null }> {
   if (config.elevationPref === 'rolling') {
-    return { bearings: [chooseLoopBearing(config, weather)], startEle: null };
+    const primary = chooseLoopBearing(config, weather);
+    if (config.bikeType === 'gravel' || config.bikeType === 'mtb') {
+      return {
+        bearings: [
+          primary,
+          { theta: (primary.theta + 110) % 360, clockwise: !primary.clockwise },
+          { theta: (primary.theta + 230) % 360, clockwise: primary.clockwise },
+        ],
+        startEle: null,
+      };
+    }
+    return { bearings: [primary], startEle: null };
   }
 
   const useWind =
@@ -649,14 +682,18 @@ function pickBestAnchorOrPoi(
   pois: POI[],
   usedIds: Set<string>,
   radKm: number,
-  elevationPref: ElevationPreference
+  elevationPref: ElevationPreference,
+  bikeType: BikeType = 'race'
 ): { id: string; lat: number; lon: number; label: string; isPoi: boolean } | null {
+  const isOffroadBike = bikeType === 'gravel' || bikeType === 'mtb';
   const maxAnchorDist =
     elevationPref === 'hilly'
       ? Math.min(7.5, radKm * 1.15)
       : elevationPref === 'flat'
         ? Math.min(6.0, radKm * 0.85)
-        : Math.min(2.2, radKm * 0.52);
+        : isOffroadBike
+          ? Math.min(5.0, radKm * 0.8)
+          : Math.min(2.2, radKm * 0.52);
 
   const maxStartDist =
     elevationPref === 'flat' || elevationPref === 'hilly' ? radKm * 3.4 : radKm * 2.85;
@@ -666,9 +703,11 @@ function pickBestAnchorOrPoi(
 
   for (const anchor of REGIONAL_CYCLING_ANCHORS) {
     if (usedIds.has(anchor.id)) continue;
+    // Road bikes strictly skip forest/gravel off-road anchors
+    if (!isOffroadBike && anchor.surface === 'offroad') continue;
     if (elevationPref === 'flat' && anchor.terrain !== 'flat') continue;
     if (elevationPref === 'hilly' && anchor.terrain === 'flat') continue;
-    if (elevationPref === 'rolling' && anchor.terrain === 'hilly') continue;
+    if (elevationPref === 'rolling' && anchor.terrain === 'hilly' && !isOffroadBike) continue;
 
     const distFromStart = haversineKm(startLat, startLon, anchor.lat, anchor.lon);
     const distFromVertex = haversineKm(vertexLat, vertexLon, anchor.lat, anchor.lon);
@@ -676,6 +715,9 @@ function pickBestAnchorOrPoi(
       continue;
 
     let score = distFromVertex;
+    if (isOffroadBike && anchor.surface === 'offroad') {
+      score -= 2.4;
+    }
     if (elevationPref === 'hilly') {
       const terrainBonus = anchor.terrain === 'hilly' ? -1.4 : 0;
       const climbBonus = -Math.max(0, anchor.eleM - 300) * 0.014;
@@ -913,6 +955,52 @@ export function snapWaypointsOutOfSpurs(
   return { waypoints: newWps, changed, removedKm };
 }
 
+async function routeWithQualityFallback(
+  waypoints: Waypoint[],
+  bikeType: BikeType,
+  isDampOrCold: boolean,
+  poisNearby: POI[],
+  routeName: string,
+  elevationPref: ElevationPreference
+): Promise<GeneratedRoute> {
+  const primary = await routeFromWaypoints(
+    waypoints,
+    bikeType,
+    isDampOrCold,
+    poisNearby,
+    routeName,
+    elevationPref
+  );
+
+  if (primary.quality?.passed) {
+    return primary;
+  }
+
+  const fallbackProfile = selectFallbackBrouterProfile(bikeType);
+  if (!fallbackProfile) {
+    return primary;
+  }
+
+  try {
+    const fallback = await routeFromWaypoints(
+      waypoints,
+      bikeType,
+      isDampOrCold,
+      poisNearby,
+      routeName,
+      elevationPref,
+      fallbackProfile
+    );
+    const primaryPassed = Boolean(primary.quality?.passed);
+    const fallbackPassed = Boolean(fallback.quality?.passed);
+    if (fallbackPassed && !primaryPassed) return fallback;
+    if ((fallback.quality?.score ?? 0) > (primary.quality?.score ?? 0)) return fallback;
+    return primary;
+  } catch {
+    return primary;
+  }
+}
+
 export async function generateSmartRoute(
   config: RouteRequestConfig,
   weather: WeatherData | null,
@@ -928,7 +1016,7 @@ export async function generateSmartRoute(
       { id: 'start', lat: config.start.lat, lon: config.start.lon, label: config.start.label },
       { id: 'end', lat: config.end.lat, lon: config.end.lon, label: config.end.label },
     ];
-    return routeFromWaypoints(
+    return routeWithQualityFallback(
       waypoints,
       config.bikeType,
       isDampOrCold,
@@ -994,7 +1082,8 @@ export async function generateSmartRoute(
           pois,
           usedIds,
           rad,
-          config.elevationPref
+          config.elevationPref,
+          config.bikeType
         );
         if (picked) {
           usedIds.add(picked.id.replace('wp-poi-', ''));
@@ -1058,6 +1147,22 @@ export async function generateSmartRoute(
     }
 
     successes.sort((a, b) => {
+      const aPass = a.route.quality?.passed ? 1 : 0;
+      const bPass = b.route.quality?.passed ? 1 : 0;
+      if (aPass !== bPass) return bPass - aPass;
+
+      const aQual = a.route.quality?.score ?? 75;
+      const bQual = b.route.quality?.score ?? 75;
+
+      if (config.elevationPref === 'rolling') {
+        return bQual - aQual;
+      }
+
+      // If quality differs sharply (> 15 pts), prefer the cleaner surface route
+      if (Math.abs(aQual - bQual) > 15) {
+        return bQual - aQual;
+      }
+
       const aGain = a.route.ascentM / Math.max(a.route.distKm, 1);
       const bGain = b.route.ascentM / Math.max(b.route.distKm, 1);
       return config.elevationPref === 'hilly' ? bGain - aGain : aGain - bGain;
@@ -1117,6 +1222,31 @@ export async function generateSmartRoute(
         routeName,
         config.elevationPref
       );
+    }
+  }
+
+  // Final strict quality gate: if the primary profile violated category surface criteria,
+  // automatically retry with the stricter/better-suited fallback profile.
+  if (!route.quality?.passed) {
+    const fallbackProfile = selectFallbackBrouterProfile(config.bikeType);
+    if (fallbackProfile) {
+      try {
+        const fallbackRoute = await routeFromWaypoints(
+          waypoints,
+          config.bikeType,
+          isDampOrCold,
+          pois,
+          routeName,
+          config.elevationPref,
+          fallbackProfile
+        );
+        const fbPass = Boolean(fallbackRoute.quality?.passed);
+        if (fbPass || (fallbackRoute.quality?.score ?? 0) > (route.quality?.score ?? 0)) {
+          route = fallbackRoute;
+        }
+      } catch {
+        // Keep primary route if fallback fails
+      }
     }
   }
 

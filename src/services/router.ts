@@ -21,17 +21,25 @@ interface RegionalAnchor {
   eleM: number;
 }
 
-// Curated through-road cycling corridor anchors around Stuttgart, Kornwestheim & Ludwigsburg
+// Curated through-road cycling corridor anchors around Stuttgart, Kornwestheim, Ludwigsburg & Heilbronn
 const REGIONAL_CYCLING_ANCHORS: RegionalAnchor[] = [
-  // Hills & climbs (verified elevations & through-roads around Kornwestheim / Stuttgart / Remstal)
+  // Hills & climbs (verified elevations & through-roads around Kornwestheim / Stuttgart / Remstal / Stromberg)
   { id: 'anchor-solitude', lat: 48.7868, lon: 9.0842, name: 'Schloss Solitude Climb', terrain: 'hilly', eleM: 494 },
   { id: 'anchor-schillerhoehe', lat: 48.7885, lon: 9.0685, name: 'Gerlingen Schillerhöhe', terrain: 'hilly', eleM: 489 },
   { id: 'anchor-birkenkopf', lat: 48.7658, lon: 9.1325, name: 'Birkenkopf · Rotenwald Climb', terrain: 'hilly', eleM: 486 },
   { id: 'anchor-frauenkopf', lat: 48.7645, lon: 9.2135, name: 'Stuttgart Frauenkopf Climb', terrain: 'hilly', eleM: 442 },
+  { id: 'anchor-bopser', lat: 48.7558, lon: 9.1905, name: 'Bopser · Fernsehturm Climb', terrain: 'hilly', eleM: 483 },
+  { id: 'anchor-engelberg', lat: 48.8015, lon: 9.0195, name: 'Leonberg Engelberg Climb', terrain: 'hilly', eleM: 481 },
+  { id: 'anchor-buocher-hoehe', lat: 48.8470, lon: 9.4240, name: 'Buocher Höhe Climb', terrain: 'hilly', eleM: 510 },
+  { id: 'anchor-manolzweiler', lat: 48.7655, lon: 9.4150, name: 'Schurwald · Manolzweiler', terrain: 'hilly', eleM: 485 },
+  { id: 'anchor-kappelberg', lat: 48.7985, lon: 9.2885, name: 'Kappelberg · Fellbach Climb', terrain: 'hilly', eleM: 469 },
   { id: 'anchor-korber-kopf', lat: 48.8548, lon: 9.3685, name: 'Korber Kopf Climb', terrain: 'hilly', eleM: 436 },
   { id: 'anchor-jaegerhaus', lat: 48.7860, lon: 9.3180, name: 'Kernen · Stetten Jägerhaus', terrain: 'hilly', eleM: 418 },
   { id: 'anchor-killesberg', lat: 48.7928, lon: 9.1605, name: 'Killesberg · Bismarckturm', terrain: 'hilly', eleM: 404 },
+  { id: 'anchor-hohenhaslach', lat: 48.9990, lon: 9.0155, name: 'Stromberg · Hohenhaslach', terrain: 'hilly', eleM: 405 },
   { id: 'anchor-kleinheppach', lat: 48.8365, lon: 9.3800, name: 'Kleinheppacher Kopf', terrain: 'hilly', eleM: 393 },
+  { id: 'anchor-wunnenstein', lat: 49.0315, lon: 9.2775, name: 'Wunnenstein Climb', terrain: 'hilly', eleM: 393 },
+  { id: 'anchor-loewenstein', lat: 49.0925, lon: 9.3920, name: 'Löwensteiner Platte Climb', terrain: 'hilly', eleM: 498 },
   { id: 'anchor-grabkapelle', lat: 48.7820, lon: 9.2706, name: 'Rotenberg · Grabkapelle', terrain: 'hilly', eleM: 384 },
   { id: 'anchor-hohenasperg', lat: 48.9102, lon: 9.1388, name: 'Hohenasperg Ridge', terrain: 'hilly', eleM: 348 },
   { id: 'anchor-hochdorf', lat: 48.9020, lon: 9.2990, name: 'Hochdorf Panorama Ridge', terrain: 'hilly', eleM: 325 },
@@ -45,7 +53,7 @@ const REGIONAL_CYCLING_ANCHORS: RegionalAnchor[] = [
   { id: 'anchor-markgroeningen', lat: 48.9045, lon: 9.0805, name: 'Glemstal-Radweg · Markgröningen', terrain: 'rolling', eleM: 255 },
   { id: 'anchor-unterriexingen', lat: 48.9365, lon: 9.0525, name: 'Enztal · Unterriexingen', terrain: 'rolling', eleM: 215 },
 
-  // Flat valley floors & level Strohgäu farm plains
+  // Flat valley floors & level Strohgäu / Neckar / Enz / Rems plains
   { id: 'anchor-moeglingen', lat: 48.8880, lon: 9.1450, name: 'Strohgäu Plain · Möglingen', terrain: 'flat', eleM: 295 },
   { id: 'anchor-muenchingen', lat: 48.8550, lon: 9.0910, name: 'Strohgäu · Münchingen Flat', terrain: 'flat', eleM: 300 },
   { id: 'anchor-tamm', lat: 48.9200, lon: 9.1220, name: 'Tamm · Bietigheim Plain', terrain: 'flat', eleM: 270 },
@@ -56,9 +64,22 @@ const REGIONAL_CYCLING_ANCHORS: RegionalAnchor[] = [
   { id: 'anchor-hoheneck', lat: 48.9125, lon: 9.2115, name: 'Ludwigsburg-Hoheneck Neckar', terrain: 'flat', eleM: 200 },
   { id: 'anchor-freiberg', lat: 48.9345, lon: 9.1930, name: 'Freiberg am Neckar', terrain: 'flat', eleM: 210 },
   { id: 'anchor-marbach', lat: 48.9425, lon: 9.2485, name: 'Marbach–Benningen Neckar Bridge', terrain: 'flat', eleM: 200 },
+  { id: 'anchor-bietigheim', lat: 48.9590, lon: 9.1350, name: 'Bietigheim-Bissingen Enz-Neckar', terrain: 'flat', eleM: 188 },
+  { id: 'anchor-besigheim', lat: 48.9990, lon: 9.1460, name: 'Besigheim Neckar-Enz', terrain: 'flat', eleM: 178 },
+  { id: 'anchor-kirchheim-n', lat: 49.0420, lon: 9.1520, name: 'Kirchheim am Neckar', terrain: 'flat', eleM: 172 },
+  { id: 'anchor-lauffen', lat: 49.0760, lon: 9.1520, name: 'Lauffen am Neckar', terrain: 'flat', eleM: 166 },
+  { id: 'anchor-heilbronn', lat: 49.1400, lon: 9.2110, name: 'Heilbronn Neckarufer', terrain: 'flat', eleM: 158 },
   { id: 'anchor-neckarrems', lat: 48.8675, lon: 9.2775, name: 'Remstal-Radweg · Neckarrems', terrain: 'flat', eleM: 210 },
   { id: 'anchor-waiblingen', lat: 48.8330, lon: 9.3175, name: 'Waiblingen Talaue · Rems', terrain: 'flat', eleM: 225 },
+  { id: 'anchor-endersbach', lat: 48.8180, lon: 9.3660, name: 'Weinstadt-Endersbach Rems', terrain: 'flat', eleM: 232 },
+  { id: 'anchor-winterbach', lat: 48.8035, lon: 9.4750, name: 'Winterbach Remstal-Radweg', terrain: 'flat', eleM: 245 },
+  { id: 'anchor-schorndorf', lat: 48.8050, lon: 9.5270, name: 'Schorndorf Remstal', terrain: 'flat', eleM: 253 },
+  { id: 'anchor-vaihingen-enz', lat: 48.9325, lon: 8.9585, name: 'Vaihingen an der Enz', terrain: 'flat', eleM: 205 },
+  { id: 'anchor-muehlacker', lat: 48.9475, lon: 8.8390, name: 'Mühlacker Enztal-Radweg', terrain: 'flat', eleM: 225 },
   { id: 'anchor-muehlhausen', lat: 48.8415, lon: 9.2285, name: 'Neckartal-Radweg · Mühlhausen', terrain: 'flat', eleM: 215 },
+  { id: 'anchor-cannstatt', lat: 48.8055, lon: 9.2135, name: 'Bad Cannstatt Neckarweg', terrain: 'flat', eleM: 220 },
+  { id: 'anchor-esslingen', lat: 48.7395, lon: 9.3065, name: 'Esslingen am Neckar', terrain: 'flat', eleM: 235 },
+  { id: 'anchor-plochingen', lat: 48.7110, lon: 9.4165, name: 'Plochingen Neckar-Fils', terrain: 'flat', eleM: 248 },
 ];
 
 let loopVariationCounter = 0;
@@ -134,6 +155,17 @@ export function selectBrouterProfile(
     default:
       return 'fastbike-lowtraffic';
   }
+}
+
+export function buildBrouterTerrainParams(
+  bikeType: BikeType,
+  elevationPref: ElevationPreference = 'rolling'
+): string {
+  if (bikeType === 'mtb' || elevationPref === 'rolling') return '';
+  if (elevationPref === 'flat') {
+    return '&profile:uphillcost=450&profile:uphillcutoff=0.5&profile:downhillcost=180';
+  }
+  return '&profile:uphillcost=0&profile:downhillcost=0';
 }
 
 function classifySurfaceTag(tagStr: string): SurfaceCategory {
@@ -362,14 +394,16 @@ export async function routeFromWaypoints(
   bikeType: BikeType,
   isDampOrCold: boolean,
   poisNearby: POI[] = [],
-  routeName = 'WWayfinder Ride'
+  routeName = 'WWayfinder Ride',
+  elevationPref: ElevationPreference = 'rolling'
 ): Promise<GeneratedRoute> {
   if (waypoints.length < 2) {
     throw new Error('At least 2 waypoints are required.');
   }
   const profile = selectBrouterProfile(bikeType, isDampOrCold);
+  const terrainParams = buildBrouterTerrainParams(bikeType, elevationPref);
   const lonlats = waypoints.map((w) => `${w.lon.toFixed(6)},${w.lat.toFixed(6)}`).join('|');
-  const url = `https://brouter.de/brouter?lonlats=${lonlats}&profile=${profile}&alternativeidx=0&format=geojson`;
+  const url = `https://brouter.de/brouter?lonlats=${lonlats}&profile=${profile}${terrainParams}&alternativeidx=0&format=geojson`;
 
   const res = await fetch(url);
   if (!res.ok) {
@@ -522,7 +556,8 @@ async function selectTerrainBearings(
   const samplePts: { lat: number; lon: number }[] = [
     { lat: config.start.lat, lon: config.start.lon },
   ];
-  const radialMults = config.elevationPref === 'hilly' ? [0.9, 1.6, 2.25] : [0.7, 1.2, 1.7];
+  const radialMults =
+    config.elevationPref === 'hilly' ? [0.85, 1.5, 2.1, 2.6] : [0.6, 1.1, 1.7, 2.3];
   for (const b of compassBearings) {
     for (const m of radialMults) {
       samplePts.push(destinationPoint(config.start.lat, config.start.lon, b, radiusKm * m));
@@ -536,24 +571,30 @@ async function selectTerrainBearings(
   if (elevations) {
     startEle = elevations[0];
     const scored = compassBearings.map((b, bi) => {
-      const e1 = elevations[1 + bi * 3];
-      const e2 = elevations[2 + bi * 3];
-      const e3 = elevations[3 + bi * 3];
-      const minEle = Math.min(startEle!, e1, e2, e3);
-      const maxEle = Math.max(startEle!, e1, e2, e3);
-      const avgEle = (e1 + e2 + e3) / 3;
+      const e1 = elevations[1 + bi * 4];
+      const e2 = elevations[2 + bi * 4];
+      const e3 = elevations[3 + bi * 4];
+      const e4 = elevations[4 + bi * 4];
+      const minEle = Math.min(startEle!, e1, e2, e3, e4);
+      const maxEle = Math.max(startEle!, e1, e2, e3, e4);
+      const climbSum =
+        Math.max(0, e1 - startEle!) +
+        Math.max(0, e2 - e1) +
+        Math.max(0, e3 - e2) +
+        Math.max(0, e4 - e3);
 
       if (config.elevationPref === 'hilly') {
-        const relief = maxEle - minEle + Math.max(0, maxEle - startEle!) * 1.4;
+        const relief = maxEle - minEle + Math.max(0, maxEle - startEle!) * 1.5 + climbSum * 0.8;
         const centerPenalty =
           nearStuttgartSuburbs && angularDiff(b, bearingToStuttgart) < 12 ? 30 : 0;
         return { bearing: b, score: relief - centerPenalty };
       }
 
-      const flatRelief = maxEle - minEle + Math.abs(avgEle - startEle!) * 0.6;
+      const valleySpread = maxEle - minEle;
+      const flatCost = climbSum + valleySpread * 1.1;
       const centerPenalty =
         nearStuttgartSuburbs && angularDiff(b, bearingToStuttgart) < 35 ? 120 : 0;
-      return { bearing: b, score: -(flatRelief + centerPenalty) };
+      return { bearing: b, score: -(flatCost + centerPenalty) };
     });
 
     scored.sort((a, b) => b.score - a.score);
@@ -562,7 +603,7 @@ async function selectTerrainBearings(
     rankedBearings =
       config.elevationPref === 'hilly'
         ? [205, 150, 225, 125, 45, 250]
-        : [305, 335, 15, 45, 280];
+        : [350, 15, 75, 315, 45];
   }
 
   // Always keep top terrain candidates; use wind only to order secondary/tie-break options
@@ -570,10 +611,17 @@ async function selectTerrainBearings(
   const windSorted = useWind
     ? [...rankedBearings.slice(0, 4)].sort((a, b) => angularDiff(a, windFrom) - angularDiff(b, windFrom))
     : rankedBearings.slice(0, 4);
-  const pool = Array.from(new Set([topTerrain[0], windSorted[0], topTerrain[1], topTerrain[2]]));
+  const pool = Array.from(
+    new Set([topTerrain[0], windSorted[0], topTerrain[1], topTerrain[2], ...rankedBearings])
+  ).slice(0, 4);
 
   const firstIdx = loopVariationCounter % Math.min(2, pool.length);
-  const secondIdx = (firstIdx + 1) % pool.length;
+  const candidateIndices = [
+    firstIdx,
+    (firstIdx + 1) % pool.length,
+    (firstIdx + 2) % pool.length,
+  ];
+  const uniqueIndices = Array.from(new Set(candidateIndices));
   const baseCw = loopVariationCounter % 2 === 0;
   loopVariationCounter++;
 
@@ -585,10 +633,10 @@ async function selectTerrainBearings(
   };
 
   return {
-    bearings: [
-      { theta: pool[firstIdx], clockwise: pickCw(pool[firstIdx], baseCw) },
-      { theta: pool[secondIdx], clockwise: pickCw(pool[secondIdx], !baseCw) },
-    ],
+    bearings: uniqueIndices.map((idx, slot) => ({
+      theta: pool[idx],
+      clockwise: pickCw(pool[idx], slot % 2 === 0 ? baseCw : !baseCw),
+    })),
     startEle,
   };
 }
@@ -605,10 +653,13 @@ function pickBestAnchorOrPoi(
 ): { id: string; lat: number; lon: number; label: string; isPoi: boolean } | null {
   const maxAnchorDist =
     elevationPref === 'hilly'
-      ? Math.min(5.2, radKm * 1.1)
+      ? Math.min(7.5, radKm * 1.15)
       : elevationPref === 'flat'
-        ? Math.min(2.2, radKm * 0.52)
-        : Math.min(2.0, radKm * 0.48);
+        ? Math.min(6.0, radKm * 0.85)
+        : Math.min(2.2, radKm * 0.52);
+
+  const maxStartDist =
+    elevationPref === 'flat' || elevationPref === 'hilly' ? radKm * 3.4 : radKm * 2.85;
 
   let bestAnchor: RegionalAnchor | null = null;
   let bestAnchorScore = Infinity;
@@ -621,7 +672,7 @@ function pickBestAnchorOrPoi(
 
     const distFromStart = haversineKm(startLat, startLon, anchor.lat, anchor.lon);
     const distFromVertex = haversineKm(vertexLat, vertexLon, anchor.lat, anchor.lon);
-    if (distFromStart <= 2.0 || distFromStart > radKm * 2.85 || distFromVertex > maxAnchorDist)
+    if (distFromStart <= 2.0 || distFromStart > maxStartDist || distFromVertex > maxAnchorDist)
       continue;
 
     let score = distFromVertex;
@@ -629,6 +680,8 @@ function pickBestAnchorOrPoi(
       const terrainBonus = anchor.terrain === 'hilly' ? -1.4 : 0;
       const climbBonus = -Math.max(0, anchor.eleM - 300) * 0.014;
       score += terrainBonus + climbBonus;
+    } else if (elevationPref === 'flat') {
+      score += Math.max(0, anchor.eleM - 240) * 0.015;
     }
 
     if (score < bestAnchorScore) {
@@ -653,10 +706,21 @@ function pickBestAnchorOrPoi(
 
   for (const poi of pois) {
     if (usedIds.has(poi.id)) continue;
+    if (
+      elevationPref === 'flat' &&
+      (poi.category === 'peak' || poi.category === 'viewpoint' || poi.category === 'castle')
+    ) {
+      continue;
+    }
     const distFromStart = haversineKm(startLat, startLon, poi.lat, poi.lon);
     const distFromVertex = haversineKm(vertexLat, vertexLon, poi.lat, poi.lon);
     if (distFromStart <= 2.0 || distFromVertex > maxPoiDist) continue;
-    const bonus = poi.category === 'viewpoint' || poi.category === 'castle' ? 0.8 : 1.0;
+    const bonus =
+      elevationPref === 'hilly' && (poi.category === 'peak' || poi.category === 'viewpoint')
+        ? 0.65
+        : poi.category === 'viewpoint' || poi.category === 'castle'
+          ? 0.8
+          : 1.0;
     const score = distFromVertex * bonus;
     if (score < bestScore) {
       bestScore = score;
@@ -691,14 +755,15 @@ async function nudgeVerticesForTerrain(
   }
   if (editableIndices.length === 0) return waypoints;
 
-  const stepKm = Math.min(0.95, Math.max(0.45, radiusKm * 0.16));
-  const stencilPerIdx = 5;
+  const stepKm = Math.min(3.0, Math.max(0.65, radiusKm * 0.28));
+  const dirs = [0, 45, 90, 135, 180, 225, 270, 315];
+  const stencilPerIdx = 1 + dirs.length;
   const queryPts: { lat: number; lon: number }[] = [];
 
   for (const idx of editableIndices) {
     const wp = waypoints[idx];
     queryPts.push({ lat: wp.lat, lon: wp.lon });
-    for (const brng of [0, 90, 180, 270]) {
+    for (const brng of dirs) {
       queryPts.push(destinationPoint(wp.lat, wp.lon, brng, stepKm));
     }
   }
@@ -709,31 +774,78 @@ async function nudgeVerticesForTerrain(
   const updated = waypoints.map((w) => ({ ...w }));
   const refEle = startEle ?? elevations[0];
 
-  editableIndices.forEach((wpIdx, slot) => {
-    const base = slot * stencilPerIdx;
-    let bestOffset = 0;
+  if (elevationPref === 'flat') {
+    const seqMinOffsets: number[] = [];
+    const seqContourOffsets: number[] = [];
+    const seqOrigOffsets: number[] = [];
+    let contourPrevEle = refEle;
 
-    if (elevationPref === 'hilly') {
-      const wantPeak = wpIdx % 2 === 1;
-      let bestEle = wantPeak ? -Infinity : Infinity;
+    editableIndices.forEach((_wpIdx, slot) => {
+      const base = slot * stencilPerIdx;
+      seqOrigOffsets.push(0);
+
+      let minOff = 0;
+      let minEle = Infinity;
       for (let k = 0; k < stencilPerIdx; k++) {
-        const ele = elevations[base + k];
-        if ((wantPeak && ele > bestEle) || (!wantPeak && ele < bestEle)) {
-          bestEle = ele;
-          bestOffset = k;
+        if (elevations[base + k] < minEle) {
+          minEle = elevations[base + k];
+          minOff = k;
         }
       }
-    } else {
+      seqMinOffsets.push(minOff);
+
+      let contourOff = 0;
       let bestDiff = Infinity;
       for (let k = 0; k < stencilPerIdx; k++) {
-        const diff = Math.abs(elevations[base + k] - refEle);
+        const diff = Math.abs(elevations[base + k] - contourPrevEle);
         if (diff < bestDiff) {
           bestDiff = diff;
-          bestOffset = k;
+          contourOff = k;
         }
       }
-    }
+      seqContourOffsets.push(contourOff);
+      contourPrevEle = elevations[base + contourOff];
+    });
 
+    const estimateLoopClimb = (offsets: number[]) => {
+      let climb = 0;
+      let prev = refEle;
+      offsets.forEach((off, slot) => {
+        const e = elevations[slot * stencilPerIdx + off];
+        if (e > prev) climb += e - prev;
+        prev = e;
+      });
+      if (refEle > prev) climb += refEle - prev;
+      return climb;
+    };
+
+    const candidates = [seqMinOffsets, seqContourOffsets, seqOrigOffsets];
+    candidates.sort((a, b) => estimateLoopClimb(a) - estimateLoopClimb(b));
+    const bestSeq = candidates[0];
+
+    editableIndices.forEach((wpIdx, slot) => {
+      const chosen = queryPts[slot * stencilPerIdx + bestSeq[slot]];
+      updated[wpIdx] = {
+        ...updated[wpIdx],
+        lat: chosen.lat,
+        lon: chosen.lon,
+      };
+    });
+    return updated;
+  }
+
+  editableIndices.forEach((wpIdx, slot) => {
+    const base = slot * stencilPerIdx;
+    const wantPeak = wpIdx % 2 === 1;
+    let bestOffset = 0;
+    let bestEle = wantPeak ? -Infinity : Infinity;
+    for (let k = 0; k < stencilPerIdx; k++) {
+      const ele = elevations[base + k];
+      if ((wantPeak && ele > bestEle) || (!wantPeak && ele < bestEle)) {
+        bestEle = ele;
+        bestOffset = k;
+      }
+    }
     const chosen = queryPts[base + bestOffset];
     updated[wpIdx] = {
       ...updated[wpIdx],
@@ -821,7 +933,8 @@ export async function generateSmartRoute(
       config.bikeType,
       isDampOrCold,
       pois,
-      `${config.start.label} → ${config.end.label}`
+      `${config.start.label} → ${config.end.label}`,
+      config.elevationPref
     );
   }
 
@@ -833,24 +946,45 @@ export async function generateSmartRoute(
     clockwise: boolean,
     rad: number
   ): Promise<Waypoint[]> => {
-    const center = destinationPoint(config.start.lat, config.start.lon, theta, rad);
-    const angles = clockwise
-      ? [
-          (theta - 108 + 360) % 360,
-          (theta - 36 + 360) % 360,
-          (theta + 36) % 360,
-          (theta + 108) % 360,
-        ]
-      : [
-          (theta + 108) % 360,
-          (theta + 36) % 360,
-          (theta - 36 + 360) % 360,
-          (theta - 108 + 360) % 360,
-        ];
     const usedIds = new Set<string>();
+    let rawVertices: { lat: number; lon: number }[];
 
-    const viaWps: Waypoint[] = angles.map((angle, idx) => {
-      const vertex = destinationPoint(center.lat, center.lon, angle, rad);
+    if (config.elevationPref === 'flat') {
+      const longReach = rad * 1.55;
+      const sideOffset = Math.min(4.8, rad * 0.42);
+      const sideSign = clockwise ? 1 : -1;
+      const offsetPoint = (fwdKm: number, latKm: number) => {
+        const along = destinationPoint(config.start.lat, config.start.lon, theta, fwdKm);
+        if (Math.abs(latKm) < 1e-4) return along;
+        const sideBrng = latKm >= 0 ? (theta + 90) % 360 : (theta + 270) % 360;
+        return destinationPoint(along.lat, along.lon, sideBrng, Math.abs(latKm));
+      };
+      const pattern = [
+        { fwd: 0.42 * longReach, latSide: 0.85 * sideOffset * sideSign },
+        { fwd: 0.96 * longReach, latSide: 0.45 * sideOffset * sideSign },
+        { fwd: 1.00 * longReach, latSide: -0.45 * sideOffset * sideSign },
+        { fwd: 0.44 * longReach, latSide: -0.85 * sideOffset * sideSign },
+      ];
+      rawVertices = pattern.map((o) => offsetPoint(o.fwd, o.latSide));
+    } else {
+      const center = destinationPoint(config.start.lat, config.start.lon, theta, rad);
+      const angles = clockwise
+        ? [
+            (theta - 108 + 360) % 360,
+            (theta - 36 + 360) % 360,
+            (theta + 36) % 360,
+            (theta + 108) % 360,
+          ]
+        : [
+            (theta + 108) % 360,
+            (theta + 36) % 360,
+            (theta - 36 + 360) % 360,
+            (theta - 108 + 360) % 360,
+          ];
+      rawVertices = angles.map((angle) => destinationPoint(center.lat, center.lon, angle, rad));
+    }
+
+    const viaWps: Waypoint[] = rawVertices.map((vertex, idx) => {
       if (config.includePois) {
         const picked = pickBestAnchorOrPoi(
           config.start.lat,
@@ -900,7 +1034,14 @@ export async function generateSmartRoute(
     );
     const settled = await Promise.allSettled(
       candidateWps.map((wps) =>
-        routeFromWaypoints(wps, config.bikeType, isDampOrCold, pois, routeName)
+        routeFromWaypoints(
+          wps,
+          config.bikeType,
+          isDampOrCold,
+          pois,
+          routeName,
+          config.elevationPref
+        )
       )
     );
 
@@ -927,7 +1068,14 @@ export async function generateSmartRoute(
     route = successes[0].route;
   } else {
     waypoints = await buildLoopWaypoints(winningBearing.theta, winningBearing.clockwise, radiusKm);
-    route = await routeFromWaypoints(waypoints, config.bikeType, isDampOrCold, pois, routeName);
+    route = await routeFromWaypoints(
+      waypoints,
+      config.bikeType,
+      isDampOrCold,
+      pois,
+      routeName,
+      config.elevationPref
+    );
   }
 
   let snap = snapWaypointsOutOfSpurs(waypoints, route.coords, route.cumDistKm);
@@ -937,17 +1085,38 @@ export async function generateSmartRoute(
   if (ratio < 0.90 || ratio > 1.10) {
     radiusKm = Math.max(1.5, radiusKm * Math.pow(ratio, 0.9));
     waypoints = await buildLoopWaypoints(winningBearing.theta, winningBearing.clockwise, radiusKm);
-    route = await routeFromWaypoints(waypoints, config.bikeType, isDampOrCold, pois, routeName);
+    route = await routeFromWaypoints(
+      waypoints,
+      config.bikeType,
+      isDampOrCold,
+      pois,
+      routeName,
+      config.elevationPref
+    );
     snap = snapWaypointsOutOfSpurs(waypoints, route.coords, route.cumDistKm);
   }
 
   if (snap.changed) {
     waypoints = snap.waypoints;
-    route = await routeFromWaypoints(waypoints, config.bikeType, isDampOrCold, pois, routeName);
+    route = await routeFromWaypoints(
+      waypoints,
+      config.bikeType,
+      isDampOrCold,
+      pois,
+      routeName,
+      config.elevationPref
+    );
     const snap2 = snapWaypointsOutOfSpurs(waypoints, route.coords, route.cumDistKm);
     if (snap2.changed) {
       waypoints = snap2.waypoints;
-      route = await routeFromWaypoints(waypoints, config.bikeType, isDampOrCold, pois, routeName);
+      route = await routeFromWaypoints(
+        waypoints,
+        config.bikeType,
+        isDampOrCold,
+        pois,
+        routeName,
+        config.elevationPref
+      );
     }
   }
 

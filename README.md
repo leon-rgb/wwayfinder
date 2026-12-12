@@ -8,14 +8,14 @@ A weather-aware cycling route planner and suggestor built for **TourDeWW** (W&W 
 ## Features
 - **Route Generation & Suggestion**:
   - Round-trip loop or Start → End point-to-point
-  - Target distance (15–120 km) and DEM-verified elevation preference (**Flat** / **Rolling** / **Hilly**) selecting real local climbs or flat river/plateau corridors
+  - Target distance (15–120 km) and **Flat** / **Rolling** / **Hilly** routing combining Open-Meteo DEM analysis with BRouter uphill/downhill cost tuning to follow flat river/valley corridors or hit hilly local climbs
   - Bike & surface profiles: Race (Fast Asphalt), Asphalt (Low Traffic), Gravel / All-Road, MTB
   - Live weather & recent precipitation via **Open-Meteo** (auto-biases away from damp/shaded forest roads when cold/wet, and starts into headwinds when breezy)
   - Automatic discovery & routing through **OpenStreetMap POIs** (viewpoints, castles, cafes, peaks)
 - **Interactive Map, Photos & Waypoint Editor**:
   - CyclOSM, OpenStreetMap, and OpenTopoMap layers
   - Add waypoints by tapping the map, clicking POIs, or typing an address/spot — with placement choice (Ideally Placed Along Route / Start / End), marker dragging (with accidental tiny-drag guard), reordering/reversing, and instant **Undo** (`Ctrl+Z` / toolbar / map overlay)
-  - Top 5 route spot photos (max 1 per 10 km) blending **Panoramax** street/path imagery with visible nearby scenic landmarks via **Wikimedia Commons / Wikipedia** (excluding train stations & urban clutter)
+  - Up to 10 route spot photos (max 1 per 5 km) blending dense **Panoramax** street/path imagery directly on the track with visible nearby scenic landmarks via **Wikimedia Commons / Wikipedia** (excluding train stations & urban clutter)
   - Interactive elevation profile & clickable surface breakdown bar
   - **History** saving the last 10 planned routes locally for instant reload & export
 - **Export & Sync (iGPSPORT / Strava / Komoot)**:

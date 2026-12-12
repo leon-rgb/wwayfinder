@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { RouteRequestConfig, Waypoint, WeatherData } from '../types';
 import {
+  buildBrouterTerrainParams,
   buildGpx,
   buildTcx,
   generateSmartRoute,
@@ -9,12 +10,23 @@ import {
   trimResidualBacktracks,
 } from './router';
 
-describe('selectBrouterProfile', () => {
+describe('selectBrouterProfile & buildBrouterTerrainParams', () => {
   it('maps each bike type to the expected BRouter profile', () => {
     expect(selectBrouterProfile('race', false)).toBe('fastbike-lowtraffic');
     expect(selectBrouterProfile('asphalt_tour', true)).toBe('fastbike-verylowtraffic');
     expect(selectBrouterProfile('gravel', false)).toBe('trekking');
     expect(selectBrouterProfile('mtb', false)).toBe('mtb-zossebart');
+  });
+
+  it('applies BRouter elevation cost overrides for flat and hilly modes except MTB', () => {
+    expect(buildBrouterTerrainParams('race', 'flat')).toContain('profile:uphillcost=450');
+    expect(buildBrouterTerrainParams('asphalt_tour', 'flat')).toContain('profile:downhillcost=180');
+    expect(buildBrouterTerrainParams('gravel', 'hilly')).toBe(
+      '&profile:uphillcost=0&profile:downhillcost=0'
+    );
+    expect(buildBrouterTerrainParams('race', 'rolling')).toBe('');
+    expect(buildBrouterTerrainParams('mtb', 'flat')).toBe('');
+    expect(buildBrouterTerrainParams('mtb', 'hilly')).toBe('');
   });
 });
 
@@ -175,6 +187,7 @@ describe('routeFromWaypoints and generateSmartRoute', () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
     const calledUrl = String(fetchMock.mock.calls[0][0]);
     expect(calledUrl).toContain('profile=fastbike-verylowtraffic');
+    expect(calledUrl).toContain('profile:uphillcost=450');
   });
 
   it('builds a 6-waypoint Pentagon-on-Perimeter roundtrip loop with wind-aware bearing', async () => {
@@ -248,16 +261,16 @@ describe('routeFromWaypoints and generateSmartRoute', () => {
       if (url.includes('api.open-meteo.com/v1/elevation')) {
         const latParam = new URL(url).searchParams.get('latitude') || '';
         const count = latParam.split(',').length;
-        // Make bearing indices 6..8 (~210 deg SW) much higher than flat valleys
+        // Make bearing indices 6..7 (~180..210 deg S/SW) much higher than flat valleys
         const elevations = Array.from({ length: count }, (_, idx) => {
-          if (count === 37 && idx >= 1 + 6 * 3 && idx <= 3 + 7 * 3) return 495;
+          if (count === 49 && idx >= 1 + 6 * 4 && idx <= 4 + 7 * 4) return 495;
           return 290 + (idx % 5) * 20;
         });
         return Promise.resolve(new Response(JSON.stringify({ elevation: elevations }), { status: 200 }));
       }
       brouterCall++;
-      // Candidate 1 gives moderate ascent; Candidate 2 gives significantly hillier ascent
-      const asc = brouterCall === 1 ? 260 : 610;
+      // Candidate 2 gives significantly hillier ascent out of 3 candidates
+      const asc = brouterCall === 2 ? 610 : 260;
       return Promise.resolve(makeCandidateRouteResponse(35000, asc));
     });
     vi.stubGlobal('fetch', fetchMock);
@@ -293,23 +306,26 @@ describe('routeFromWaypoints and generateSmartRoute', () => {
 
     expect(route.ascentM).toBe(610);
     expect(route.waypoints).toHaveLength(6);
+    expect(
+      fetchMock.mock.calls.some(([u]) => String(u).includes('profile:uphillcost=0&profile:downhillcost=0'))
+    ).toBe(true);
   });
 
-  it('selects flattest candidate route for flat mode and keeps anchors flat', async () => {
+  it('selects flattest candidate route for flat mode, passes uphillcost=450, and skips hill POIs', async () => {
     let brouterCall = 0;
     const fetchMock = vi.fn().mockImplementation((url: string) => {
       if (url.includes('api.open-meteo.com/v1/elevation')) {
         const latParam = new URL(url).searchParams.get('latitude') || '';
         const count = latParam.split(',').length;
         const elevations = Array.from({ length: count }, (_, idx) => {
-          // Make NW bearings (~300/330 deg, idx 1 + 10*3 ..) very flat around 295m
-          if (count === 37 && idx >= 31) return 295;
+          // Make NW/NNW bearings (~300/330 deg, idx 41..48) very flat around 295m
+          if (count === 49 && idx >= 41) return 295;
           return idx === 0 ? 295 : 300 + (idx % 3) * 45;
         });
         return Promise.resolve(new Response(JSON.stringify({ elevation: elevations }), { status: 200 }));
       }
       brouterCall++;
-      const asc = brouterCall === 1 ? 390 : 185;
+      const asc = brouterCall === 2 ? 185 : 390;
       return Promise.resolve(makeCandidateRouteResponse(35000, asc));
     });
     vi.stubGlobal('fetch', fetchMock);
@@ -326,11 +342,13 @@ describe('routeFromWaypoints and generateSmartRoute', () => {
         windAware: false,
       },
       null,
-      []
+      [{ id: 'poi-peak', lat: 48.9102, lon: 9.1388, name: 'Steep Peak', category: 'peak' }]
     );
 
     expect(route.ascentM).toBe(185);
     expect(route.waypoints.some((w) => w.label.includes('Solitude Climb'))).toBe(false);
+    expect(route.waypoints.some((w) => w.label.includes('Steep Peak'))).toBe(false);
+    expect(fetchMock.mock.calls.some(([u]) => String(u).includes('profile:uphillcost=450'))).toBe(true);
   });
 
   it('falls back gracefully when elevation DEM API fails', async () => {

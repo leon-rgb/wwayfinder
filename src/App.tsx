@@ -442,7 +442,9 @@ export default function App() {
           newWaypoints,
           bikeType,
           isDampOrCold,
-          pois
+          pois,
+          routeName || 'WWayfinder Ride',
+          elevationPref
         );
         if (seq === recalcSeqRef.current) {
           const nextName =

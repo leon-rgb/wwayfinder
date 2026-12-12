@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import L from 'leaflet';
-import type { POI, SurfaceCategory, Waypoint } from '../types';
+import type { POI, RoutePhoto, SurfaceCategory, Waypoint } from '../types';
 import type { SurfaceFilter } from './ElevationProfile';
 import { Layers, Plus } from 'lucide-react';
 
@@ -10,6 +10,9 @@ interface RouteMapProps {
   selectedSurface: SurfaceFilter | null;
   waypoints: Waypoint[];
   pois: POI[];
+  photos?: RoutePhoto[];
+  showPhotos?: boolean;
+  onSelectPhoto?: (photo: RoutePhoto) => void;
   hoverIndex: number | null;
   onHoverIndex: (idx: number | null) => void;
   addMode: boolean;
@@ -46,6 +49,9 @@ export const RouteMap: React.FC<RouteMapProps> = ({
   selectedSurface,
   waypoints,
   pois,
+  photos = [],
+  showPhotos = true,
+  onSelectPhoto,
   hoverIndex,
   onHoverIndex,
   addMode,
@@ -62,6 +68,7 @@ export const RouteMap: React.FC<RouteMapProps> = ({
   const highlightLayerRef = useRef<L.LayerGroup | null>(null);
   const wpLayerRef = useRef<L.LayerGroup | null>(null);
   const poiLayerRef = useRef<L.LayerGroup | null>(null);
+  const photoLayerRef = useRef<L.LayerGroup | null>(null);
   const hoverMarkerRef = useRef<L.CircleMarker | null>(null);
   const routeBoundsRef = useRef<L.LatLngBounds | null>(null);
   const needsFitRef = useRef<boolean>(false);
@@ -72,13 +79,15 @@ export const RouteMap: React.FC<RouteMapProps> = ({
   const addModeRef = useRef(addMode);
   const onMapClickRef = useRef(onMapClickAdd);
   const onHoverIndexRef = useRef(onHoverIndex);
+  const onSelectPhotoRef = useRef(onSelectPhoto);
 
   useEffect(() => {
     addModeRef.current = addMode;
     onMapClickRef.current = onMapClickAdd;
     onHoverIndexRef.current = onHoverIndex;
+    onSelectPhotoRef.current = onSelectPhoto;
     waypointsRef.current = waypoints;
-  }, [addMode, onMapClickAdd, onHoverIndex, waypoints]);
+  }, [addMode, onMapClickAdd, onHoverIndex, onSelectPhoto, waypoints]);
 
   const syncMapViewport = useCallback((forceFit: boolean): boolean => {
     const container = containerRef.current;
@@ -135,6 +144,7 @@ export const RouteMap: React.FC<RouteMapProps> = ({
     const routeLayer = L.layerGroup().addTo(map);
     const highlightLayer = L.layerGroup().addTo(map);
     const poiLayer = L.layerGroup().addTo(map);
+    const photoLayer = L.layerGroup().addTo(map);
     const wpLayer = L.layerGroup().addTo(map);
 
     map.on('click', (e: L.LeafletMouseEvent) => {
@@ -148,6 +158,7 @@ export const RouteMap: React.FC<RouteMapProps> = ({
     routeLayerRef.current = routeLayer;
     highlightLayerRef.current = highlightLayer;
     poiLayerRef.current = poiLayer;
+    photoLayerRef.current = photoLayer;
     wpLayerRef.current = wpLayer;
 
     syncMapViewport(false);
@@ -380,6 +391,38 @@ export const RouteMap: React.FC<RouteMapProps> = ({
       });
     });
   }, [pois, onAddPoiWaypoint]);
+
+  // Render route spot photo pins
+  useEffect(() => {
+    const layer = photoLayerRef.current;
+    if (!layer) return;
+    layer.clearLayers();
+    if (!showPhotos || photos.length === 0) return;
+
+    const escAttr = (s: string) =>
+      s.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
+    photos.forEach((photo) => {
+      const icon = L.divIcon({
+        className: 'ww-photo-pin',
+        html: `<div style="width:34px;height:34px;border-radius:10px;border:2px solid #facc15;overflow:hidden;background:#0f172a;box-shadow:0 3px 10px rgba(0,0,0,0.65);cursor:pointer;position:relative;">
+          <img src="${escAttr(photo.thumbUrl)}" alt="${escAttr(photo.title)}" style="width:100%;height:100%;object-fit:cover;display:block;" />
+          <span style="position:absolute;right:0;bottom:0;background:rgba(15,23,42,0.88);color:#fde047;font-size:8px;font-weight:700;padding:0 3px;line-height:11px;">${Math.round(photo.routeKm)}k</span>
+        </div>`,
+        iconSize: [34, 34],
+        iconAnchor: [17, 17],
+      });
+
+      const marker = L.marker([photo.lat, photo.lon], { icon }).addTo(layer);
+      marker.bindTooltip(`${photo.title} (${photo.routeKm.toFixed(1)} km)`, {
+        direction: 'top',
+        offset: [0, -14],
+      });
+      marker.on('click', () => {
+        onSelectPhotoRef.current?.(photo);
+      });
+    });
+  }, [photos, showPhotos]);
 
   // Hover point synced with elevation profile
   useEffect(() => {

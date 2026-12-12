@@ -3,7 +3,10 @@ import { Capacitor } from '@capacitor/core';
 import { Geolocation } from '@capacitor/geolocation';
 import {
   ArrowLeftRight,
+  Camera,
   ChevronDown,
+  ChevronLeft,
+  ChevronRight,
   ChevronUp,
   CloudRain,
   CloudSun,
@@ -11,6 +14,9 @@ import {
   Compass,
   Download,
   Droplets,
+  ExternalLink,
+  Eye,
+  EyeOff,
   GripVertical,
   Loader2,
   MapPin,
@@ -32,6 +38,7 @@ import type {
   GeoPoint,
   POI,
   RouteMode,
+  RoutePhoto,
   Waypoint,
   WeatherData,
   WeatherMode,
@@ -44,6 +51,7 @@ import {
   type StopCandidate,
   type StopCategory,
 } from './services/poi';
+import { fetchRoutePhotos } from './services/photos';
 import { generateSmartRoute, routeFromWaypoints } from './services/router';
 import {
   findOptimalWaypointInsertIndex,
@@ -149,6 +157,18 @@ export default function App() {
   const [showExport, setShowExport] = useState(false);
   const [mobileTab, setMobileTab] = useState<'plan' | 'waypoints' | 'map'>('plan');
 
+  // Route spot photos state
+  const [photoState, setPhotoState] = useState<{
+    key: [number, number, number][] | null;
+    loading: boolean;
+    items: RoutePhoto[];
+  }>({ key: null, loading: false, items: [] });
+  const [showPhotos, setShowPhotos] = useState(true);
+  const [activePhotoIndex, setActivePhotoIndex] = useState<number | null>(null);
+
+  const routePhotos = route && photoState.key === route.coords ? photoState.items : [];
+  const photosLoading = Boolean(route && photoState.key === route.coords && photoState.loading);
+
   useEffect(() => {
     return () => {
       if (reorderTimerRef.current !== null) {
@@ -156,6 +176,32 @@ export default function App() {
       }
     };
   }, []);
+
+  useEffect(() => {
+    if (!route) return;
+    const coordsKey = route.coords;
+    const controller = new AbortController();
+    Promise.resolve()
+      .then(() => {
+        if (!controller.signal.aborted) {
+          setPhotoState({ key: coordsKey, loading: true, items: [] });
+        }
+        return fetchRoutePhotos(coordsKey, route.cumDistKm, route.waypoints, controller.signal);
+      })
+      .then((found) => {
+        if (!controller.signal.aborted) {
+          setPhotoState({ key: coordsKey, loading: false, items: found });
+        }
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) {
+          setPhotoState({ key: coordsKey, loading: false, items: [] });
+        }
+      });
+    return () => {
+      controller.abort();
+    };
+  }, [route]);
 
   // Auto-detect user's GPS location on first load
   useEffect(() => {
@@ -990,6 +1036,12 @@ export default function App() {
                   : [])
               }
               pois={pois}
+              photos={routePhotos}
+              showPhotos={showPhotos}
+              onSelectPhoto={(photo) => {
+                const idx = routePhotos.findIndex((p) => p.id === photo.id);
+                if (idx >= 0) setActivePhotoIndex(idx);
+              }}
               hoverIndex={hoverIndex}
               onHoverIndex={setHoverIndex}
               addMode={addMode}
@@ -1038,6 +1090,25 @@ export default function App() {
                     <Coffee className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
                   )}
                   <span>+ Bakery / Café</span>
+                </button>
+                <button
+                  onClick={() => {
+                    if (routePhotos.length > 0) setActivePhotoIndex(0);
+                  }}
+                  disabled={routePhotos.length === 0 && !photosLoading}
+                  className="pointer-events-auto flex items-center gap-1.5 px-2.5 py-1.5 sm:px-3 sm:py-2 rounded-xl text-xs sm:text-sm font-medium bg-slate-900/90 hover:bg-slate-800 text-yellow-300 border border-slate-700 shadow-lg disabled:opacity-45"
+                  title="View photos along route"
+                >
+                  {photosLoading ? (
+                    <Loader2 className="w-3.5 h-3.5 sm:w-4 sm:h-4 animate-spin" />
+                  ) : (
+                    <Camera className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
+                  )}
+                  <span>
+                    {photosLoading
+                      ? 'Photos...'
+                      : `Photos (${routePhotos.length})`}
+                  </span>
                 </button>
               </div>
             )}
@@ -1193,6 +1264,128 @@ export default function App() {
                   E
                 </span>
               </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {activePhotoIndex !== null && routePhotos[activePhotoIndex] && (
+        <div className="fixed inset-0 z-[1000] bg-black/80 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4">
+          <div className="bg-slate-900 border border-slate-700 rounded-2xl max-w-2xl w-full p-4 sm:p-5 shadow-2xl space-y-3">
+            <div className="flex items-start justify-between gap-2">
+              <div className="min-w-0">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <h3 className="text-sm sm:text-base font-semibold text-slate-100 truncate">
+                    {routePhotos[activePhotoIndex].title}
+                  </h3>
+                  <span className="text-[11px] font-mono px-2 py-0.5 rounded bg-yellow-400/15 text-yellow-300 border border-yellow-400/30">
+                    km {routePhotos[activePhotoIndex].routeKm.toFixed(1)}
+                  </span>
+                  <span className="text-[11px] px-2 py-0.5 rounded bg-slate-800 text-sky-300 border border-slate-700">
+                    {routePhotos[activePhotoIndex].source === 'panoramax'
+                      ? 'Panoramax · Path View'
+                      : routePhotos[activePhotoIndex].source === 'wikipedia'
+                        ? 'Wikipedia'
+                        : 'Wikimedia Commons'}
+                  </span>
+                </div>
+                <p className="text-[11px] text-slate-400 mt-0.5 truncate">
+                  {routePhotos[activePhotoIndex].attribution}
+                </p>
+              </div>
+              <button
+                onClick={() => setActivePhotoIndex(null)}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-100 hover:bg-slate-800 shrink-0"
+                aria-label="Close photo gallery"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="relative bg-slate-950 border border-slate-800 rounded-xl overflow-hidden flex items-center justify-center h-64 sm:h-80">
+              <img
+                src={routePhotos[activePhotoIndex].fullUrl}
+                alt={routePhotos[activePhotoIndex].title}
+                onError={(e) => {
+                  const img = e.currentTarget;
+                  const fallback = routePhotos[activePhotoIndex]?.thumbUrl;
+                  if (fallback && img.src !== fallback) {
+                    img.src = fallback;
+                  }
+                }}
+                className="max-h-full max-w-full object-contain"
+              />
+              {routePhotos.length > 1 && (
+                <>
+                  <button
+                    onClick={() =>
+                      setActivePhotoIndex(
+                        (activePhotoIndex - 1 + routePhotos.length) % routePhotos.length
+                      )
+                    }
+                    className="absolute left-2 top-1/2 -translate-y-1/2 p-2 rounded-full bg-slate-900/80 hover:bg-slate-800 text-slate-100 border border-slate-700"
+                    aria-label="Previous spot photo"
+                  >
+                    <ChevronLeft className="w-4 h-4" />
+                  </button>
+                  <button
+                    onClick={() =>
+                      setActivePhotoIndex((activePhotoIndex + 1) % routePhotos.length)
+                    }
+                    className="absolute right-2 top-1/2 -translate-y-1/2 p-2 rounded-full bg-slate-900/80 hover:bg-slate-800 text-slate-100 border border-slate-700"
+                    aria-label="Next spot photo"
+                  >
+                    <ChevronRight className="w-4 h-4" />
+                  </button>
+                </>
+              )}
+            </div>
+
+            {routePhotos.length > 1 && (
+              <div className="flex gap-2 overflow-x-auto pb-1">
+                {routePhotos.map((p, idx) => (
+                  <button
+                    key={p.id}
+                    onClick={() => setActivePhotoIndex(idx)}
+                    className={`relative shrink-0 w-16 h-12 rounded-lg overflow-hidden border-2 transition ${
+                      idx === activePhotoIndex
+                        ? 'border-yellow-400'
+                        : 'border-slate-700 opacity-70 hover:opacity-100'
+                    }`}
+                  >
+                    <img
+                      src={p.thumbUrl}
+                      alt={p.title}
+                      className="w-full h-full object-cover"
+                    />
+                    <span className="absolute bottom-0 right-0 bg-slate-950/85 text-yellow-300 text-[9px] font-mono px-1">
+                      {Math.round(p.routeKm)}k
+                    </span>
+                  </button>
+                ))}
+              </div>
+            )}
+
+            <div className="flex items-center justify-between gap-2 pt-1 border-t border-slate-800 text-xs">
+              <button
+                onClick={() => setShowPhotos((v) => !v)}
+                className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700"
+              >
+                {showPhotos ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                <span>{showPhotos ? 'Hide Pins on Map' : 'Show Pins on Map'}</span>
+              </button>
+
+              {routePhotos[activePhotoIndex].sourceUrl && (
+                <a
+                  href={routePhotos[activePhotoIndex].sourceUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="flex items-center gap-1 text-sky-400 hover:text-sky-300 font-medium"
+                >
+                  <span>Open Original</span>
+                  <ExternalLink className="w-3.5 h-3.5" />
+                </a>
+              )}
             </div>
           </div>
         </div>

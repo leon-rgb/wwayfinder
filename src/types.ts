@@ -76,3 +76,16 @@ export interface RouteRequestConfig {
   includePois: boolean;
   windAware: boolean;
 }
+
+export interface RoutePhoto {
+  id: string;
+  lat: number;
+  lon: number;
+  routeKm: number;
+  title: string;
+  thumbUrl: string;
+  fullUrl: string;
+  source: 'panoramax' | 'wikipedia' | 'commons';
+  attribution: string;
+  sourceUrl?: string;
+}

@@ -1,7 +1,10 @@
-import type { RoutePhoto, Waypoint } from '../types';
+import type { POI, RoutePhoto, SurfaceCategory, Waypoint } from '../types';
 
 export const MAX_ROUTE_PHOTOS = 5;
 export const KM_PER_PHOTO = 10;
+export const MAX_PANORAMAX_ROUTE_DIST_M = 40;
+export const MAX_COMMONS_ROUTE_DIST_M = 120;
+export const MAX_WIKIPEDIA_ROUTE_DIST_M = 150;
 
 export interface PhotoSampleSpot {
   lat: number;
@@ -9,6 +12,19 @@ export interface PhotoSampleSpot {
   routeKm: number;
   label: string;
   isNamedSpot: boolean;
+}
+
+interface RouteContext {
+  coords: [number, number, number][];
+  cumDistKm: number[];
+  coordSurfaces: SurfaceCategory[];
+  scenicLabels: { lat: number; lon: number; label: string }[];
+  medianEleM: number;
+}
+
+interface RankedPhoto {
+  photo: RoutePhoto;
+  score: number;
 }
 
 const photoSpotCache = new Map<string, RoutePhoto | null>();
@@ -29,6 +45,85 @@ function haversineKm(lat1: number, lon1: number, lat2: number, lon2: number): nu
   return R * 2 * Math.asin(Math.sqrt(a));
 }
 
+export function distanceToRoutePolylineM(
+  lat: number,
+  lon: number,
+  coords: [number, number, number][],
+  cumDistKm: number[]
+): { distM: number; routeKm: number; coordIdx: number } {
+  if (coords.length === 0) {
+    return { distM: Infinity, routeKm: 0, coordIdx: 0 };
+  }
+  if (coords.length === 1) {
+    return {
+      distM: haversineKm(lat, lon, coords[0][1], coords[0][0]) * 1000,
+      routeKm: cumDistKm[0] ?? 0,
+      coordIdx: 0,
+    };
+  }
+
+  let bestDistM = Infinity;
+  let bestRouteKm = cumDistKm[0] ?? 0;
+  let bestCoordIdx = 0;
+
+  const metersPerDegLat = 111320;
+  const metersPerDegLon = 111320 * Math.cos((lat * Math.PI) / 180);
+
+  for (let i = 0; i < coords.length - 1; i++) {
+    const [lon1, lat1] = coords[i];
+    const [lon2, lat2] = coords[i + 1];
+
+    const abx = (lon2 - lon1) * metersPerDegLon;
+    const aby = (lat2 - lat1) * metersPerDegLat;
+    const apx = (lon - lon1) * metersPerDegLon;
+    const apy = (lat - lat1) * metersPerDegLat;
+
+    const ab2 = abx * abx + aby * aby;
+    const t = ab2 > 1e-9 ? Math.max(0, Math.min(1, (apx * abx + apy * aby) / ab2)) : 0;
+
+    const dx = apx - t * abx;
+    const dy = apy - t * aby;
+    const dM = Math.hypot(dx, dy);
+
+    if (dM < bestDistM) {
+      bestDistM = dM;
+      const km0 = cumDistKm[i] ?? 0;
+      const km1 = cumDistKm[i + 1] ?? km0;
+      bestRouteKm = km0 + t * (km1 - km0);
+      bestCoordIdx = t >= 0.5 ? i + 1 : i;
+    }
+  }
+
+  return { distM: bestDistM, routeKm: bestRouteKm, coordIdx: bestCoordIdx };
+}
+
+function computeRouteBearingDeg(coords: [number, number, number][], idx: number): number | null {
+  if (coords.length < 2) return null;
+  const i0 = Math.max(0, Math.min(coords.length - 2, idx));
+  let i1 = i0 + 1;
+  while (
+    i1 < coords.length - 1 &&
+    Math.abs(coords[i1][0] - coords[i0][0]) + Math.abs(coords[i1][1] - coords[i0][1]) < 1e-5
+  ) {
+    i1++;
+  }
+  const [lon1, lat1] = coords[i0];
+  const [lon2, lat2] = coords[i1];
+  if (Math.abs(lon2 - lon1) + Math.abs(lat2 - lat1) < 1e-6) return null;
+
+  const φ1 = (lat1 * Math.PI) / 180;
+  const φ2 = (lat2 * Math.PI) / 180;
+  const Δλ = ((lon2 - lon1) * Math.PI) / 180;
+  const y = Math.sin(Δλ) * Math.cos(φ2);
+  const x = Math.cos(φ1) * Math.sin(φ2) - Math.sin(φ1) * Math.cos(φ2) * Math.cos(Δλ);
+  return ((Math.atan2(y, x) * 180) / Math.PI + 360) % 360;
+}
+
+function angularDiffDeg(a: number, b: number): number {
+  const diff = Math.abs(a - b) % 360;
+  return diff > 180 ? 360 - diff : diff;
+}
+
 export function isValidPhotoUrl(url: string): boolean {
   if (!url || !/^https?:\/\//i.test(url)) return false;
   const lower = url.toLowerCase().split('?')[0];
@@ -43,14 +138,157 @@ export function isValidPhotoUrl(url: string): boolean {
   ) {
     return false;
   }
-  const excludedTerms = ['wappen', 'coat_of_arms', 'locator_map', 'karte_', 'flag_of', 'logo'];
+  const excludedTerms = [
+    'wappen',
+    'coat_of_arms',
+    'locator_map',
+    'karte_',
+    'flag_of',
+    'logo',
+    'dop20',
+    'lgl-bw',
+    'orthophoto',
+  ];
   return !excludedTerms.some((t) => lower.includes(t));
+}
+
+export function isGoodLandscapeDimensions(width?: number, height?: number): boolean {
+  if (typeof width === 'number' && width > 0 && typeof height === 'number' && height > 0) {
+    const ratio = width / height;
+    return width >= 480 && height >= 260 && ratio >= 1.1 && ratio <= 3.2;
+  }
+  return true;
+}
+
+const NON_CYCLING_COMPOUNDS =
+  /(hauptbahnhof|rangierbahnhof|bahnhof|stadtbahnhaltestelle|bushaltestelle|haltestelle|haltepunkt|s-bahn|u-bahn|busbahnhof|straßenbahn|strassenbahn|eisenbahn|parkhaus|tiefgarage|tankstelle|autobahn|flughafen|flugplatz|amtsgericht|finanzamt|landratsamt|krankenhaus|klinikum|kindergarten|kirchengebäude|pfarrkirche|stadtkirche|sporthalle|kläranlage|umspannwerk|strommast|stolperstein|gedenktafel|gedenkstein|luftbild|orthophoto|kataster|dop20|lgl-bw|innenraum)/i;
+
+const NON_CYCLING_WORDS =
+  /\b(gleis|railway|train|station|busstop|tram|airport|subway|metro|rathaus|gericht|polizei|feuerwehr|schule|gymnasium|realschule|grundschule|hochschule|universität|kita|friedhof|grab|grabstein|kaserne|behörde|landkreis|stadtteil|ortsteil|gemeinde|wohnhaus|gebäude|fabrik|industrie|gewerbe|kraftwerk|handball|fußball|fussball|basketball|volleyball|stadion|konzert|hubschrauber|altar|orgel|evangelische kirche|katholische kirche|wappen|logo|locator|flag_of)\b/i;
+
+const NON_CYCLING_PATTERNS =
+  /(?:dop\s*-|\b(?:anlage|mast)\s*\d+|(?:straße|strasse|gasse|platz)\s+\d+)/i;
+
+export function isNonCyclingSubject(text: string): boolean {
+  if (!text) return false;
+  return (
+    NON_CYCLING_COMPOUNDS.test(text) ||
+    NON_CYCLING_WORDS.test(text) ||
+    NON_CYCLING_PATTERNS.test(text)
+  );
+}
+
+const SCENIC_TIER_1_CYCLING: RegExp[] = [
+  /radweg/i,
+  /radroute/i,
+  /radtour/i,
+  /fahrrad/i,
+  /\bcycleway\b/i,
+  /\bcycling\b/i,
+  /\bbike\b/i,
+  /allee\b/i,
+  /sträßchen/i,
+  /waldweg/i,
+  /feldweg/i,
+  /wirtschaftsweg/i,
+  /uferweg/i,
+  /höhenweg/i,
+  /weinbergweg/i,
+  /panoramastraße/i,
+];
+
+const SCENIC_TIER_2_NATURE: RegExp[] = [
+  /wald/i,
+  /forst/i,
+  /weinberg/i,
+  /\breben/i,
+  /wingert/i,
+  /naturschutz/i,
+  /landschaftsschutz/i,
+  /landschaft/i,
+  /(?:\bnatur\b|natur[a-zäöüß]*)/i,
+  /aussicht/i,
+  /panorama(?!mio)/i,
+  /blick/i,
+  /(?:\bsee\b|[a-zäöüß]+see\b)/i,
+  /(?:\bteich\b|[a-zäöüß]+teich\b)/i,
+  /(?:\bweiher\b|[a-zäöüß]+weiher\b)/i,
+  /(?:\bfluss\b|[a-zäöüß]+fluss\b)/i,
+  /(?:\bbach\b|bachlauf|bachtal|waldbach|mühlbach)/i,
+  /(?:\bufer\b|[a-zäöüß]+ufer\b)/i,
+  /\bneckar/i,
+  /\brems/i,
+  /\benz\b|\benztal/i,
+  /\bmurr/i,
+  /(?:\btal\b|(?:neckar|rems|enz|murr|würm|glems|fils|bach|wald|berg|fels)tal\b)/i,
+  /(?:\bwiese|[a-zäöüß]+wiese)/i,
+  /streuobst/i,
+  /(?:\bberg\b|bergblick|berggipfel|bergweg|bergpfad|bergkamm)/i,
+  /(?:\bgipfel\b|[a-zäöüß]+gipfel\b)/i,
+  /(?:\bhöhe\b|[a-zäöüß]+höhe\b)/i,
+  /(?:\bkopf\b|[a-zäöüß]+kopf\b)/i,
+  /(?:\bsteige\b|[a-zäöüß]+steige\b)/i,
+  /\bpass\b/i,
+  /\bforest/i,
+  /\bnature\b/i,
+  /\blandscape/i,
+  /\bvineyard/i,
+  /\briver/i,
+  /\blake\b/i,
+  /\bvalley/i,
+  /\bmeadow/i,
+  /\bwoods\b/i,
+  /\bscenic/i,
+  /\bviewpoint/i,
+  /\btrail/i,
+  /\bhill\b/i,
+  /\bsummit/i,
+];
+
+const SCENIC_TIER_3_LANDMARKS: RegExp[] = [
+  /(?:\bbrücke\b|[a-zäöüß]+brücke\b)/i,
+  /(?:\bsteg\b|[a-zäöüß]+steg\b)/i,
+  /viadukt/i,
+  /schleuse/i,
+  /\bwehr\b/i,
+  /schloss/i,
+  /(?:\bburg\b|burgruine|burgtor)/i,
+  /ruine/i,
+  /\bturm\b|[a-zäöüß]+turm\b/i,
+  /(?:\bpark\b|[a-zäöüß]+park\b)/i,
+  /(?:\bgarten\b|[a-zäöüß]+garten\b)/i,
+  /giardino/i,
+  /(?:\bmühle\b|[a-zäöüß]+mühle\b)/i,
+  /kloster/i,
+  /quelle\b/i,
+  /wasserfall/i,
+  /\bbridge/i,
+  /\bcastle/i,
+  /\btower/i,
+  /\bmill\b/i,
+];
+
+export function scoreCyclingScenicText(text: string): number {
+  if (!text) return 0;
+  let score = 0;
+  for (const re of SCENIC_TIER_1_CYCLING) {
+    if (re.test(text)) score += 6;
+  }
+  for (const re of SCENIC_TIER_2_NATURE) {
+    if (re.test(text)) score += 4;
+  }
+  for (const re of SCENIC_TIER_3_LANDMARKS) {
+    if (re.test(text)) score += 2.5;
+  }
+  return score;
 }
 
 export function selectPhotoSampleSpots(
   coords: [number, number, number][],
   cumDistKm: number[],
-  waypoints: Waypoint[]
+  waypoints: Waypoint[],
+  coordSurfaces: SurfaceCategory[] = [],
+  poisNearby: POI[] = []
 ): PhotoSampleSpot[] {
   if (coords.length < 2 || cumDistKm.length < 2) return [];
   const totalKm = cumDistKm[cumDistKm.length - 1] || 0;
@@ -64,52 +302,89 @@ export function selectPhotoSampleSpots(
     targets = [totalKm * 0.5];
   } else {
     const maxFittingStep = Math.max(KM_PER_PHOTO, (totalKm - 2) / (maxSpots - 1));
-    const step = Math.min(maxFittingStep, Math.max(KM_PER_PHOTO + 0.5, (totalKm - 2 * edgeKm) / maxSpots));
+    const step = Math.min(
+      maxFittingStep,
+      Math.max(KM_PER_PHOTO + 0.5, (totalKm - 2 * edgeKm) / maxSpots)
+    );
     const span = step * (maxSpots - 1);
     const startKm = Math.max(0.5, (totalKm - span) / 2);
     targets = Array.from({ length: maxSpots }, (_, k) => startKm + k * step);
   }
 
-  // Locate named waypoints along the route (ignoring start/finish and generic "Via Point" markers)
+  // Locate named waypoints and scenic POIs along the route
   const namedCandidates: { lat: number; lon: number; routeKm: number; label: string }[] = [];
   for (let i = 1; i < waypoints.length - 1; i++) {
     const wp = waypoints[i];
     if (!wp.label || /^Via Point \d+$/i.test(wp.label.trim())) continue;
 
-    let bestIdx = 0;
-    let bestDist = Infinity;
-    for (let k = 0; k < coords.length; k++) {
-      const d = haversineKm(wp.lat, wp.lon, coords[k][1], coords[k][0]);
-      if (d < bestDist) {
-        bestDist = d;
-        bestIdx = k;
-      }
-    }
-    if (bestDist > 2.5) continue;
-    const routeKm = cumDistKm[bestIdx] ?? 0;
-    if (routeKm < edgeKm || routeKm > totalKm - edgeKm) continue;
+    const proj = distanceToRoutePolylineM(wp.lat, wp.lon, coords, cumDistKm);
+    if (proj.distM > 2500) continue;
+    if (proj.routeKm < edgeKm || proj.routeKm > totalKm - edgeKm) continue;
+    const snapped = coords[proj.coordIdx];
     namedCandidates.push({
-      lat: coords[bestIdx][1],
-      lon: coords[bestIdx][0],
-      routeKm,
+      lat: snapped[1],
+      lon: snapped[0],
+      routeKm: proj.routeKm,
       label: wp.label,
     });
   }
 
+  for (const poi of poisNearby) {
+    if (poi.category !== 'viewpoint' && poi.category !== 'peak' && poi.category !== 'castle') {
+      continue;
+    }
+    const proj = distanceToRoutePolylineM(poi.lat, poi.lon, coords, cumDistKm);
+    if (proj.distM > 200) continue;
+    if (proj.routeKm < edgeKm || proj.routeKm > totalKm - edgeKm) continue;
+    if (namedCandidates.some((c) => Math.abs(c.routeKm - proj.routeKm) < 0.35)) continue;
+    const snapped = coords[proj.coordIdx];
+    namedCandidates.push({
+      lat: snapped[1],
+      lon: snapped[0],
+      routeKm: proj.routeKm,
+      label: poi.name,
+    });
+  }
+
+  const elevations = coords.map((c) => c[2]).filter((e) => Number.isFinite(e)).sort((a, b) => a - b);
+  const medianEle = elevations.length > 0 ? elevations[Math.floor(elevations.length / 2)] : 0;
+
   const pickNearestCoord = (km: number, minAllowedKm = 0): PhotoSampleSpot => {
-    let bestIdx = -1;
-    let bestDiff = Infinity;
+    let bestWindowIdx = -1;
+    let bestWindowScore = -Infinity;
+
     for (let i = 0; i < cumDistKm.length; i++) {
-      if (cumDistKm[i] < minAllowedKm) continue;
-      const diff = Math.abs(cumDistKm[i] - km);
-      if (diff < bestDiff) {
-        bestDiff = diff;
-        bestIdx = i;
+      const cKm = cumDistKm[i];
+      if (cKm < minAllowedKm) continue;
+      const diff = Math.abs(cKm - km);
+      if (diff <= 1.2) {
+        const surf = coordSurfaces[i];
+        const surfBonus = surf === 'asphalt' || surf === 'paved' ? 3 : surf === 'gravel' ? 2 : 0;
+        const eleBonus = coords[i][2] > medianEle ? 1.5 : 0;
+        const score = surfBonus + eleBonus - diff * 1.2;
+        if (score > bestWindowScore) {
+          bestWindowScore = score;
+          bestWindowIdx = i;
+        }
+      }
+    }
+
+    let bestIdx = bestWindowIdx;
+    if (bestIdx === -1) {
+      let bestDiff = Infinity;
+      for (let i = 0; i < cumDistKm.length; i++) {
+        if (cumDistKm[i] < minAllowedKm) continue;
+        const diff = Math.abs(cumDistKm[i] - km);
+        if (diff < bestDiff) {
+          bestDiff = diff;
+          bestIdx = i;
+        }
       }
     }
     if (bestIdx === -1) {
       bestIdx = cumDistKm.length - 1;
     }
+
     return {
       lat: coords[bestIdx][1],
       lon: coords[bestIdx][0],
@@ -192,182 +467,369 @@ async function fetchJsonWithTimeout(
   }
 }
 
-async function queryPanoramax(
-  spot: PhotoSampleSpot,
-  signal?: AbortSignal
-): Promise<RoutePhoto | null> {
-  const url =
-    `https://api.panoramax.xyz/api/search` +
-    `?place_position=${spot.lon.toFixed(5)},${spot.lat.toFixed(5)}` +
-    `&place_distance=0-180&limit=3`;
-  const data = await fetchJsonWithTimeout(url, 4500, signal);
-  const features: any[] = Array.isArray(data?.features) ? data.features : [];
-
-  for (const f of features) {
-    const thumbUrl: string = f.assets?.thumb?.href || f.assets?.sd?.href || '';
-    const fullUrl: string = f.assets?.sd?.href || f.assets?.hd?.href || thumbUrl;
-    if (!isValidPhotoUrl(thumbUrl)) continue;
-
-    const coords = f.geometry?.coordinates;
-    const lon = Array.isArray(coords) && Number.isFinite(coords[0]) ? coords[0] : spot.lon;
-    const lat = Array.isArray(coords) && Number.isFinite(coords[1]) ? coords[1] : spot.lat;
-    const producer =
-      f.providers?.[0]?.name || f.properties?.['geovisio:producer'] || 'Panoramax Contributor';
-    const dt = f.properties?.datetime ? String(f.properties.datetime).slice(0, 10) : '';
-
-    return {
-      id: `px-${f.id}`,
-      lat,
-      lon,
-      routeKm: spot.routeKm,
-      title: spot.isNamedSpot ? spot.label : `Path View · km ${spot.routeKm.toFixed(1)}`,
-      thumbUrl,
-      fullUrl,
-      source: 'panoramax',
-      attribution: dt ? `${producer} (${dt})` : producer,
-      sourceUrl: f.id ? `https://api.panoramax.xyz/#focus=pic&pic=${f.id}` : undefined,
-    };
+function findPointAtKm(
+  coords: [number, number, number][],
+  cumDistKm: number[],
+  km: number
+): { lat: number; lon: number } {
+  let bestIdx = 0;
+  let bestDiff = Infinity;
+  for (let i = 0; i < cumDistKm.length; i++) {
+    const d = Math.abs(cumDistKm[i] - km);
+    if (d < bestDiff) {
+      bestDiff = d;
+      bestIdx = i;
+    }
   }
-  return null;
+  return { lat: coords[bestIdx][1], lon: coords[bestIdx][0] };
 }
 
-async function queryWikipedia(
-  spot: PhotoSampleSpot,
-  signal?: AbortSignal
-): Promise<RoutePhoto | null> {
-  const url =
-    `https://de.wikipedia.org/w/api.php?action=query&generator=geosearch` +
-    `&ggscoord=${spot.lat.toFixed(5)}|${spot.lon.toFixed(5)}` +
-    `&ggsradius=600&ggslimit=6&prop=pageimages|coordinates|info&inprop=url` +
-    `&piprop=thumbnail|original&pithumbsize=640&format=json&origin=*`;
-  const data = await fetchJsonWithTimeout(url, 4500, signal);
-  const pagesObj = data?.query?.pages;
-  if (!pagesObj || typeof pagesObj !== 'object') return null;
+function buildPanoramaxProbes(spot: PhotoSampleSpot, routeCtx: RouteContext): { lat: number; lon: number }[] {
+  const totalKm = routeCtx.cumDistKm[routeCtx.cumDistKm.length - 1] || 0;
+  const edge = Math.min(0.4, totalKm * 0.1);
+  const rawKms = [
+    Math.max(edge, spot.routeKm - 2.0),
+    spot.routeKm,
+    Math.min(totalKm - edge, spot.routeKm + 2.0),
+  ];
 
-  const pages: any[] = Object.values(pagesObj);
-  for (const p of pages) {
-    const thumbUrl: string = p.thumbnail?.source || '';
-    const fullUrl: string = p.original?.source || thumbUrl;
-    if (!isValidPhotoUrl(thumbUrl)) continue;
-
-    const coord = p.coordinates?.[0];
-    const lat = Number.isFinite(coord?.lat) ? coord.lat : spot.lat;
-    const lon = Number.isFinite(coord?.lon) ? coord.lon : spot.lon;
-    if (haversineKm(spot.lat, spot.lon, lat, lon) > 0.65) continue;
-
-    return {
-      id: `wp-${p.pageid}`,
-      lat,
-      lon,
-      routeKm: spot.routeKm,
-      title: String(p.title || spot.label),
-      thumbUrl,
-      fullUrl,
-      source: 'wikipedia',
-      attribution: 'Wikipedia / Wikimedia Commons',
-      sourceUrl: p.fullurl,
-    };
+  const probeKms: number[] = [];
+  for (const km of rawKms) {
+    if (!probeKms.some((k) => Math.abs(k - km) < 0.35)) {
+      probeKms.push(km);
+    }
   }
-  return null;
+
+  return probeKms.map((km) => findPointAtKm(routeCtx.coords, routeCtx.cumDistKm, km));
 }
 
-async function queryCommons(
+function surfaceTitlePrefix(surface?: SurfaceCategory): string {
+  if (surface === 'asphalt') return 'Smooth Asphalt Path';
+  if (surface === 'paved') return 'Paved Cycling Path';
+  if (surface === 'gravel') return 'Gravel Cycling Trail';
+  return 'Cycling Path View';
+}
+
+async function queryPanoramaxCorridor(
   spot: PhotoSampleSpot,
+  routeCtx: RouteContext,
   signal?: AbortSignal
-): Promise<RoutePhoto | null> {
+): Promise<RankedPhoto | null> {
+  const probes = buildPanoramaxProbes(spot, routeCtx);
+  const payloads = await Promise.all(
+    probes.map((pt) => {
+      const url =
+        `https://api.panoramax.xyz/api/search` +
+        `?place_position=${pt.lon.toFixed(5)},${pt.lat.toFixed(5)}` +
+        `&place_distance=0-${MAX_PANORAMAX_ROUTE_DIST_M}&limit=5`;
+      return fetchJsonWithTimeout(url, 4500, signal);
+    })
+  );
+
+  let best: RankedPhoto | null = null;
+
+  for (const data of payloads) {
+    const features: any[] = Array.isArray(data?.features) ? data.features : [];
+    for (const f of features) {
+      const thumbUrl: string = f.assets?.thumb?.href || f.assets?.sd?.href || '';
+      const fullUrl: string = f.assets?.sd?.href || f.assets?.hd?.href || thumbUrl;
+      if (!isValidPhotoUrl(thumbUrl)) continue;
+
+      const coords = f.geometry?.coordinates;
+      const lon = Array.isArray(coords) && Number.isFinite(coords[0]) ? coords[0] : spot.lon;
+      const lat = Array.isArray(coords) && Number.isFinite(coords[1]) ? coords[1] : spot.lat;
+
+      const proj = distanceToRoutePolylineM(lat, lon, routeCtx.coords, routeCtx.cumDistKm);
+      if (proj.distM > MAX_PANORAMAX_ROUTE_DIST_M) continue;
+
+      const surf = routeCtx.coordSurfaces[proj.coordIdx];
+      const surfBonus = surf === 'asphalt' ? 12 : surf === 'paved' ? 10 : surf === 'gravel' ? 8 : 0;
+      const eleBonus = routeCtx.coords[proj.coordIdx]?.[2] > routeCtx.medianEleM ? 8 : 0;
+
+      const fov = Number(f.properties?.['pers:interior_orientation']?.field_of_view);
+      const fovBonus = Number.isFinite(fov) && fov > 0 && fov < 180 ? 10 : 0;
+
+      const azimuth = Number(f.properties?.['view:azimuth']);
+      const bearing = computeRouteBearingDeg(routeCtx.coords, proj.coordIdx);
+      let bearingBonus = 0;
+      if (Number.isFinite(azimuth) && bearing !== null) {
+        const diff = angularDiffDeg(azimuth, bearing);
+        if (diff <= 45) bearingBonus = 8;
+        else if (diff <= 90) bearingBonus = 3;
+      }
+
+      const dt = f.properties?.datetime ? String(f.properties.datetime).slice(0, 10) : '';
+      const year = dt ? Number(dt.slice(0, 4)) : 0;
+      const recencyBonus = year >= 2023 ? 4 : 0;
+
+      const totalScore =
+        100 +
+        (MAX_PANORAMAX_ROUTE_DIST_M - proj.distM) * 0.6 +
+        surfBonus +
+        eleBonus +
+        fovBonus +
+        bearingBonus +
+        recencyBonus;
+
+      if (!best || totalScore > best.score) {
+        const producer =
+          f.providers?.[0]?.name || f.properties?.['geovisio:producer'] || 'Panoramax Contributor';
+        const roundedKm = Math.round(proj.routeKm * 10) / 10;
+
+        let nearestLabel: string | null = null;
+        let nearestLabelKm = 0.3;
+        for (const sl of routeCtx.scenicLabels) {
+          const d = haversineKm(lat, lon, sl.lat, sl.lon);
+          if (d <= nearestLabelKm) {
+            nearestLabelKm = d;
+            nearestLabel = sl.label;
+          }
+        }
+
+        const title = nearestLabel
+          ? `${nearestLabel} · On-Path View`
+          : `${surfaceTitlePrefix(surf)} · km ${roundedKm.toFixed(1)}`;
+
+        best = {
+          score: totalScore,
+          photo: {
+            id: `px-${f.id}`,
+            lat,
+            lon,
+            routeKm: roundedKm,
+            title,
+            thumbUrl,
+            fullUrl,
+            source: 'panoramax',
+            attribution: dt ? `${producer} (${dt})` : producer,
+            sourceUrl: f.id ? `https://api.panoramax.xyz/#focus=pic&pic=${f.id}` : undefined,
+            distanceFromRouteM: Math.round(proj.distM),
+            categoryLabel: 'On-Path Cycling View',
+          },
+        };
+      }
+    }
+  }
+
+  return best;
+}
+
+async function queryCommonsOnRoute(
+  spot: PhotoSampleSpot,
+  routeCtx: RouteContext,
+  signal?: AbortSignal
+): Promise<RankedPhoto | null> {
   const url =
     `https://commons.wikimedia.org/w/api.php?action=query&generator=geosearch` +
     `&ggsnamespace=6&ggscoord=${spot.lat.toFixed(5)}|${spot.lon.toFixed(5)}` +
-    `&ggsradius=450&ggslimit=6&prop=imageinfo|coordinates&iiprop=url&iiurlwidth=640` +
+    `&ggsradius=1200&ggslimit=30&prop=imageinfo|coordinates|categories&cllimit=6&iiprop=url|size&iiurlwidth=640` +
     `&format=json&origin=*`;
   const data = await fetchJsonWithTimeout(url, 4500, signal);
   const pagesObj = data?.query?.pages;
   if (!pagesObj || typeof pagesObj !== 'object') return null;
 
+  let best: RankedPhoto | null = null;
   const pages: any[] = Object.values(pagesObj);
+
   for (const p of pages) {
     const info = p.imageinfo?.[0];
     const thumbUrl: string = info?.thumburl || info?.url || '';
     const fullUrl: string = info?.url || thumbUrl;
     if (!isValidPhotoUrl(thumbUrl)) continue;
+    if (!isGoodLandscapeDimensions(info?.width, info?.height)) continue;
 
     const coord = p.coordinates?.[0];
-    const lat = Number.isFinite(coord?.lat) ? coord.lat : spot.lat;
-    const lon = Number.isFinite(coord?.lon) ? coord.lon : spot.lon;
-    const rawTitle = String(p.title || spot.label)
+    if (!coord || !Number.isFinite(coord.lat) || !Number.isFinite(coord.lon)) continue;
+    const proj = distanceToRoutePolylineM(coord.lat, coord.lon, routeCtx.coords, routeCtx.cumDistKm);
+    if (proj.distM > MAX_COMMONS_ROUTE_DIST_M) continue;
+
+    const rawTitle = String(p.title || '')
       .replace(/^File:/i, '')
       .replace(/\.[a-z0-9]+$/i, '')
-      .replace(/_/g, ' ');
+      .replace(/_/g, ' ')
+      .trim();
+    const catText = Array.isArray(p.categories)
+      ? p.categories.map((c: any) => String(c.title || '').replace(/^Category:/i, '')).join(' ')
+      : '';
+    const metaText = `${rawTitle} ${catText}`;
 
-    return {
-      id: `cm-${p.pageid}`,
-      lat,
-      lon,
-      routeKm: spot.routeKm,
-      title: spot.isNamedSpot ? spot.label : rawTitle,
-      thumbUrl,
-      fullUrl,
-      source: 'commons',
-      attribution: 'Wikimedia Commons',
-      sourceUrl: info?.descriptionurl,
-    };
+    if (isNonCyclingSubject(metaText)) continue;
+    const scenicScore = scoreCyclingScenicText(metaText);
+    if (scenicScore <= 0) continue;
+
+    const score = scenicScore * 10 - proj.distM * 0.15;
+    if (!best || score > best.score) {
+      best = {
+        score,
+        photo: {
+          id: `cm-${p.pageid}`,
+          lat: coord.lat,
+          lon: coord.lon,
+          routeKm: Math.round(proj.routeKm * 10) / 10,
+          title: spot.isNamedSpot ? spot.label : rawTitle || spot.label,
+          thumbUrl,
+          fullUrl,
+          source: 'commons',
+          attribution: 'Wikimedia Commons',
+          sourceUrl: info?.descriptionurl,
+          distanceFromRouteM: Math.round(proj.distM),
+          categoryLabel: 'Cycling & Nature',
+        },
+      };
+    }
   }
-  return null;
+
+  return best;
+}
+
+async function queryWikipediaOnRoute(
+  spot: PhotoSampleSpot,
+  routeCtx: RouteContext,
+  signal?: AbortSignal
+): Promise<RankedPhoto | null> {
+  const url =
+    `https://de.wikipedia.org/w/api.php?action=query&generator=geosearch` +
+    `&ggscoord=${spot.lat.toFixed(5)}|${spot.lon.toFixed(5)}` +
+    `&ggsradius=1200&ggslimit=15&prop=pageimages|coordinates|info|description&inprop=url` +
+    `&piprop=thumbnail|original&pithumbsize=640&format=json&origin=*`;
+  const data = await fetchJsonWithTimeout(url, 4500, signal);
+  const pagesObj = data?.query?.pages;
+  if (!pagesObj || typeof pagesObj !== 'object') return null;
+
+  let best: RankedPhoto | null = null;
+  const pages: any[] = Object.values(pagesObj);
+
+  for (const p of pages) {
+    const thumbUrl: string = p.thumbnail?.source || '';
+    const fullUrl: string = p.original?.source || thumbUrl;
+    if (!isValidPhotoUrl(thumbUrl)) continue;
+    if (!isGoodLandscapeDimensions(p.thumbnail?.width, p.thumbnail?.height)) continue;
+
+    const coord = p.coordinates?.[0];
+    if (!coord || !Number.isFinite(coord.lat) || !Number.isFinite(coord.lon)) continue;
+    const proj = distanceToRoutePolylineM(coord.lat, coord.lon, routeCtx.coords, routeCtx.cumDistKm);
+    if (proj.distM > MAX_WIKIPEDIA_ROUTE_DIST_M) continue;
+
+    const title = String(p.title || '');
+    const metaText = `${title} ${String(p.description || '')}`;
+    if (isNonCyclingSubject(metaText)) continue;
+    const scenicScore = scoreCyclingScenicText(metaText);
+    if (scenicScore <= 0) continue;
+
+    const score = scenicScore * 10 - proj.distM * 0.1;
+    if (!best || score > best.score) {
+      best = {
+        score,
+        photo: {
+          id: `wp-${p.pageid}`,
+          lat: coord.lat,
+          lon: coord.lon,
+          routeKm: Math.round(proj.routeKm * 10) / 10,
+          title: title || spot.label,
+          thumbUrl,
+          fullUrl,
+          source: 'wikipedia',
+          attribution: 'Wikipedia / Wikimedia Commons',
+          sourceUrl: p.fullurl,
+          distanceFromRouteM: Math.round(proj.distM),
+          categoryLabel: 'Scenic Nature Spot',
+        },
+      };
+    }
+  }
+
+  return best;
 }
 
 async function fetchPhotoForSpot(
   spot: PhotoSampleSpot,
+  routeCtx: RouteContext,
+  routeSig: string,
   signal?: AbortSignal
 ): Promise<RoutePhoto | null> {
-  const cacheKey = `${spot.lat.toFixed(3)},${spot.lon.toFixed(3)},${spot.isNamedSpot ? '1' : '0'}`;
+  const cacheKey = `v2:${routeSig}:${spot.lat.toFixed(3)},${spot.lon.toFixed(3)},${spot.isNamedSpot ? '1' : '0'}`;
   if (photoSpotCache.has(cacheKey)) {
     const cached = photoSpotCache.get(cacheKey) ?? null;
-    return cached ? { ...cached, routeKm: spot.routeKm } : null;
+    return cached ? { ...cached } : null;
   }
 
-  const [px, wiki] = await Promise.all([
-    queryPanoramax(spot, signal),
-    queryWikipedia(spot, signal),
-  ]);
-
-  let chosen: RoutePhoto | null = null;
-  if (spot.isNamedSpot && wiki && haversineKm(spot.lat, spot.lon, wiki.lat, wiki.lon) <= 0.45) {
-    chosen = wiki;
-  } else if (px) {
-    chosen = px;
-  } else if (wiki) {
-    chosen = wiki;
-  } else if (!signal?.aborted) {
-    chosen = await queryCommons(spot, signal);
+  let ranked = await queryPanoramaxCorridor(spot, routeCtx, signal);
+  if (!ranked && !signal?.aborted) {
+    ranked = await queryCommonsOnRoute(spot, routeCtx, signal);
+  }
+  if (!ranked && !signal?.aborted) {
+    ranked = await queryWikipediaOnRoute(spot, routeCtx, signal);
   }
 
+  const chosen = ranked?.photo ?? null;
   if (!signal?.aborted) {
     photoSpotCache.set(cacheKey, chosen);
   }
   return chosen;
 }
 
+function sourcePriorityRank(source: RoutePhoto['source']): number {
+  if (source === 'panoramax') return 0;
+  if (source === 'commons') return 1;
+  return 2;
+}
+
 export async function fetchRoutePhotos(
   coords: [number, number, number][],
   cumDistKm: number[],
   waypoints: Waypoint[],
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  coordSurfaces: SurfaceCategory[] = [],
+  poisNearby: POI[] = []
 ): Promise<RoutePhoto[]> {
-  const spots = selectPhotoSampleSpots(coords, cumDistKm, waypoints);
+  const spots = selectPhotoSampleSpots(coords, cumDistKm, waypoints, coordSurfaces, poisNearby);
   if (spots.length === 0) return [];
 
-  const results = await Promise.all(spots.map((s) => fetchPhotoForSpot(s, signal)));
-  if (signal?.aborted) return [];
+  const elevations = coords.map((c) => c[2]).filter((e) => Number.isFinite(e)).sort((a, b) => a - b);
+  const medianEleM = elevations.length > 0 ? elevations[Math.floor(elevations.length / 2)] : 0;
 
-  const seenUrls = new Set<string>();
-  const deduped: RoutePhoto[] = [];
-
-  for (const photo of results) {
-    if (!photo || seenUrls.has(photo.thumbUrl)) continue;
-    seenUrls.add(photo.thumbUrl);
-    deduped.push(photo);
+  const scenicLabels: { lat: number; lon: number; label: string }[] = [];
+  for (const s of spots) {
+    if (s.isNamedSpot) scenicLabels.push({ lat: s.lat, lon: s.lon, label: s.label });
+  }
+  for (const poi of poisNearby) {
+    if (poi.category === 'viewpoint' || poi.category === 'peak' || poi.category === 'castle') {
+      scenicLabels.push({ lat: poi.lat, lon: poi.lon, label: poi.name });
+    }
   }
 
-  deduped.sort((a, b) => a.routeKm - b.routeKm);
-  return deduped.slice(0, MAX_ROUTE_PHOTOS);
+  const routeCtx: RouteContext = {
+    coords,
+    cumDistKm,
+    coordSurfaces,
+    scenicLabels,
+    medianEleM,
+  };
+  const mid = coords[Math.floor(coords.length / 2)];
+  const routeSig = `${coords[0][1].toFixed(2)},${coords[0][0].toFixed(2)}:${mid[1].toFixed(2)},${mid[0].toFixed(2)}`;
+
+  const results = await Promise.all(spots.map((s) => fetchPhotoForSpot(s, routeCtx, routeSig, signal)));
+  if (signal?.aborted) return [];
+
+  const candidates = results.filter((p): p is RoutePhoto => Boolean(p));
+  candidates.sort((a, b) => {
+    const pDiff = sourcePriorityRank(a.source) - sourcePriorityRank(b.source);
+    if (pDiff !== 0) return pDiff;
+    return (a.distanceFromRouteM ?? 999) - (b.distanceFromRouteM ?? 999);
+  });
+
+  const seenUrls = new Set<string>();
+  const accepted: RoutePhoto[] = [];
+
+  for (const photo of candidates) {
+    if (seenUrls.has(photo.thumbUrl)) continue;
+    const respectsSpacing = accepted.every((existing) => Math.abs(photo.routeKm - existing.routeKm) >= KM_PER_PHOTO);
+    if (!respectsSpacing) continue;
+    seenUrls.add(photo.thumbUrl);
+    accepted.push(photo);
+    if (accepted.length >= MAX_ROUTE_PHOTOS) break;
+  }
+
+  accepted.sort((a, b) => a.routeKm - b.routeKm);
+  return accepted;
 }

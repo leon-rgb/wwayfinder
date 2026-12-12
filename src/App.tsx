@@ -200,7 +200,14 @@ export default function App() {
         if (!controller.signal.aborted) {
           setPhotoState({ key: coordsKey, loading: true, items: [] });
         }
-        return fetchRoutePhotos(coordsKey, route.cumDistKm, route.waypoints, controller.signal);
+        return fetchRoutePhotos(
+          coordsKey,
+          route.cumDistKm,
+          route.waypoints,
+          controller.signal,
+          route.coordSurfaces,
+          route.poisNearby
+        );
       })
       .then((found) => {
         if (!controller.signal.aborted) {
@@ -1510,12 +1517,26 @@ export default function App() {
                     km {routePhotos[activePhotoIndex].routeKm.toFixed(1)}
                   </span>
                   <span className="text-[11px] px-2 py-0.5 rounded bg-slate-800 text-sky-300 border border-slate-700">
-                    {routePhotos[activePhotoIndex].source === 'panoramax'
-                      ? 'Panoramax · Path View'
-                      : routePhotos[activePhotoIndex].source === 'wikipedia'
-                        ? 'Wikipedia'
-                        : 'Wikimedia Commons'}
+                    {routePhotos[activePhotoIndex].categoryLabel ||
+                      (routePhotos[activePhotoIndex].source === 'panoramax'
+                        ? 'Panoramax · Path View'
+                        : routePhotos[activePhotoIndex].source === 'wikipedia'
+                          ? 'Wikipedia'
+                          : 'Wikimedia Commons')}
                   </span>
+                  {routePhotos[activePhotoIndex].distanceFromRouteM !== undefined && (
+                    <span
+                      className={`text-[11px] px-2 py-0.5 rounded border ${
+                        routePhotos[activePhotoIndex].distanceFromRouteM <= 15
+                          ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                          : 'bg-slate-800 text-slate-300 border-slate-700'
+                      }`}
+                    >
+                      {routePhotos[activePhotoIndex].distanceFromRouteM <= 15
+                        ? 'Directly on path'
+                        : `${routePhotos[activePhotoIndex].distanceFromRouteM} m from path`}
+                    </span>
+                  )}
                 </div>
                 <p className="text-[11px] text-slate-400 mt-0.5 truncate">
                   {routePhotos[activePhotoIndex].attribution}

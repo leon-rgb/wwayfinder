@@ -88,4 +88,6 @@ export interface RoutePhoto {
   source: 'panoramax' | 'wikipedia' | 'commons';
   attribution: string;
   sourceUrl?: string;
+  distanceFromRouteM?: number;
+  categoryLabel?: string;
 }

@@ -213,4 +213,151 @@ describe('routeFromWaypoints and generateSmartRoute', () => {
     // Headwind out (~West -> lower lon)
     expect(route.waypoints[1].lon).toBeLessThan(cfg.start.lon + 0.05);
   });
+
+  function makeCandidateRouteResponse(lengthMeters: number, ascentM: number) {
+    return new Response(
+      JSON.stringify({
+        features: [
+          {
+            geometry: {
+              coordinates: [
+                [9.18, 48.86, 280],
+                [9.19, 48.87, 280 + ascentM],
+                [9.18, 48.86, 280],
+              ],
+            },
+            properties: {
+              'track-length': String(lengthMeters),
+              'filtered ascend': String(ascentM),
+              'total-time': '5400',
+              messages: [
+                ['Longitude', 'Latitude', 'Distance', 'WayTags'],
+                ['9190000', '48870000', String(lengthMeters), 'highway=secondary surface=asphalt'],
+              ],
+            },
+          },
+        ],
+      }),
+      { status: 200 }
+    );
+  }
+
+  it('selects hilliest candidate route for hilly mode even when windAware is true', async () => {
+    let brouterCall = 0;
+    const fetchMock = vi.fn().mockImplementation((url: string) => {
+      if (url.includes('api.open-meteo.com/v1/elevation')) {
+        const latParam = new URL(url).searchParams.get('latitude') || '';
+        const count = latParam.split(',').length;
+        // Make bearing indices 6..8 (~210 deg SW) much higher than flat valleys
+        const elevations = Array.from({ length: count }, (_, idx) => {
+          if (count === 37 && idx >= 1 + 6 * 3 && idx <= 3 + 7 * 3) return 495;
+          return 290 + (idx % 5) * 20;
+        });
+        return Promise.resolve(new Response(JSON.stringify({ elevation: elevations }), { status: 200 }));
+      }
+      brouterCall++;
+      // Candidate 1 gives moderate ascent; Candidate 2 gives significantly hillier ascent
+      const asc = brouterCall === 1 ? 260 : 610;
+      return Promise.resolve(makeCandidateRouteResponse(35000, asc));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const weather: WeatherData = {
+      tempC: 12,
+      windKmh: 20,
+      windDirDeg: 45, // Flat NE wind direction should not override hilly preference
+      windDirLabel: 'NE',
+      tailwindDirLabel: 'SW',
+      precipMm: 0,
+      recentRainMm: 0,
+      weatherCode: 0,
+      summary: 'Clear',
+      advice: 'Breezy',
+      isDampOrCold: false,
+    };
+
+    const route = await generateSmartRoute(
+      {
+        mode: 'roundtrip',
+        start: { lat: 48.8612, lon: 9.1855, label: 'Kornwestheim' },
+        targetDistKm: 35,
+        elevationPref: 'hilly',
+        bikeType: 'race',
+        weatherMode: 'auto',
+        includePois: true,
+        windAware: true,
+      },
+      weather,
+      []
+    );
+
+    expect(route.ascentM).toBe(610);
+    expect(route.waypoints).toHaveLength(6);
+  });
+
+  it('selects flattest candidate route for flat mode and keeps anchors flat', async () => {
+    let brouterCall = 0;
+    const fetchMock = vi.fn().mockImplementation((url: string) => {
+      if (url.includes('api.open-meteo.com/v1/elevation')) {
+        const latParam = new URL(url).searchParams.get('latitude') || '';
+        const count = latParam.split(',').length;
+        const elevations = Array.from({ length: count }, (_, idx) => {
+          // Make NW bearings (~300/330 deg, idx 1 + 10*3 ..) very flat around 295m
+          if (count === 37 && idx >= 31) return 295;
+          return idx === 0 ? 295 : 300 + (idx % 3) * 45;
+        });
+        return Promise.resolve(new Response(JSON.stringify({ elevation: elevations }), { status: 200 }));
+      }
+      brouterCall++;
+      const asc = brouterCall === 1 ? 390 : 185;
+      return Promise.resolve(makeCandidateRouteResponse(35000, asc));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const route = await generateSmartRoute(
+      {
+        mode: 'roundtrip',
+        start: { lat: 48.8612, lon: 9.1855, label: 'Kornwestheim' },
+        targetDistKm: 35,
+        elevationPref: 'flat',
+        bikeType: 'race',
+        weatherMode: 'auto',
+        includePois: true,
+        windAware: false,
+      },
+      null,
+      []
+    );
+
+    expect(route.ascentM).toBe(185);
+    expect(route.waypoints.some((w) => w.label.includes('Solitude Climb'))).toBe(false);
+  });
+
+  it('falls back gracefully when elevation DEM API fails', async () => {
+    const fetchMock = vi.fn().mockImplementation((url: string) => {
+      if (url.includes('api.open-meteo.com/v1/elevation')) {
+        return Promise.resolve(new Response('error', { status: 503 }));
+      }
+      return Promise.resolve(makeCandidateRouteResponse(35000, 480));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const route = await generateSmartRoute(
+      {
+        mode: 'roundtrip',
+        start: { lat: 48.8612, lon: 9.1855, label: 'Kornwestheim' },
+        targetDistKm: 35,
+        elevationPref: 'hilly',
+        bikeType: 'race',
+        weatherMode: 'auto',
+        includePois: false,
+        windAware: false,
+      },
+      null,
+      []
+    );
+
+    expect(route.distKm).toBe(35);
+    expect(route.ascentM).toBe(480);
+  });
 });

@@ -1,13 +1,20 @@
 import type { GeoPoint } from '../types';
 
-export async function searchAddress(query: string): Promise<GeoPoint[]> {
+export async function searchAddress(
+  query: string,
+  near?: { lat: number; lon: number }
+): Promise<GeoPoint[]> {
   const trimmed = query.trim();
   if (!trimmed) return [];
 
   // Primary: Komoot's Photon geocoder (fast, OSM-based, CORS-friendly)
   try {
+    const biasParams =
+      near && Number.isFinite(near.lat) && Number.isFinite(near.lon)
+        ? `&lat=${near.lat.toFixed(4)}&lon=${near.lon.toFixed(4)}`
+        : '';
     const res = await fetch(
-      `https://photon.komoot.io/api/?q=${encodeURIComponent(trimmed)}&limit=5&lang=en`
+      `https://photon.komoot.io/api/?q=${encodeURIComponent(trimmed)}&limit=5&lang=en${biasParams}`
     );
     if (res.ok) {
       const data = await res.json();

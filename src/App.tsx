@@ -80,6 +80,7 @@ import {
   type WaypointPlacement,
 } from './utils/waypoints';
 import { RouteMap } from './components/RouteMap';
+import { AddWaypointSearch } from './components/AddWaypointSearch';
 import { ElevationProfile, type SurfaceFilter } from './components/ElevationProfile';
 import { ExportModal } from './components/ExportModal';
 
@@ -711,6 +712,55 @@ export default function App() {
     [route, startPoint, recalculate]
   );
 
+  const waypointSearchBias =
+    route && route.coords.length > 0
+      ? {
+          lat: route.coords[Math.floor(route.coords.length / 2)][1],
+          lon: route.coords[Math.floor(route.coords.length / 2)][0],
+        }
+      : hasStart
+        ? { lat: startPoint.lat, lon: startPoint.lon }
+        : undefined;
+
+  const handleSelectSearchedWaypoint = useCallback(
+    (place: GeoPoint) => {
+      setAddMode(false);
+      if (!route && !hasStart) {
+        setStartPoint(place);
+        setStartQuery(place.label);
+        setHasStart(true);
+        return;
+      }
+      const newWp: Waypoint = {
+        id: `wp-search-${Date.now()}`,
+        lat: place.lat,
+        lon: place.lon,
+        label: place.label,
+      };
+      if (!route) {
+        const wps: Waypoint[] = [
+          { id: 'wp-start', lat: startPoint.lat, lon: startPoint.lon, label: startPoint.label },
+          newWp,
+        ];
+        if (mode === 'roundtrip') {
+          wps.push({
+            id: 'wp-end',
+            lat: startPoint.lat,
+            lon: startPoint.lon,
+            label: `${startPoint.label} (Finish)`,
+          });
+        }
+        recalculate(wps);
+      } else {
+        setPendingWaypoint({
+          wp: newWp,
+          optimalIndex: findOptimalWaypointInsertIndex(route.waypoints, newWp.lat, newWp.lon),
+        });
+      }
+    },
+    [route, hasStart, startPoint, mode, recalculate]
+  );
+
   const handleConfirmWaypointPlacement = (placement: WaypointPlacement) => {
     if (!route || !pendingWaypoint) return;
     recordUndoPoint(route, 'Added waypoint', true);
@@ -1338,6 +1388,18 @@ export default function App() {
                   )}
                 </div>
 
+                <div className="space-y-1.5 pt-1">
+                  <span className="text-xs font-semibold text-slate-200 block">
+                    Add Waypoint by Address / Spot
+                  </span>
+                  <AddWaypointSearch
+                    near={waypointSearchBias}
+                    onSelectPlace={handleSelectSearchedWaypoint}
+                    placeholder="Type address, town, or spot..."
+                    compact
+                  />
+                </div>
+
                 <div className="flex items-center justify-between pt-1">
                   <span className="text-xs font-semibold text-slate-200">
                     Waypoints ({route.waypoints.length})
@@ -1585,6 +1647,32 @@ export default function App() {
               onUndo={handleUndo}
               isVisible={mobileTab === 'map'}
             />
+
+            {/* Floating Map Add-Waypoint Overlay (Tap map OR search by address/spot) */}
+            {addMode && (
+              <div className="absolute top-[88px] sm:top-14 left-3 right-3 sm:right-auto sm:w-88 z-[420] bg-slate-900/95 backdrop-blur-md border border-sky-500/50 rounded-xl p-3 shadow-2xl space-y-2">
+                <div className="flex items-center justify-between gap-2 text-xs">
+                  <span className="font-semibold text-sky-300">
+                    Tap anywhere on the map or search a spot
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setAddMode(false)}
+                    aria-label="Close add waypoint panel"
+                    className="text-slate-400 hover:text-slate-100 p-0.5"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+                <AddWaypointSearch
+                  near={waypointSearchBias}
+                  onSelectPlace={handleSelectSearchedWaypoint}
+                  onCancel={() => setAddMode(false)}
+                  placeholder="Type address or spot..."
+                  compact
+                />
+              </div>
+            )}
 
             {/* Quick Undo Toast Banner after a waypoint edit */}
             {route && undoToast && undoStack.length > 0 && (

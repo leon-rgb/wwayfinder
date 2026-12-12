@@ -10,9 +10,8 @@ describe('searchAddress', () => {
   });
 
   it('parses Photon results cleanly', async () => {
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockResolvedValue(
+    const fetchMock = vi.fn().mockImplementation(() =>
+      Promise.resolve(
         new Response(
           JSON.stringify({
             features: [
@@ -31,6 +30,7 @@ describe('searchAddress', () => {
         )
       )
     );
+    vi.stubGlobal('fetch', fetchMock);
 
     const results = await searchAddress('Stuttgarter Str 58 Kornwestheim');
     expect(results).toEqual([
@@ -40,6 +40,10 @@ describe('searchAddress', () => {
         label: 'Stuttgarter Str. 58, Kornwestheim, Germany',
       },
     ]);
+    expect(String(fetchMock.mock.calls[0][0])).not.toContain('&lat=');
+
+    await searchAddress('Schloss Solitude', { lat: 48.8612, lon: 9.1855 });
+    expect(String(fetchMock.mock.calls[1][0])).toContain('&lat=48.8612&lon=9.1855');
   });
 
   it('falls back to Nominatim when Photon returns an error', async () => {

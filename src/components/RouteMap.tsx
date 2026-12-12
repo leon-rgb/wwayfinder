@@ -501,7 +501,7 @@ export const RouteMap: React.FC<RouteMapProps> = ({
           }`}
         >
           <Plus className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
-          {addMode ? 'Click map to add point (Active)' : 'Add Waypoint on Map'}
+          {addMode ? 'Tap Map or Search' : 'Add Waypoint'}
         </button>
 
         <button

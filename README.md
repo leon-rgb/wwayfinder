@@ -14,8 +14,8 @@ A weather-aware cycling route planner and suggestor built for **TourDeWW** (W&W 
   - Automatic discovery & routing through **OpenStreetMap POIs** (viewpoints, castles, cafes, peaks)
 - **Interactive Map, Photos & Waypoint Editor**:
   - CyclOSM, OpenStreetMap, and OpenTopoMap layers
-  - Add waypoints on the map or POIs with placement choice (Ideally Placed Along Route / Start / End), drag markers on the map, or reorder/remove/reverse waypoints right in the Waypoints tab
-  - Top 5 spot photos along the route (max 1 per 10 km) sourced from **Panoramax** street/path imagery and **Wikipedia / Wikimedia Commons**
+  - Add waypoints on the map or POIs with placement choice (Ideally Placed Along Route / Start / End), drag markers on the map (with accidental tiny-drag guard), reorder/remove/reverse waypoints, and instant **Undo** (`Ctrl+Z` / toolbar / map overlay)
+  - Top 5 on-path spot photos along the route (max 1 per 10 km) filtered for cycling roads and scenic nature views via **Panoramax** and **Wikimedia Commons / Wikipedia**
   - Interactive elevation profile & clickable surface breakdown bar
   - **History** saving the last 10 planned routes locally for instant reload & export
 - **Export & Sync (iGPSPORT / Strava / Komoot)**:

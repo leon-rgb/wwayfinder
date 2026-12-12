@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, cleanup, render } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { RouteMap } from './RouteMap';
 import type { Waypoint } from '../types';
 
@@ -31,19 +31,41 @@ const leafletMocks = vi.hoisted(() => {
     };
     return grp;
   };
+  let nextLatLng = { lat: 48.86, lng: 9.18 };
+  const createdMarkers: {
+    handlers: Record<string, () => void>;
+    setLatLng: ReturnType<typeof vi.fn>;
+  }[] = [];
   const makeMarker = () => {
+    const handlers: Record<string, () => void> = {};
+    const setLatLng = vi.fn();
     const m = {
       addTo: () => m,
       bindTooltip: vi.fn(),
       bindPopup: vi.fn(),
-      on: vi.fn(),
-      getLatLng: () => ({ lat: 48.86, lng: 9.18 }),
-      setLatLng: vi.fn(),
+      on: vi.fn((ev: string, cb: () => void) => {
+        handlers[ev] = cb;
+      }),
+      getLatLng: () => nextLatLng,
+      setLatLng,
       closePopup: vi.fn(),
     };
+    createdMarkers.push({ handlers, setLatLng });
     return m;
   };
-  return { mockBounds, callOrder, mapInstance, polyline, polylineCalls, makeGroup, makeMarker };
+  return {
+    mockBounds,
+    callOrder,
+    mapInstance,
+    polyline,
+    polylineCalls,
+    makeGroup,
+    makeMarker,
+    createdMarkers,
+    setNextDragLatLng: (lat: number, lng: number) => {
+      nextLatLng = { lat, lng };
+    },
+  };
 });
 
 vi.mock('leaflet', () => ({
@@ -82,6 +104,8 @@ describe('RouteMap', () => {
   beforeEach(() => {
     leafletMocks.callOrder.length = 0;
     leafletMocks.polylineCalls.length = 0;
+    leafletMocks.createdMarkers.length = 0;
+    leafletMocks.setNextDragLatLng(48.86, 9.18);
     leafletMocks.mapInstance.invalidateSize.mockClear();
     leafletMocks.mapInstance.fitBounds.mockClear();
     leafletMocks.mapInstance.setView.mockClear();
@@ -200,5 +224,104 @@ describe('RouteMap', () => {
       expect.objectContaining({ padding: [36, 36], maxZoom: 14 })
     );
     expect(leafletMocks.polylineCalls.some((c) => c.opts.color === '#db2777')).toBe(true);
+  });
+
+  it('renders Undo button on map controls and triggers onUndo only when enabled', () => {
+    mockWidth = 800;
+    mockHeight = 600;
+    const onUndo = vi.fn();
+
+    const { rerender } = render(
+      <RouteMap
+        coords={COORDS}
+        coordSurfaces={['asphalt', 'asphalt', 'asphalt']}
+        selectedSurface={null}
+        waypoints={WAYPOINTS}
+        pois={[]}
+        hoverIndex={null}
+        onHoverIndex={vi.fn()}
+        addMode={false}
+        onToggleAddMode={vi.fn()}
+        onMapClickAdd={vi.fn()}
+        onMoveWaypoint={vi.fn()}
+        onAddPoiWaypoint={vi.fn()}
+        canUndo={false}
+        onUndo={onUndo}
+        isVisible={true}
+      />
+    );
+
+    const disabledBtn = screen.getByRole('button', { name: /undo/i });
+    expect((disabledBtn as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(disabledBtn);
+    expect(onUndo).not.toHaveBeenCalled();
+
+    rerender(
+      <RouteMap
+        coords={COORDS}
+        coordSurfaces={['asphalt', 'asphalt', 'asphalt']}
+        selectedSurface={null}
+        waypoints={WAYPOINTS}
+        pois={[]}
+        hoverIndex={null}
+        onHoverIndex={vi.fn()}
+        addMode={false}
+        onToggleAddMode={vi.fn()}
+        onMapClickAdd={vi.fn()}
+        onMoveWaypoint={vi.fn()}
+        onAddPoiWaypoint={vi.fn()}
+        canUndo={true}
+        undoLabel="Moved waypoint"
+        onUndo={onUndo}
+        isVisible={true}
+      />
+    );
+
+    const enabledBtn = screen.getByRole('button', { name: /undo/i });
+    expect((enabledBtn as HTMLButtonElement).disabled).toBe(false);
+    fireEvent.click(enabledBtn);
+    expect(onUndo).toHaveBeenCalledTimes(1);
+  });
+
+  it('snaps back tiny accidental drags (< 8m) and forwards intentional waypoint drags (>= 8m)', () => {
+    mockWidth = 800;
+    mockHeight = 600;
+    const onMoveWaypoint = vi.fn();
+
+    render(
+      <RouteMap
+        coords={COORDS}
+        coordSurfaces={['asphalt', 'asphalt', 'asphalt']}
+        selectedSurface={null}
+        waypoints={WAYPOINTS}
+        pois={[]}
+        hoverIndex={null}
+        onHoverIndex={vi.fn()}
+        addMode={false}
+        onToggleAddMode={vi.fn()}
+        onMapClickAdd={vi.fn()}
+        onMoveWaypoint={onMoveWaypoint}
+        onAddPoiWaypoint={vi.fn()}
+        isVisible={true}
+      />
+    );
+
+    const startMarker = leafletMocks.createdMarkers.find((m) => typeof m.handlers.dragend === 'function');
+    expect(startMarker).toBeDefined();
+
+    // 2m accidental nudge
+    leafletMocks.setNextDragLatLng(48.86002, 9.18001);
+    act(() => {
+      startMarker!.handlers.dragend();
+    });
+    expect(onMoveWaypoint).not.toHaveBeenCalled();
+    expect(startMarker!.setLatLng).toHaveBeenCalledWith([48.86, 9.18]);
+
+    // ~150m intentional drag
+    leafletMocks.setNextDragLatLng(48.8615, 9.181);
+    act(() => {
+      startMarker!.handlers.dragend();
+    });
+    expect(onMoveWaypoint).toHaveBeenCalledWith('wp-start', 48.8615, 9.181);
   });
 });

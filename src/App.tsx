@@ -29,6 +29,7 @@ import {
   Sparkles,
   Sun,
   Trash2,
+  Undo2,
   Wind,
   X,
 } from 'lucide-react';
@@ -62,6 +63,12 @@ import {
   type RouteHistoryEntry,
 } from './services/history';
 import { generateSmartRoute, routeFromWaypoints } from './services/router';
+import {
+  cloneRouteSnapshot,
+  popUndoSnapshot,
+  pushUndoSnapshot,
+  type RouteUndoEntry,
+} from './utils/routeUndo';
 import {
   findOptimalWaypointInsertIndex,
   insertWaypointAtPlacement,
@@ -171,6 +178,12 @@ export default function App() {
   const [history, setHistory] = useState<RouteHistoryEntry[]>(() => loadRouteHistory());
   const [activeHistoryId, setActiveHistoryId] = useState<string | null>(null);
 
+  // Route Undo stack state
+  const [undoStack, setUndoStack] = useState<RouteUndoEntry[]>([]);
+  const [undoToast, setUndoToast] = useState<string | null>(null);
+  const undoToastTimerRef = useRef<number | null>(null);
+  const reorderUndoCapturedRef = useRef<boolean>(false);
+
   // Route spot photos state
   const [photoState, setPhotoState] = useState<{
     key: [number, number, number][] | null;
@@ -187,6 +200,9 @@ export default function App() {
     return () => {
       if (reorderTimerRef.current !== null) {
         window.clearTimeout(reorderTimerRef.current);
+      }
+      if (undoToastTimerRef.current !== null) {
+        window.clearTimeout(undoToastTimerRef.current);
       }
     };
   }, []);
@@ -288,6 +304,24 @@ export default function App() {
     setError(null);
   };
 
+  const recordUndoPoint = useCallback(
+    (snapshotRoute: GeneratedRoute | null, actionLabel: string, showToast = false) => {
+      if (!snapshotRoute) return;
+      setUndoStack((prev) => pushUndoSnapshot(prev, snapshotRoute, actionLabel));
+      if (showToast) {
+        setUndoToast(actionLabel);
+        if (undoToastTimerRef.current !== null) {
+          window.clearTimeout(undoToastTimerRef.current);
+        }
+        undoToastTimerRef.current = window.setTimeout(() => {
+          undoToastTimerRef.current = null;
+          setUndoToast(null);
+        }, 6000);
+      }
+    },
+    []
+  );
+
   const handleGenerate = async () => {
     if (!hasStart) {
       setError('Please allow GPS or search and select a starting address first.');
@@ -297,6 +331,7 @@ export default function App() {
       setError('Please search and select a destination first.');
       return;
     }
+    const prevRoute = route;
     setLoading(true);
     setError(null);
     setStopStatus(null);
@@ -323,6 +358,9 @@ export default function App() {
         weather,
         nearby
       );
+      if (prevRoute) {
+        recordUndoPoint(prevRoute, 'Generated new route', false);
+      }
       setRoute(generated);
       const routeTitle =
         mode === 'point_to_point' && endPoint
@@ -352,6 +390,7 @@ export default function App() {
         window.clearTimeout(reorderTimerRef.current);
         reorderTimerRef.current = null;
       }
+      reorderUndoCapturedRef.current = false;
       const seq = ++recalcSeqRef.current;
       setLoading(true);
       setError(null);
@@ -399,6 +438,9 @@ export default function App() {
   );
 
   const handleRestoreHistory = (entry: RouteHistoryEntry) => {
+    if (route) {
+      recordUndoPoint(route, 'Loaded route from history', false);
+    }
     const restored = restoreRouteFromHistory(entry);
     setRoute(restored);
     setPois(entry.poisNearby);
@@ -440,15 +482,81 @@ export default function App() {
     setActiveHistoryId(null);
   };
 
+  const handleUndo = useCallback(() => {
+    const { entry, nextStack } = popUndoSnapshot(undoStack);
+    if (!entry) return;
+    if (reorderTimerRef.current !== null) {
+      window.clearTimeout(reorderTimerRef.current);
+      reorderTimerRef.current = null;
+    }
+    reorderUndoCapturedRef.current = false;
+    recalcSeqRef.current += 1;
+    if (undoToastTimerRef.current !== null) {
+      window.clearTimeout(undoToastTimerRef.current);
+      undoToastTimerRef.current = null;
+    }
+    setUndoToast(null);
+    setLoading(false);
+    setError(null);
+    setUndoStack(nextStack);
+
+    const restored = cloneRouteSnapshot(entry.route);
+    setRoute(restored);
+
+    if (activeHistoryId) {
+      const startLbl = restored.waypoints[0]?.label || startPoint.label || 'Route';
+      const endLbl = restored.waypoints[restored.waypoints.length - 1]?.label || 'Finish';
+      const title =
+        mode === 'point_to_point'
+          ? `${startLbl} → ${endLbl}`
+          : `${startLbl} · ${restored.distKm} km`;
+      const saved = saveRouteToHistory({
+        id: activeHistoryId,
+        name: title,
+        mode,
+        bikeType,
+        elevationPref,
+        route: restored,
+      });
+      setActiveHistoryId(saved.entry.id);
+      setHistory(saved.history);
+    }
+    setStopStatus(`Undid: ${entry.actionLabel}`);
+  }, [undoStack, activeHistoryId, mode, bikeType, elevationPref, startPoint.label]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!(e.ctrlKey || e.metaKey) || e.shiftKey || e.key.toLowerCase() !== 'z') return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      if (undoStack.length > 0) {
+        e.preventDefault();
+        handleUndo();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [handleUndo, undoStack.length]);
+
   const handleMoveWaypoint = useCallback(
     (id: string, lat: number, lon: number) => {
       if (!route) return;
+      recordUndoPoint(route, 'Moved waypoint', true);
       const updated = route.waypoints.map((w) =>
         w.id === id ? { ...w, lat, lon } : w
       );
+      setRoute((prev) => (prev ? { ...prev, waypoints: updated } : prev));
       recalculate(updated);
     },
-    [route, recalculate]
+    [route, recordUndoPoint, recalculate]
   );
 
   const handleMapClickAdd = useCallback(
@@ -512,6 +620,7 @@ export default function App() {
 
   const handleConfirmWaypointPlacement = (placement: WaypointPlacement) => {
     if (!route || !pendingWaypoint) return;
+    recordUndoPoint(route, 'Added waypoint', true);
     const nextWps = insertWaypointAtPlacement(route.waypoints, pendingWaypoint.wp, placement);
     setPendingWaypoint(null);
     recalculate(nextWps);
@@ -521,24 +630,31 @@ export default function App() {
     if (!route) return;
     const nextWps = moveWaypointByIndex(route.waypoints, fromIdx, toIdx);
     if (nextWps === route.waypoints) return;
+    if (!reorderUndoCapturedRef.current) {
+      recordUndoPoint(route, 'Reordered waypoints', true);
+      reorderUndoCapturedRef.current = true;
+    }
     setRoute((prev) => (prev ? { ...prev, waypoints: nextWps } : prev));
     if (reorderTimerRef.current !== null) {
       window.clearTimeout(reorderTimerRef.current);
     }
     reorderTimerRef.current = window.setTimeout(() => {
       reorderTimerRef.current = null;
+      reorderUndoCapturedRef.current = false;
       recalculate(nextWps);
     }, 600);
   };
 
   const handleRemoveWaypoint = (id: string) => {
     if (!route || route.waypoints.length <= 2) return;
+    recordUndoPoint(route, 'Removed waypoint', true);
     const filtered = route.waypoints.filter((w) => w.id !== id);
     recalculate(filtered);
   };
 
   const handleReverseRoute = () => {
     if (!route) return;
+    recordUndoPoint(route, 'Reversed route', true);
     const reversed = [...route.waypoints].reverse();
     recalculate(reversed);
   };
@@ -570,6 +686,7 @@ export default function App() {
 
   const handleConfirmStop = async (cand: StopCandidate) => {
     if (!route) return;
+    recordUndoPoint(route, `Added ${cand.poi.name}`, true);
     setStopCandidates(null);
     const wps = [...route.waypoints];
     wps.splice(cand.insertIndex, 0, {
@@ -625,6 +742,20 @@ export default function App() {
         )}
 
         <div className="flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            disabled={undoStack.length === 0}
+            onClick={handleUndo}
+            title={
+              undoStack.length > 0
+                ? `Undo: ${undoStack[undoStack.length - 1].actionLabel} (Ctrl+Z)`
+                : 'Nothing to undo'
+            }
+            className="flex items-center gap-1.5 px-2.5 py-1.5 sm:px-3 sm:py-2 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-35 disabled:pointer-events-none text-amber-200 border border-slate-700 text-xs sm:text-sm font-medium transition shrink-0"
+          >
+            <Undo2 className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0" />
+            <span className="hidden sm:inline">Undo</span>
+          </button>
           <button
             disabled={!route}
             onClick={() => setShowExport(true)}
@@ -1049,12 +1180,24 @@ export default function App() {
                   <span className="text-xs font-semibold text-slate-200">
                     Waypoints ({route.waypoints.length})
                   </span>
-                  <button
-                    onClick={handleReverseRoute}
-                    className="text-[11px] text-sky-400 hover:text-sky-300 flex items-center gap-1"
-                  >
-                    <ArrowLeftRight className="w-3 h-3" /> Reverse
-                  </button>
+                  <div className="flex items-center gap-2.5">
+                    {undoStack.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={handleUndo}
+                        title={`Undo: ${undoStack[undoStack.length - 1].actionLabel} (Ctrl+Z)`}
+                        className="text-[11px] text-amber-300 hover:text-amber-200 flex items-center gap-1"
+                      >
+                        <Undo2 className="w-3 h-3" /> Undo
+                      </button>
+                    )}
+                    <button
+                      onClick={handleReverseRoute}
+                      className="text-[11px] text-sky-400 hover:text-sky-300 flex items-center gap-1"
+                    >
+                      <ArrowLeftRight className="w-3 h-3" /> Reverse
+                    </button>
+                  </div>
                 </div>
 
                 <div className="space-y-1.5">
@@ -1275,8 +1418,40 @@ export default function App() {
               onMapClickAdd={handleMapClickAdd}
               onMoveWaypoint={handleMoveWaypoint}
               onAddPoiWaypoint={handleAddPoiWaypoint}
+              canUndo={undoStack.length > 0}
+              undoLabel={undoStack[undoStack.length - 1]?.actionLabel}
+              onUndo={handleUndo}
               isVisible={mobileTab === 'map'}
             />
+
+            {/* Quick Undo Toast Banner after a waypoint edit */}
+            {route && undoToast && undoStack.length > 0 && (
+              <div className="absolute bottom-20 left-1/2 -translate-x-1/2 z-[450] flex items-center gap-2 px-3 py-1.5 rounded-full bg-slate-900/95 border border-amber-400/50 text-xs text-slate-100 shadow-2xl whitespace-nowrap max-w-[92vw]">
+                <span className="truncate">{undoToast}</span>
+                <button
+                  type="button"
+                  onClick={handleUndo}
+                  className="px-2 py-0.5 rounded-full bg-amber-400 hover:bg-amber-300 text-slate-950 font-bold flex items-center gap-1 transition shrink-0"
+                >
+                  <Undo2 className="w-3 h-3" />
+                  <span>Undo</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (undoToastTimerRef.current !== null) {
+                      window.clearTimeout(undoToastTimerRef.current);
+                      undoToastTimerRef.current = null;
+                    }
+                    setUndoToast(null);
+                  }}
+                  aria-label="Dismiss undo prompt"
+                  className="text-slate-400 hover:text-slate-200 p-0.5 shrink-0"
+                >
+                  <X className="w-3 h-3" />
+                </button>
+              </div>
+            )}
 
             {/* Floating Quick-Stop Bar on Map when route is active */}
             {route && (

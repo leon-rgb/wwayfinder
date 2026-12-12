@@ -2,7 +2,21 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import L from 'leaflet';
 import type { POI, RoutePhoto, SurfaceCategory, Waypoint } from '../types';
 import type { SurfaceFilter } from './ElevationProfile';
-import { Layers, Plus } from 'lucide-react';
+import { Layers, Plus, Undo2 } from 'lucide-react';
+
+const MIN_DRAG_DISTANCE_M = 8;
+
+function dragDistanceM(lat1: number, lon1: number, lat2: number, lon2: number): number {
+  const R = 6371000;
+  const dLat = ((lat2 - lat1) * Math.PI) / 180;
+  const dLon = ((lon2 - lon1) * Math.PI) / 180;
+  const a =
+    Math.sin(dLat / 2) ** 2 +
+    Math.cos((lat1 * Math.PI) / 180) *
+      Math.cos((lat2 * Math.PI) / 180) *
+      Math.sin(dLon / 2) ** 2;
+  return R * 2 * Math.asin(Math.sqrt(a));
+}
 
 interface RouteMapProps {
   coords: [number, number, number][];
@@ -20,6 +34,9 @@ interface RouteMapProps {
   onMapClickAdd: (lat: number, lon: number) => void;
   onMoveWaypoint: (id: string, lat: number, lon: number) => void;
   onAddPoiWaypoint: (poi: POI) => void;
+  canUndo?: boolean;
+  undoLabel?: string;
+  onUndo?: () => void;
   isVisible?: boolean;
 }
 
@@ -59,6 +76,9 @@ export const RouteMap: React.FC<RouteMapProps> = ({
   onMapClickAdd,
   onMoveWaypoint,
   onAddPoiWaypoint,
+  canUndo = false,
+  undoLabel,
+  onUndo,
   isVisible = true,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -341,6 +361,10 @@ export const RouteMap: React.FC<RouteMapProps> = ({
       marker.bindTooltip(wp.label, { direction: 'top', offset: [0, -10] });
       marker.on('dragend', () => {
         const pos = marker.getLatLng();
+        if (dragDistanceM(wp.lat, wp.lon, pos.lat, pos.lng) < MIN_DRAG_DISTANCE_M) {
+          marker.setLatLng([wp.lat, wp.lon]);
+          return;
+        }
         onMoveWaypoint(wp.id, pos.lat, pos.lng);
       });
     });
@@ -486,6 +510,23 @@ export const RouteMap: React.FC<RouteMapProps> = ({
           <Layers className="w-3.5 h-3.5 sm:w-4 sm:h-4 text-sky-400" />
           <span>{TILE_LAYERS[layerKey].name}</span>
         </button>
+
+        {onUndo && coords.length > 1 && (
+          <button
+            type="button"
+            disabled={!canUndo}
+            onClick={onUndo}
+            title={canUndo && undoLabel ? `Undo: ${undoLabel} (Ctrl+Z)` : 'Nothing to undo'}
+            className={`pointer-events-auto flex items-center gap-1.5 sm:gap-2 px-2.5 py-1.5 sm:px-3.5 sm:py-2 rounded-xl text-xs sm:text-sm font-medium shadow-lg border transition disabled:opacity-45 disabled:pointer-events-none ${
+              canUndo
+                ? 'bg-amber-500/25 hover:bg-amber-500/35 text-amber-200 border-amber-400/50'
+                : 'bg-slate-900/80 text-slate-500 border-slate-800'
+            }`}
+          >
+            <Undo2 className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
+            <span>Undo</span>
+          </button>
+        )}
       </div>
     </div>
   );

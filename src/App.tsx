@@ -1,14 +1,17 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Capacitor } from '@capacitor/core';
 import { Geolocation } from '@capacitor/geolocation';
 import {
   ArrowLeftRight,
+  ChevronDown,
+  ChevronUp,
   CloudRain,
   CloudSun,
   Coffee,
   Compass,
   Download,
   Droplets,
+  GripVertical,
   Loader2,
   MapPin,
   Mountain,
@@ -42,6 +45,12 @@ import {
   type StopCategory,
 } from './services/poi';
 import { generateSmartRoute, routeFromWaypoints } from './services/router';
+import {
+  findOptimalWaypointInsertIndex,
+  insertWaypointAtPlacement,
+  moveWaypointByIndex,
+  type WaypointPlacement,
+} from './utils/waypoints';
 import { RouteMap } from './components/RouteMap';
 import { ElevationProfile, type SurfaceFilter } from './components/ElevationProfile';
 import { ExportModal } from './components/ExportModal';
@@ -123,12 +132,30 @@ export default function App() {
   const [stopStatus, setStopStatus] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
+  // Waypoint placement & reorder state
+  const [pendingWaypoint, setPendingWaypoint] = useState<{
+    wp: Waypoint;
+    optimalIndex: number;
+  } | null>(null);
+  const [dragWpIndex, setDragWpIndex] = useState<number | null>(null);
+  const [dragOverWpIndex, setDragOverWpIndex] = useState<number | null>(null);
+  const reorderTimerRef = useRef<number | null>(null);
+  const recalcSeqRef = useRef(0);
+
   // Map & UI state
   const [addMode, setAddMode] = useState(false);
   const [hoverIndex, setHoverIndex] = useState<number | null>(null);
   const [selectedSurface, setSelectedSurface] = useState<SurfaceFilter | null>(null);
   const [showExport, setShowExport] = useState(false);
   const [mobileTab, setMobileTab] = useState<'plan' | 'waypoints' | 'map'>('plan');
+
+  useEffect(() => {
+    return () => {
+      if (reorderTimerRef.current !== null) {
+        window.clearTimeout(reorderTimerRef.current);
+      }
+    };
+  }, []);
 
   // Auto-detect user's GPS location on first load
   useEffect(() => {
@@ -241,6 +268,11 @@ export default function App() {
   const recalculate = useCallback(
     async (newWaypoints: Waypoint[]) => {
       if (newWaypoints.length < 2) return;
+      if (reorderTimerRef.current !== null) {
+        window.clearTimeout(reorderTimerRef.current);
+        reorderTimerRef.current = null;
+      }
+      const seq = ++recalcSeqRef.current;
       setLoading(true);
       setError(null);
       try {
@@ -254,11 +286,17 @@ export default function App() {
           isDampOrCold,
           pois
         );
-        setRoute(updated);
+        if (seq === recalcSeqRef.current) {
+          setRoute(updated);
+        }
       } catch (e: any) {
-        setError(e?.message || 'Failed to recalculate route.');
+        if (seq === recalcSeqRef.current) {
+          setError(e?.message || 'Failed to recalculate route.');
+        }
       } finally {
-        setLoading(false);
+        if (seq === recalcSeqRef.current) {
+          setLoading(false);
+        }
       }
     },
     [bikeType, weatherMode, weather, pois]
@@ -300,10 +338,10 @@ export default function App() {
         }
         recalculate(wps);
       } else {
-        const wps = [...route.waypoints];
-        const insertAt = Math.max(1, wps.length - 1);
-        wps.splice(insertAt, 0, newWp);
-        recalculate(wps);
+        setPendingWaypoint({
+          wp: newWp,
+          optimalIndex: findOptimalWaypointInsertIndex(route.waypoints, newWp.lat, newWp.lon),
+        });
       }
     },
     [route, startPoint, mode, recalculate]
@@ -325,13 +363,35 @@ export default function App() {
           { id: 'wp-end', lat: startPoint.lat, lon: startPoint.lon, label: `${startPoint.label} (Finish)` },
         ]);
       } else {
-        const wps = [...route.waypoints];
-        wps.splice(Math.max(1, wps.length - 1), 0, newWp);
-        recalculate(wps);
+        setPendingWaypoint({
+          wp: newWp,
+          optimalIndex: findOptimalWaypointInsertIndex(route.waypoints, newWp.lat, newWp.lon),
+        });
       }
     },
     [route, startPoint, recalculate]
   );
+
+  const handleConfirmWaypointPlacement = (placement: WaypointPlacement) => {
+    if (!route || !pendingWaypoint) return;
+    const nextWps = insertWaypointAtPlacement(route.waypoints, pendingWaypoint.wp, placement);
+    setPendingWaypoint(null);
+    recalculate(nextWps);
+  };
+
+  const handleReorderWaypoints = (fromIdx: number, toIdx: number) => {
+    if (!route) return;
+    const nextWps = moveWaypointByIndex(route.waypoints, fromIdx, toIdx);
+    if (nextWps === route.waypoints) return;
+    setRoute((prev) => (prev ? { ...prev, waypoints: nextWps } : prev));
+    if (reorderTimerRef.current !== null) {
+      window.clearTimeout(reorderTimerRef.current);
+    }
+    reorderTimerRef.current = window.setTimeout(() => {
+      reorderTimerRef.current = null;
+      recalculate(nextWps);
+    }, 600);
+  };
 
   const handleRemoveWaypoint = (id: string) => {
     if (!route || route.waypoints.length <= 2) return;
@@ -821,9 +881,35 @@ export default function App() {
                   {route.waypoints.map((wp, idx) => (
                     <div
                       key={wp.id}
-                      className="flex items-center justify-between gap-2 bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-1.5 text-xs"
+                      draggable
+                      onDragStart={(e) => {
+                        setDragWpIndex(idx);
+                        e.dataTransfer.effectAllowed = 'move';
+                      }}
+                      onDragOver={(e) => {
+                        e.preventDefault();
+                        if (dragOverWpIndex !== idx) setDragOverWpIndex(idx);
+                      }}
+                      onDrop={(e) => {
+                        e.preventDefault();
+                        if (dragWpIndex !== null && dragWpIndex !== idx) {
+                          handleReorderWaypoints(dragWpIndex, idx);
+                        }
+                        setDragWpIndex(null);
+                        setDragOverWpIndex(null);
+                      }}
+                      onDragEnd={() => {
+                        setDragWpIndex(null);
+                        setDragOverWpIndex(null);
+                      }}
+                      className={`flex items-center justify-between gap-1.5 bg-slate-950 border rounded-lg px-2 py-1.5 text-xs transition ${
+                        dragOverWpIndex === idx && dragWpIndex !== idx
+                          ? 'border-sky-400 bg-sky-500/10'
+                          : 'border-slate-800'
+                      }`}
                     >
-                      <div className="flex items-center gap-2 min-w-0">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <GripVertical className="w-3.5 h-3.5 text-slate-600 hidden sm:block shrink-0 cursor-grab" />
                         <span
                           className={`w-5 h-5 rounded-full shrink-0 flex items-center justify-center text-[10px] font-bold text-white ${
                             idx === 0
@@ -839,20 +925,40 @@ export default function App() {
                         </span>
                         <span className="truncate text-slate-200">{wp.label}</span>
                       </div>
-                      {route.waypoints.length > 2 && (
+                      <div className="flex items-center gap-0.5 shrink-0">
                         <button
-                          onClick={() => handleRemoveWaypoint(wp.id)}
-                          className="p-1 text-slate-500 hover:text-rose-400 shrink-0"
-                          title="Remove waypoint & recalculate"
+                          onClick={() => handleReorderWaypoints(idx, idx - 1)}
+                          disabled={idx === 0}
+                          className="p-1 text-slate-400 hover:text-sky-300 disabled:opacity-25 disabled:pointer-events-none"
+                          title="Move waypoint earlier"
+                          aria-label={`Move ${wp.label} earlier`}
                         >
-                          <Trash2 className="w-3.5 h-3.5" />
+                          <ChevronUp className="w-3.5 h-3.5" />
                         </button>
-                      )}
+                        <button
+                          onClick={() => handleReorderWaypoints(idx, idx + 1)}
+                          disabled={idx === route.waypoints.length - 1}
+                          className="p-1 text-slate-400 hover:text-sky-300 disabled:opacity-25 disabled:pointer-events-none"
+                          title="Move waypoint later"
+                          aria-label={`Move ${wp.label} later`}
+                        >
+                          <ChevronDown className="w-3.5 h-3.5" />
+                        </button>
+                        {route.waypoints.length > 2 && (
+                          <button
+                            onClick={() => handleRemoveWaypoint(wp.id)}
+                            className="p-1 text-slate-500 hover:text-rose-400 shrink-0"
+                            title="Remove waypoint & recalculate"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                      </div>
                     </div>
                   ))}
                 </div>
                 <p className="text-[11px] text-slate-500">
-                  Tip: Drag markers on the map or click &ldquo;Add Waypoint on Map&rdquo; to reshape the route.
+                  Tip: Use arrows (or drag on PC) to reorder waypoints, drag markers on the map, or click &ldquo;Add Waypoint on Map&rdquo;.
                 </p>
               </div>
             )}
@@ -1024,6 +1130,69 @@ export default function App() {
                   </span>
                 </button>
               ))}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {pendingWaypoint && (
+        <div className="fixed inset-0 z-[1000] bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="bg-slate-900 border border-slate-700 rounded-2xl max-w-md w-full p-5 shadow-2xl space-y-3.5">
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="text-base font-semibold text-slate-100">Place Waypoint</h3>
+              <button
+                onClick={() => setPendingWaypoint(null)}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-100 hover:bg-slate-800"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <p className="text-xs text-slate-300 bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 truncate">
+              {pendingWaypoint.wp.label}
+            </p>
+            <div className="space-y-2">
+              <button
+                onClick={() => handleConfirmWaypointPlacement('optimal')}
+                className="w-full text-left flex items-center justify-between gap-3 p-3 rounded-xl bg-sky-500/15 hover:bg-sky-500/25 border border-sky-400/50 transition"
+              >
+                <div>
+                  <div className="text-sm font-semibold text-sky-300">
+                    Ideally Placed Along Route
+                  </div>
+                  <div className="text-xs text-slate-300 mt-0.5">
+                    Insert at position #{pendingWaypoint.optimalIndex} (minimal detour)
+                  </div>
+                </div>
+                <span className="shrink-0 text-[11px] font-semibold px-2 py-0.5 rounded bg-sky-500 text-slate-950">
+                  Best
+                </span>
+              </button>
+
+              <button
+                onClick={() => handleConfirmWaypointPlacement('start')}
+                className="w-full text-left flex items-center justify-between gap-3 p-3 rounded-xl bg-slate-950 hover:bg-slate-800 border border-slate-800 transition"
+              >
+                <div>
+                  <div className="text-sm font-semibold text-slate-100">Move to Start</div>
+                  <div className="text-xs text-slate-400 mt-0.5">Set as new Start (S)</div>
+                </div>
+                <span className="shrink-0 w-6 h-6 rounded-full bg-emerald-500 text-white text-xs font-bold flex items-center justify-center">
+                  S
+                </span>
+              </button>
+
+              <button
+                onClick={() => handleConfirmWaypointPlacement('end')}
+                className="w-full text-left flex items-center justify-between gap-3 p-3 rounded-xl bg-slate-950 hover:bg-slate-800 border border-slate-800 transition"
+              >
+                <div>
+                  <div className="text-sm font-semibold text-slate-100">Move to End</div>
+                  <div className="text-xs text-slate-400 mt-0.5">Set as new Finish (E)</div>
+                </div>
+                <span className="shrink-0 w-6 h-6 rounded-full bg-orange-500 text-white text-xs font-bold flex items-center justify-center">
+                  E
+                </span>
+              </button>
             </div>
           </div>
         </div>

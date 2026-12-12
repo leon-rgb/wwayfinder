@@ -1864,14 +1864,16 @@ export default function App() {
                   {routePhotos[activePhotoIndex].distanceFromRouteM !== undefined && (
                     <span
                       className={`text-[11px] px-2 py-0.5 rounded border ${
-                        routePhotos[activePhotoIndex].distanceFromRouteM <= 15
+                        routePhotos[activePhotoIndex].distanceFromRouteM <= 25
                           ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
                           : 'bg-slate-800 text-slate-300 border-slate-700'
                       }`}
                     >
-                      {routePhotos[activePhotoIndex].distanceFromRouteM <= 15
+                      {routePhotos[activePhotoIndex].distanceFromRouteM <= 25
                         ? 'Directly on path'
-                        : `${routePhotos[activePhotoIndex].distanceFromRouteM} m from path`}
+                        : routePhotos[activePhotoIndex].distanceFromRouteM <= 150
+                          ? `${routePhotos[activePhotoIndex].distanceFromRouteM} m from path`
+                          : `${routePhotos[activePhotoIndex].distanceFromRouteM} m nearby`}
                     </span>
                   )}
                 </div>

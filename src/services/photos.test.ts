@@ -7,6 +7,7 @@ import {
   isGoodLandscapeDimensions,
   isNonCyclingSubject,
   isValidPhotoUrl,
+  isVisibleLandmarkText,
   scoreCyclingScenicText,
   selectPhotoSampleSpots,
 } from './photos';
@@ -39,10 +40,12 @@ describe('isValidPhotoUrl & dimension filters', () => {
     expect(isValidPhotoUrl('')).toBe(false);
   });
 
-  it('keeps landscape framing and rejects square aerials, vertical facades, and slivers', () => {
+  it('keeps landscape photos and portrait towers while rejecting giant square DOP tiles and slivers', () => {
     expect(isGoodLandscapeDimensions(1600, 1000)).toBe(true);
     expect(isGoodLandscapeDimensions(5000, 5000)).toBe(false);
-    expect(isGoodLandscapeDimensions(1000, 1600)).toBe(false);
+    expect(isGoodLandscapeDimensions(1000, 1600, false)).toBe(false);
+    expect(isGoodLandscapeDimensions(1000, 1300, true)).toBe(true);
+    expect(isGoodLandscapeDimensions(640, 1345, true)).toBe(false);
     expect(isGoodLandscapeDimensions(6000, 800)).toBe(false);
     expect(isGoodLandscapeDimensions(undefined, undefined)).toBe(true);
   });
@@ -65,24 +68,36 @@ describe('distanceToRoutePolylineM', () => {
 });
 
 describe('cycling & nature subject classification', () => {
-  it('blocks train stations, civic/urban buildings, sports, and orthophotos', () => {
-    expect(isNonCyclingSubject('Bahnhof Kornwestheim')).toBe(true);
+  it('blocks train stations, generic town articles, hospitals, civic buildings, and orthophotos while allowing scenic landmarks', () => {
+    expect(isNonCyclingSubject('Bahnhof Kornwestheim', 'Bahnhof in Deutschland')).toBe(true);
+    expect(isNonCyclingSubject('Bahnhof Asperg', 'Bahnhof in Deutschland')).toBe(true);
     expect(isNonCyclingSubject('Stadtbahnhaltestelle Brückenstraße')).toBe(true);
     expect(isNonCyclingSubject('S-Bahn-Station Favoritepark')).toBe(true);
     expect(isNonCyclingSubject('Amtsgericht Ludwigsburg')).toBe(true);
     expect(isNonCyclingSubject('LGL-BW - DOP - 516000')).toBe(true);
     expect(isNonCyclingSubject('Handball TVB Stuttgart - Eulen Ludwigshafen')).toBe(true);
     expect(isNonCyclingSubject('Marbach am Neckar, Strohgasse 33')).toBe(true);
+    expect(isNonCyclingSubject('Asperg', 'Stadt in Deutschland')).toBe(true);
+    expect(isNonCyclingSubject('Justizvollzugskrankenhaus Hohenasperg', 'Krankenhaus zur Versorgung')).toBe(true);
+
+    // Scenic castles & fortresses stay allowed even when descriptions mention Stadtteil/Landkreis
+    expect(isNonCyclingSubject('Festung Hohenasperg', 'Festung und Gefängnis in Baden-Württemberg')).toBe(false);
+    expect(isNonCyclingSubject('Schloss Remseck', 'Schloss im Stadtteil Neckarrems im Landkreis Ludwigsburg')).toBe(false);
+    expect(isNonCyclingSubject('Staustufe Aldingen', 'Schleuse am Neckar mit Stauwehr')).toBe(false);
     expect(isNonCyclingSubject('Solitudeallee 2011')).toBe(false);
   });
 
-  it('scores cycling roads and scenic nature views positively while ignoring bare panoramio uploads', () => {
+  it('scores cycling roads, castles, fortresses, and nature positively while ignoring bare panoramio town uploads', () => {
     expect(scoreCyclingScenicText('Neckarradweg bei Remseck')).toBeGreaterThanOrEqual(10);
+    expect(scoreCyclingScenicText('Festung Hohenasperg')).toBeGreaterThan(0);
+    expect(scoreCyclingScenicText('Schloss Remseck')).toBeGreaterThan(0);
     expect(scoreCyclingScenicText('Solitudeallee')).toBeGreaterThan(0);
     expect(scoreCyclingScenicText('Glemssträßchen')).toBeGreaterThan(0);
     expect(scoreCyclingScenicText('Rotwildpark bei Stuttgart')).toBeGreaterThan(0);
     expect(scoreCyclingScenicText('Bärensee im Wald')).toBeGreaterThan(0);
     expect(scoreCyclingScenicText('Weinberg Panorama am Neckar')).toBeGreaterThan(0);
+    expect(isVisibleLandmarkText('Festung Hohenasperg')).toBe(true);
+    expect(isVisibleLandmarkText('Schloss Solitude')).toBe(true);
     expect(scoreCyclingScenicText('Marbach - panoramio')).toBe(0);
     expect(scoreCyclingScenicText('Ludwigsburg - panoramio')).toBe(0);
     expect(scoreCyclingScenicText('Leonberg - panoramio')).toBe(0);
@@ -130,7 +145,7 @@ describe('fetchRoutePhotos', () => {
     clearPhotoCache();
   });
 
-  it('prefers strictly on-path Panoramax views (<= 40m) and rejects off-route shots', async () => {
+  it('prefers on-path Panoramax views (<= 55m) and rejects far off-route shots', async () => {
     const { coords, cumDistKm } = buildLinearRoute(14);
     const surfaces: SurfaceCategory[] = coords.map(() => 'asphalt');
     const wps: Waypoint[] = [
@@ -187,119 +202,7 @@ describe('fetchRoutePhotos', () => {
     expect(photos[0].thumbUrl).toBe('https://panoramax.openstreetmap.fr/thumb1.jpg');
   });
 
-  it('rejects train stations, courts, DOP orthophotos, and off-route Wikimedia items while selecting scenic cycling/nature spots', async () => {
-    const { coords, cumDistKm } = buildLinearRoute(14);
-    const wps: Waypoint[] = [
-      { id: 'wp-start', lat: 48.86, lon: 9.18, label: 'Start' },
-      { id: 'wp-end', lat: 49.06, lon: 9.38, label: 'End' },
-    ];
-
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockImplementation((url: string) => {
-        if (url.includes('api.panoramax.xyz')) {
-          return Promise.resolve(new Response(JSON.stringify({ features: [] }), { status: 200 }));
-        }
-        if (url.includes('commons.wikimedia.org')) {
-          return Promise.resolve(
-            new Response(
-              JSON.stringify({
-                query: {
-                  pages: {
-                    1: {
-                      pageid: 1,
-                      title: 'File:Bahnhof Kornwestheim.jpg',
-                      imageinfo: [
-                        {
-                          thumburl: 'https://upload.wikimedia.org/bahnhof.jpg',
-                          width: 1200,
-                          height: 800,
-                        },
-                      ],
-                      coordinates: [{ lat: 48.96, lon: 9.28 }],
-                    },
-                    2: {
-                      pageid: 2,
-                      title: 'File:LGL-BW - DOP - 516000.png',
-                      imageinfo: [
-                        {
-                          thumburl: 'https://upload.wikimedia.org/dop.png',
-                          width: 5000,
-                          height: 5000,
-                        },
-                      ],
-                      coordinates: [{ lat: 48.96, lon: 9.28 }],
-                    },
-                    3: {
-                      pageid: 3,
-                      title: 'File:Neckarradweg Weinbergview.jpg',
-                      imageinfo: [
-                        {
-                          thumburl: 'https://upload.wikimedia.org/far_away.jpg',
-                          width: 1200,
-                          height: 800,
-                        },
-                      ],
-                      // > 120m off the route polyline
-                      coordinates: [{ lat: 48.965, lon: 9.275 }],
-                    },
-                    4: {
-                      pageid: 4,
-                      title: 'File:Neckarradweg_Wald_Allee.jpg',
-                      imageinfo: [
-                        {
-                          thumburl: 'https://upload.wikimedia.org/neckarradweg.jpg',
-                          url: 'https://upload.wikimedia.org/neckarradweg_full.jpg',
-                          width: 1600,
-                          height: 900,
-                        },
-                      ],
-                      coordinates: [{ lat: 48.96, lon: 9.28 }],
-                    },
-                  },
-                },
-              }),
-              { status: 200 }
-            )
-          );
-        }
-        if (url.includes('de.wikipedia.org')) {
-          return Promise.resolve(
-            new Response(
-              JSON.stringify({
-                query: {
-                  pages: {
-                    10: {
-                      pageid: 10,
-                      title: 'Amtsgericht Ludwigsburg',
-                      thumbnail: {
-                        source: 'https://upload.wikimedia.org/court.jpg',
-                        width: 640,
-                        height: 400,
-                      },
-                      coordinates: [{ lat: 48.96, lon: 9.28 }],
-                    },
-                  },
-                },
-              }),
-              { status: 200 }
-            )
-          );
-        }
-        return Promise.resolve(new Response(JSON.stringify({}), { status: 200 }));
-      })
-    );
-
-    const photos = await fetchRoutePhotos(coords, cumDistKm, wps);
-    expect(photos).toHaveLength(1);
-    expect(photos[0].source).toBe('commons');
-    expect(photos[0].title).toBe('Neckarradweg Wald Allee');
-    expect(photos[0].categoryLabel).toBe('Cycling & Nature');
-    expect(photos[0].distanceFromRouteM).toBe(0);
-    expect(photos[0].thumbUrl).toBe('https://upload.wikimedia.org/neckarradweg.jpg');
-  });
-
-  it('falls back to scenic Wikipedia spots only when on-path Commons returns nothing and rejects train stations', async () => {
+  it('shows visible nearby landmarks like Festung Hohenasperg while blocking Bahnhof Asperg and hospitals', async () => {
     const { coords, cumDistKm } = buildLinearRoute(14);
     const wps: Waypoint[] = [
       { id: 'wp-start', lat: 48.86, lon: 9.18, label: 'Start' },
@@ -323,18 +226,26 @@ describe('fetchRoutePhotos', () => {
                   pages: {
                     1: {
                       pageid: 1,
-                      title: 'Bahnhof Ludwigsburg',
+                      title: 'Bahnhof Asperg',
                       description: 'Bahnhof in Deutschland',
-                      thumbnail: { source: 'https://upload.wikimedia.org/bahnhof_wp.jpg' },
+                      thumbnail: { source: 'https://upload.wikimedia.org/bahnhof_asperg.jpg', width: 640, height: 480 },
                       coordinates: [{ lat: 48.96, lon: 9.28 }],
                     },
                     2: {
                       pageid: 2,
-                      title: 'Schloss Solitude',
-                      description: 'Schloss und Waldlandschaft',
-                      fullurl: 'https://de.wikipedia.org/wiki/Schloss_Solitude',
-                      thumbnail: { source: 'https://upload.wikimedia.org/solitude.jpg' },
+                      title: 'Justizvollzugskrankenhaus Hohenasperg',
+                      description: 'Krankenhaus zur ärztlichen Versorgung',
+                      thumbnail: { source: 'https://upload.wikimedia.org/hospital.jpg', width: 640, height: 469 },
                       coordinates: [{ lat: 48.96, lon: 9.28 }],
+                    },
+                    3: {
+                      pageid: 3,
+                      title: 'Festung Hohenasperg',
+                      description: 'Festung und Gefängnis in Baden-Württemberg',
+                      fullurl: 'https://de.wikipedia.org/wiki/Festung_Hohenasperg',
+                      thumbnail: { source: 'https://upload.wikimedia.org/hohenasperg.jpg', width: 640, height: 413 },
+                      // ~550 m orthogonal off the diagonal route (visible from the bike path!)
+                      coordinates: [{ lat: 48.9635, lon: 9.275 }],
                     },
                   },
                 },
@@ -350,8 +261,136 @@ describe('fetchRoutePhotos', () => {
     const photos = await fetchRoutePhotos(coords, cumDistKm, wps);
     expect(photos).toHaveLength(1);
     expect(photos[0].source).toBe('wikipedia');
-    expect(photos[0].title).toBe('Schloss Solitude');
-    expect(photos[0].categoryLabel).toBe('Scenic Nature Spot');
+    expect(photos[0].title).toBe('Festung Hohenasperg');
+    expect(photos[0].categoryLabel).toBe('Visible Landmark Nearby');
+    expect(photos[0].distanceFromRouteM).toBeGreaterThan(250);
+    expect(photos[0].distanceFromRouteM).toBeLessThanOrEqual(750);
+  });
+
+  it('rejects train stations, DOP tiles, and unrelated far Commons items while blending on-path Commons/landmarks', async () => {
+    const { coords, cumDistKm } = buildLinearRoute(14);
+    const wps: Waypoint[] = [
+      { id: 'wp-start', lat: 48.86, lon: 9.18, label: 'Start' },
+      { id: 'wp-end', lat: 49.06, lon: 9.38, label: 'End' },
+    ];
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockImplementation((url: string) => {
+        if (url.includes('api.panoramax.xyz')) {
+          return Promise.resolve(new Response(JSON.stringify({ features: [] }), { status: 200 }));
+        }
+        if (url.includes('commons.wikimedia.org')) {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                query: {
+                  pages: {
+                    1: {
+                      pageid: 1,
+                      title: 'File:Bahnhof Kornwestheim.jpg',
+                      imageinfo: [
+                        { thumburl: 'https://upload.wikimedia.org/bahnhof.jpg', width: 1200, height: 800 },
+                      ],
+                      coordinates: [{ lat: 48.96, lon: 9.28 }],
+                    },
+                    2: {
+                      pageid: 2,
+                      title: 'File:LGL-BW - DOP - 516000.png',
+                      imageinfo: [
+                        { thumburl: 'https://upload.wikimedia.org/dop.png', width: 5000, height: 5000 },
+                      ],
+                      coordinates: [{ lat: 48.96, lon: 9.28 }],
+                    },
+                    4: {
+                      pageid: 4,
+                      title: 'File:Neckarradweg_Wald_Allee.jpg',
+                      imageinfo: [
+                        {
+                          thumburl: 'https://upload.wikimedia.org/neckarradweg.jpg',
+                          url: 'https://upload.wikimedia.org/neckarradweg_full.jpg',
+                          width: 1600,
+                          height: 900,
+                        },
+                      ],
+                      coordinates: [{ lat: 48.96, lon: 9.28 }],
+                    },
+                  },
+                },
+              }),
+              { status: 200 }
+            )
+          );
+        }
+        return Promise.resolve(new Response(JSON.stringify({}), { status: 200 }));
+      })
+    );
+
+    const photos = await fetchRoutePhotos(coords, cumDistKm, wps);
+    expect(photos).toHaveLength(1);
+    expect(photos[0].source).toBe('commons');
+    expect(photos[0].title).toBe('Neckarradweg Wald Allee');
+    expect(photos[0].categoryLabel).toBe('Cycling & Nature');
+  });
+
+  it('blends on-path Panoramax shots and named landmarks across multi-spot routes', async () => {
+    const { coords, cumDistKm } = buildLinearRoute(25);
+    const wps: Waypoint[] = [
+      { id: 'wp-start', lat: 48.86, lon: 9.18, label: 'Start' },
+      { id: 'wp-mid', lat: 49.0, lon: 9.32, label: 'Schloss Solitude', isPoi: true },
+      { id: 'wp-end', lat: 49.06, lon: 9.38, label: 'End' },
+    ];
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockImplementation((url: string) => {
+        if (url.includes('api.panoramax.xyz') && url.includes('48.91')) {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                features: [
+                  {
+                    id: 'px-early',
+                    geometry: { coordinates: [9.2333, 48.9133] },
+                    assets: { thumb: { href: 'https://panoramax.openstreetmap.fr/early.jpg' } },
+                  },
+                ],
+              }),
+              { status: 200 }
+            )
+          );
+        }
+        if (url.includes('api.panoramax.xyz')) {
+          return Promise.resolve(new Response(JSON.stringify({ features: [] }), { status: 200 }));
+        }
+        if (url.includes('de.wikipedia.org') && (url.includes('48.99') || url.includes('49.00'))) {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                query: {
+                  pages: {
+                    20: {
+                      pageid: 20,
+                      title: 'Schloss Solitude',
+                      description: 'Schloss in Württemberg',
+                      thumbnail: { source: 'https://upload.wikimedia.org/solitude.jpg', width: 640, height: 419 },
+                      coordinates: [{ lat: 49.0, lon: 9.32 }],
+                    },
+                  },
+                },
+              }),
+              { status: 200 }
+            )
+          );
+        }
+        return Promise.resolve(new Response(JSON.stringify({}), { status: 200 }));
+      })
+    );
+
+    const photos = await fetchRoutePhotos(coords, cumDistKm, wps);
+    expect(photos).toHaveLength(2);
+    expect(photos.some((p) => p.source === 'panoramax')).toBe(true);
+    expect(photos.some((p) => p.source === 'wikipedia' && p.title === 'Schloss Solitude')).toBe(true);
   });
 
   it('returns empty array cleanly when all photo APIs fail', async () => {

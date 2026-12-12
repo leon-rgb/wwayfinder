@@ -440,9 +440,11 @@ export const RouteMap: React.FC<RouteMapProps> = ({
       const marker = L.marker([photo.lat, photo.lon], { icon }).addTo(layer);
       const distHint =
         photo.distanceFromRouteM !== undefined
-          ? photo.distanceFromRouteM <= 15
+          ? photo.distanceFromRouteM <= 25
             ? ' · on path'
-            : ` · ${photo.distanceFromRouteM}m from path`
+            : photo.distanceFromRouteM <= 150
+              ? ` · ${photo.distanceFromRouteM}m from path`
+              : ` · ${photo.distanceFromRouteM}m nearby`
           : '';
       marker.bindTooltip(`${photo.title} (${photo.routeKm.toFixed(1)} km${distHint})`, {
         direction: 'top',

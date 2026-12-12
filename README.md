@@ -8,17 +8,19 @@ A weather-aware cycling route planner and suggestor built for **TourDeWW** (W&W 
 ## Features
 - **Route Generation & Suggestion**:
   - Round-trip loop or Start → End point-to-point
-  - Target distance (15–120 km), elevation preference (Flat / Rolling / Hilly)
+  - Target distance (15–120 km) and DEM-verified elevation preference (**Flat** / **Rolling** / **Hilly**) selecting real local climbs or flat river/plateau corridors
   - Bike & surface profiles: Race (Fast Asphalt), Asphalt (Low Traffic), Gravel / All-Road, MTB
   - Live weather & recent precipitation via **Open-Meteo** (auto-biases away from damp/shaded forest roads when cold/wet, and starts into headwinds when breezy)
   - Automatic discovery & routing through **OpenStreetMap POIs** (viewpoints, castles, cafes, peaks)
-- **Interactive Map & Waypoint Editor**:
+- **Interactive Map, Photos & Waypoint Editor**:
   - CyclOSM, OpenStreetMap, and OpenTopoMap layers
-  - Click map to add waypoints, drag markers to reshape, remove waypoints, or reverse loop with instant BRouter recalculation
-  - Interactive elevation profile & surface breakdown bar
+  - Add waypoints on the map or POIs with placement choice (Ideally Placed Along Route / Start / End), drag markers on the map, or reorder/remove/reverse waypoints right in the Waypoints tab
+  - Top 5 spot photos along the route (max 1 per 10 km) sourced from **Panoramax** street/path imagery and **Wikipedia / Wikimedia Commons**
+  - Interactive elevation profile & clickable surface breakdown bar
+  - **History** saving the last 10 planned routes locally for instant reload & export
 - **Export & Sync (iGPSPORT / Strava / Komoot)**:
   - Download `.GPX` and `.TCX`
-  - One-tap **Android Web Share** to send `.GPX` directly to the **iGPSPORT** or **Komoot** Android app
+  - One-tap **Android Share** to send `.GPX` directly to the **iGPSPORT** or **Komoot** Android app
 
 ## Running on PC
 ```bash

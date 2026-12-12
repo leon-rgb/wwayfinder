@@ -18,6 +18,7 @@ import {
   Eye,
   EyeOff,
   GripVertical,
+  History,
   Loader2,
   MapPin,
   Mountain,
@@ -52,6 +53,14 @@ import {
   type StopCategory,
 } from './services/poi';
 import { fetchRoutePhotos } from './services/photos';
+import {
+  clearRouteHistory,
+  deleteRouteFromHistory,
+  loadRouteHistory,
+  restoreRouteFromHistory,
+  saveRouteToHistory,
+  type RouteHistoryEntry,
+} from './services/history';
 import { generateSmartRoute, routeFromWaypoints } from './services/router';
 import {
   findOptimalWaypointInsertIndex,
@@ -155,7 +164,12 @@ export default function App() {
   const [hoverIndex, setHoverIndex] = useState<number | null>(null);
   const [selectedSurface, setSelectedSurface] = useState<SurfaceFilter | null>(null);
   const [showExport, setShowExport] = useState(false);
-  const [mobileTab, setMobileTab] = useState<'plan' | 'waypoints' | 'map'>('plan');
+  const [sidebarTab, setSidebarTab] = useState<'plan' | 'history'>('plan');
+  const [mobileTab, setMobileTab] = useState<'plan' | 'waypoints' | 'map' | 'history'>('plan');
+
+  // Saved route history state (last 10 routes)
+  const [history, setHistory] = useState<RouteHistoryEntry[]>(() => loadRouteHistory());
+  const [activeHistoryId, setActiveHistoryId] = useState<string | null>(null);
 
   // Route spot photos state
   const [photoState, setPhotoState] = useState<{
@@ -303,6 +317,19 @@ export default function App() {
         nearby
       );
       setRoute(generated);
+      const routeTitle =
+        mode === 'point_to_point' && endPoint
+          ? `${startPoint.label || 'Start'} → ${endPoint.label || 'End'}`
+          : `${startPoint.label || 'Round-Trip'} · ${generated.distKm} km`;
+      const saved = saveRouteToHistory({
+        name: routeTitle,
+        mode,
+        bikeType,
+        elevationPref,
+        route: generated,
+      });
+      setActiveHistoryId(saved.entry.id);
+      setHistory(saved.history);
       setMobileTab('map');
     } catch (e: any) {
       setError(e?.message || 'Failed to generate route.');
@@ -334,6 +361,22 @@ export default function App() {
         );
         if (seq === recalcSeqRef.current) {
           setRoute(updated);
+          const startLbl = newWaypoints[0]?.label || startPoint.label || 'Route';
+          const endLbl = newWaypoints[newWaypoints.length - 1]?.label || 'Finish';
+          const title =
+            mode === 'point_to_point'
+              ? `${startLbl} → ${endLbl}`
+              : `${startLbl} · ${updated.distKm} km`;
+          const saved = saveRouteToHistory({
+            id: activeHistoryId ?? undefined,
+            name: title,
+            mode,
+            bikeType,
+            elevationPref,
+            route: updated,
+          });
+          setActiveHistoryId(saved.entry.id);
+          setHistory(saved.history);
         }
       } catch (e: any) {
         if (seq === recalcSeqRef.current) {
@@ -345,8 +388,50 @@ export default function App() {
         }
       }
     },
-    [bikeType, weatherMode, weather, pois]
+    [bikeType, weatherMode, weather, pois, activeHistoryId, mode, elevationPref, startPoint.label]
   );
+
+  const handleRestoreHistory = (entry: RouteHistoryEntry) => {
+    const restored = restoreRouteFromHistory(entry);
+    setRoute(restored);
+    setPois(entry.poisNearby);
+    setMode(entry.mode);
+    setBikeType(entry.bikeType);
+    setElevationPref(entry.elevationPref);
+    if (entry.waypoints[0]) {
+      const s = entry.waypoints[0];
+      setStartPoint({ lat: s.lat, lon: s.lon, label: s.label });
+      setStartQuery(s.label);
+      setHasStart(true);
+    }
+    if (entry.mode === 'point_to_point' && entry.waypoints.length >= 2) {
+      const e = entry.waypoints[entry.waypoints.length - 1];
+      setEndPoint({ lat: e.lat, lon: e.lon, label: e.label });
+      setEndQuery(e.label);
+    } else {
+      setEndPoint(undefined);
+      setEndQuery('');
+    }
+    setActiveHistoryId(entry.id);
+    setStopStatus(null);
+    setError(null);
+    setSidebarTab('plan');
+    setMobileTab('map');
+  };
+
+  const handleDeleteHistoryEntry = (id: string) => {
+    const next = deleteRouteFromHistory(id);
+    setHistory(next);
+    if (activeHistoryId === id) {
+      setActiveHistoryId(null);
+    }
+  };
+
+  const handleClearHistory = () => {
+    clearRouteHistory();
+    setHistory([]);
+    setActiveHistoryId(null);
+  };
 
   const handleMoveWaypoint = useCallback(
     (id: string, lat: number, lon: number) => {
@@ -567,10 +652,46 @@ export default function App() {
             mobileTab === 'map' ? 'hidden lg:flex' : 'flex flex-1 lg:flex-none'
           }`}
         >
-          {/* Desktop Sub-tabs or Mobile header */}
+          {/* Desktop Sidebar Sub-tabs */}
+          <div className="hidden lg:grid grid-cols-2 border-b border-slate-800 bg-slate-900/95 shrink-0 text-xs font-medium">
+            <button
+              type="button"
+              onClick={() => setSidebarTab('plan')}
+              className={`py-2.5 flex items-center justify-center gap-1.5 border-b-2 transition ${
+                sidebarTab === 'plan'
+                  ? 'border-sky-400 text-sky-400 bg-slate-800/40'
+                  : 'border-transparent text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              <RouteIcon className="w-3.5 h-3.5" />
+              <span>Route Plan</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setSidebarTab('history')}
+              className={`py-2.5 flex items-center justify-center gap-1.5 border-b-2 transition ${
+                sidebarTab === 'history'
+                  ? 'border-sky-400 text-sky-400 bg-slate-800/40'
+                  : 'border-transparent text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              <History className="w-3.5 h-3.5" />
+              <span>History ({history.length})</span>
+            </button>
+          </div>
           <div className="flex-1 overflow-y-auto p-4 space-y-4">
             {/* PLAN SECTION */}
-            <div className={mobileTab === 'waypoints' ? 'hidden lg:block space-y-4' : 'space-y-4'}>
+            <div
+              className={
+                sidebarTab === 'history'
+                  ? mobileTab === 'plan'
+                    ? 'space-y-4 lg:hidden'
+                    : 'hidden'
+                  : mobileTab === 'plan'
+                    ? 'space-y-4'
+                    : 'hidden lg:block space-y-4'
+              }
+            >
               {/* Mode Toggle */}
               <div className="grid grid-cols-2 gap-1.5 p-1 bg-slate-950 rounded-xl border border-slate-800">
                 <button
@@ -859,7 +980,13 @@ export default function App() {
             {route && (
               <div
                 className={`pt-3 border-t border-slate-800 space-y-2.5 ${
-                  mobileTab === 'plan' ? 'hidden lg:block' : 'block'
+                  sidebarTab === 'history'
+                    ? mobileTab === 'waypoints'
+                      ? 'block lg:hidden'
+                      : 'hidden'
+                    : mobileTab === 'waypoints'
+                      ? 'block'
+                      : 'hidden lg:block'
                 }`}
               >
                 <div className="space-y-1.5">
@@ -1008,6 +1135,98 @@ export default function App() {
                 </p>
               </div>
             )}
+
+            {/* HISTORY SECTION */}
+            <div
+              className={`space-y-3 ${mobileTab === 'history' ? 'block' : 'hidden'} ${
+                sidebarTab === 'history' ? 'lg:block' : 'lg:hidden'
+              }`}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <h2 className="text-sm font-semibold text-slate-100 flex items-center gap-1.5">
+                    <History className="w-4 h-4 text-sky-400" />
+                    Saved Routes (Last 10)
+                  </h2>
+                  <p className="text-[11px] text-slate-400 mt-0.5">
+                    Automatically saved locally after generation or editing.
+                  </p>
+                </div>
+                {history.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={handleClearHistory}
+                    className="px-2.5 py-1 text-[11px] font-medium rounded-lg border border-slate-700 text-slate-300 hover:text-rose-300 hover:border-rose-500/40 hover:bg-rose-500/10 transition shrink-0"
+                  >
+                    Clear All
+                  </button>
+                )}
+              </div>
+
+              {history.length === 0 ? (
+                <div className="rounded-xl border border-dashed border-slate-700/80 bg-slate-950/50 p-5 text-center space-y-1.5">
+                  <History className="w-6 h-6 text-slate-500 mx-auto" />
+                  <p className="text-xs font-medium text-slate-300">No saved routes yet</p>
+                  <p className="text-[11px] text-slate-500">
+                    Generate a route to save it here automatically. Up to 10 recent routes are kept.
+                  </p>
+                </div>
+              ) : (
+                <div className="space-y-2">
+                  {history.map((entry) => {
+                    const isActive = activeHistoryId === entry.id;
+                    return (
+                      <div
+                        key={entry.id}
+                        className={`rounded-xl border transition flex items-stretch overflow-hidden ${
+                          isActive
+                            ? 'bg-sky-500/10 border-sky-500/60 shadow-sm shadow-sky-950/40'
+                            : 'bg-slate-950/60 border-slate-800 hover:border-slate-700'
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => handleRestoreHistory(entry)}
+                          className="flex-1 min-w-0 p-3 text-left hover:bg-slate-800/30 transition space-y-1.5"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-xs font-semibold text-slate-100 truncate">
+                              {entry.name}
+                            </span>
+                            {isActive && (
+                              <span className="text-[10px] font-semibold uppercase tracking-wide px-1.5 py-0.5 rounded bg-sky-500/20 text-sky-300 border border-sky-500/30 shrink-0">
+                                Loaded
+                              </span>
+                            )}
+                          </div>
+                          <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[11px] text-slate-300">
+                            <span className="font-semibold text-sky-300">
+                              {entry.distKm.toFixed(1)} km
+                            </span>
+                            <span className="text-emerald-300">↑ {entry.ascentM} m</span>
+                            <span className="capitalize text-slate-400">{entry.bikeType}</span>
+                            <span className="capitalize text-slate-400">{entry.elevationPref}</span>
+                            <span className="text-slate-400">{entry.waypoints.length} pts</span>
+                          </div>
+                          <div className="text-[10px] text-slate-500">
+                            {new Date(entry.createdAt).toLocaleString()}
+                          </div>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteHistoryEntry(entry.id)}
+                          aria-label={`Delete ${entry.name}`}
+                          title="Delete saved route"
+                          className="px-3 flex items-center justify-center border-l border-slate-800/80 text-slate-400 hover:text-rose-300 hover:bg-rose-500/10 transition text-xs shrink-0"
+                        >
+                          ✕
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
           </div>
         </aside>
 
@@ -1130,7 +1349,7 @@ export default function App() {
       </div>
 
       {/* Mobile Bottom Navigation Bar (Android PWA friendly) */}
-      <nav className="lg:hidden h-13 shrink-0 bg-slate-900 border-t border-slate-800 grid grid-cols-3 text-xs">
+      <nav className="lg:hidden h-13 shrink-0 bg-slate-900 border-t border-slate-800 grid grid-cols-4 text-xs">
         <button
           onClick={() => setMobileTab('plan')}
           className={`flex flex-col items-center justify-center gap-0.5 ${
@@ -1157,6 +1376,15 @@ export default function App() {
         >
           <Compass className="w-4 h-4" />
           <span>Waypoints {route ? `(${route.waypoints.length})` : ''}</span>
+        </button>
+        <button
+          onClick={() => setMobileTab('history')}
+          className={`flex flex-col items-center justify-center gap-0.5 ${
+            mobileTab === 'history' ? 'text-sky-400 font-semibold' : 'text-slate-400'
+          }`}
+        >
+          <History className="w-4 h-4" />
+          <span>History {history.length > 0 ? `(${history.length})` : ''}</span>
         </button>
       </nav>
 

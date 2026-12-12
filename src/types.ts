@@ -51,6 +51,7 @@ export interface SurfaceBreakdown {
 }
 
 export interface GeneratedRoute {
+  name?: string;
   coords: [number, number, number][]; // [lon, lat, ele]
   coordSurfaces: SurfaceCategory[];
   cumDistKm: number[];

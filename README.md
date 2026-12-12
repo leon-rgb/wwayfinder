@@ -19,7 +19,8 @@ A weather-aware cycling route planner and suggestor built for **TourDeWW** (W&W 
   - Interactive elevation profile & clickable surface breakdown bar
   - **History** saving the last 10 planned routes locally for instant reload & export
 - **Export & Sync (iGPSPORT / Strava / Komoot)**:
-  - Download `.GPX` and `.TCX`
+  - Smart auto-generated route & export names (start city, scenic highlight, distance, and elevation) that can be customized anytime and embedded into exports & History
+  - Download `.GPX` and `.TCX` with descriptive filenames
   - One-tap **Android Share** to send `.GPX` directly to the **iGPSPORT** or **Komoot** Android app
 
 ## Running on PC

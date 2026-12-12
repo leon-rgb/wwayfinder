@@ -120,6 +120,7 @@ export function saveRouteToHistory(params: {
 
 export function restoreRouteFromHistory(entry: RouteHistoryEntry): GeneratedRoute {
   return {
+    name: entry.name,
     coords: entry.coords.map((c) => [c[0], c[1], c[2]]),
     coordSurfaces: [...entry.coordSurfaces],
     cumDistKm: [...entry.cumDistKm],

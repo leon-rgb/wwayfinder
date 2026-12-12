@@ -5,6 +5,8 @@ export const MAX_UNDO_STEPS = 20;
 export interface RouteUndoEntry {
   route: GeneratedRoute;
   actionLabel: string;
+  routeName?: string;
+  isCustomName?: boolean;
 }
 
 export function cloneRouteSnapshot(route: GeneratedRoute): GeneratedRoute {
@@ -19,10 +21,19 @@ export function pushUndoSnapshot(
   stack: RouteUndoEntry[],
   route: GeneratedRoute,
   actionLabel: string,
-  maxSteps = MAX_UNDO_STEPS
+  maxSteps = MAX_UNDO_STEPS,
+  nameMeta?: { routeName?: string; isCustomName?: boolean }
 ): RouteUndoEntry[] {
   if (maxSteps <= 0) return [];
-  const next = [...stack, { route: cloneRouteSnapshot(route), actionLabel }];
+  const next = [
+    ...stack,
+    {
+      route: cloneRouteSnapshot(route),
+      actionLabel,
+      ...(nameMeta?.routeName !== undefined ? { routeName: nameMeta.routeName } : {}),
+      ...(nameMeta?.isCustomName !== undefined ? { isCustomName: nameMeta.isCustomName } : {}),
+    },
+  ];
   return next.length > maxSteps ? next.slice(next.length - maxSteps) : next;
 }
 

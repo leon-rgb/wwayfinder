@@ -4,6 +4,7 @@ import { Geolocation } from '@capacitor/geolocation';
 import {
   ArrowLeftRight,
   Camera,
+  Check,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
@@ -23,6 +24,8 @@ import {
   MapPin,
   Mountain,
   Navigation,
+  Pencil,
+  RotateCcw,
   Route as RouteIcon,
   Search,
   ShoppingCart,
@@ -63,6 +66,7 @@ import {
   type RouteHistoryEntry,
 } from './services/history';
 import { generateSmartRoute, routeFromWaypoints } from './services/router';
+import { generateRouteName } from './utils/routeName';
 import {
   cloneRouteSnapshot,
   popUndoSnapshot,
@@ -173,6 +177,11 @@ export default function App() {
   const [showExport, setShowExport] = useState(false);
   const [sidebarTab, setSidebarTab] = useState<'plan' | 'history'>('plan');
   const [mobileTab, setMobileTab] = useState<'plan' | 'waypoints' | 'map' | 'history'>('plan');
+
+  // Editable route name state
+  const [routeName, setRouteName] = useState('');
+  const [isCustomRouteName, setIsCustomRouteName] = useState(false);
+  const [editingRouteName, setEditingRouteName] = useState(false);
 
   // Saved route history state (last 10 routes)
   const [history, setHistory] = useState<RouteHistoryEntry[]>(() => loadRouteHistory());
@@ -304,10 +313,38 @@ export default function App() {
     setError(null);
   };
 
+  const computeAutoRouteName = useCallback(
+    (
+      targetRoute: GeneratedRoute,
+      overrideMode?: RouteMode,
+      overrideBike?: BikeType,
+      overrideEle?: ElevationPreference
+    ) =>
+      generateRouteName({
+        mode: overrideMode ?? mode,
+        waypoints: targetRoute.waypoints,
+        poisNearby: targetRoute.poisNearby,
+        coords: targetRoute.coords,
+        distKm: targetRoute.distKm,
+        ascentM: targetRoute.ascentM,
+        bikeType: overrideBike ?? bikeType,
+        elevationPref: overrideEle ?? elevationPref,
+        fallbackStartLabel: startPoint.label,
+      }),
+    [mode, bikeType, elevationPref, startPoint.label]
+  );
+
+  const suggestedRouteName = route ? computeAutoRouteName(route) : '';
+
   const recordUndoPoint = useCallback(
     (snapshotRoute: GeneratedRoute | null, actionLabel: string, showToast = false) => {
       if (!snapshotRoute) return;
-      setUndoStack((prev) => pushUndoSnapshot(prev, snapshotRoute, actionLabel));
+      setUndoStack((prev) =>
+        pushUndoSnapshot(prev, snapshotRoute, actionLabel, undefined, {
+          routeName,
+          isCustomName: isCustomRouteName,
+        })
+      );
       if (showToast) {
         setUndoToast(actionLabel);
         if (undoToastTimerRef.current !== null) {
@@ -319,7 +356,7 @@ export default function App() {
         }, 6000);
       }
     },
-    []
+    [routeName, isCustomRouteName]
   );
 
   const handleGenerate = async () => {
@@ -358,20 +395,21 @@ export default function App() {
         weather,
         nearby
       );
+      const autoName = computeAutoRouteName(generated);
+      const namedGenerated: GeneratedRoute = { ...generated, name: autoName };
       if (prevRoute) {
         recordUndoPoint(prevRoute, 'Generated new route', false);
       }
-      setRoute(generated);
-      const routeTitle =
-        mode === 'point_to_point' && endPoint
-          ? `${startPoint.label || 'Start'} → ${endPoint.label || 'End'}`
-          : `${startPoint.label || 'Round-Trip'} · ${generated.distKm} km`;
+      setRoute(namedGenerated);
+      setRouteName(autoName);
+      setIsCustomRouteName(false);
+      setEditingRouteName(false);
       const saved = saveRouteToHistory({
-        name: routeTitle,
+        name: autoName,
         mode,
         bikeType,
         elevationPref,
-        route: generated,
+        route: namedGenerated,
       });
       setActiveHistoryId(saved.entry.id);
       setHistory(saved.history);
@@ -406,20 +444,23 @@ export default function App() {
           pois
         );
         if (seq === recalcSeqRef.current) {
-          setRoute(updated);
-          const startLbl = newWaypoints[0]?.label || startPoint.label || 'Route';
-          const endLbl = newWaypoints[newWaypoints.length - 1]?.label || 'Finish';
-          const title =
-            mode === 'point_to_point'
-              ? `${startLbl} → ${endLbl}`
-              : `${startLbl} · ${updated.distKm} km`;
+          const nextName =
+            isCustomRouteName && routeName.trim()
+              ? routeName.trim()
+              : computeAutoRouteName(updated);
+          if (!isCustomRouteName || !routeName.trim()) {
+            setRouteName(nextName);
+            setIsCustomRouteName(false);
+          }
+          const namedUpdated: GeneratedRoute = { ...updated, name: nextName };
+          setRoute(namedUpdated);
           const saved = saveRouteToHistory({
             id: activeHistoryId ?? undefined,
-            name: title,
+            name: nextName,
             mode,
             bikeType,
             elevationPref,
-            route: updated,
+            route: namedUpdated,
           });
           setActiveHistoryId(saved.entry.id);
           setHistory(saved.history);
@@ -434,7 +475,18 @@ export default function App() {
         }
       }
     },
-    [bikeType, weatherMode, weather, pois, activeHistoryId, mode, elevationPref, startPoint.label]
+    [
+      bikeType,
+      weatherMode,
+      weather,
+      pois,
+      activeHistoryId,
+      mode,
+      elevationPref,
+      isCustomRouteName,
+      routeName,
+      computeAutoRouteName,
+    ]
   );
 
   const handleRestoreHistory = (entry: RouteHistoryEntry) => {
@@ -443,6 +495,9 @@ export default function App() {
     }
     const restored = restoreRouteFromHistory(entry);
     setRoute(restored);
+    setRouteName(entry.name);
+    setIsCustomRouteName(true);
+    setEditingRouteName(false);
     setPois(entry.poisNearby);
     setMode(entry.mode);
     setBikeType(entry.bikeType);
@@ -501,18 +556,18 @@ export default function App() {
     setUndoStack(nextStack);
 
     const restored = cloneRouteSnapshot(entry.route);
+    const restoredName =
+      entry.routeName || restored.name || computeAutoRouteName(restored);
+    const restoredCustom = entry.isCustomName ?? false;
     setRoute(restored);
+    setRouteName(restoredName);
+    setIsCustomRouteName(restoredCustom);
+    setEditingRouteName(false);
 
     if (activeHistoryId) {
-      const startLbl = restored.waypoints[0]?.label || startPoint.label || 'Route';
-      const endLbl = restored.waypoints[restored.waypoints.length - 1]?.label || 'Finish';
-      const title =
-        mode === 'point_to_point'
-          ? `${startLbl} → ${endLbl}`
-          : `${startLbl} · ${restored.distKm} km`;
       const saved = saveRouteToHistory({
         id: activeHistoryId,
-        name: title,
+        name: restoredName,
         mode,
         bikeType,
         elevationPref,
@@ -522,7 +577,45 @@ export default function App() {
       setHistory(saved.history);
     }
     setStopStatus(`Undid: ${entry.actionLabel}`);
-  }, [undoStack, activeHistoryId, mode, bikeType, elevationPref, startPoint.label]);
+  }, [undoStack, activeHistoryId, mode, bikeType, elevationPref, computeAutoRouteName]);
+
+  const handleChangeRouteName = useCallback(
+    (nextName: string) => {
+      setRouteName(nextName);
+      setIsCustomRouteName(true);
+      const trimmed = nextName.trim();
+      if (route && activeHistoryId && trimmed) {
+        const saved = saveRouteToHistory({
+          id: activeHistoryId,
+          name: trimmed,
+          mode,
+          bikeType,
+          elevationPref,
+          route,
+        });
+        setHistory(saved.history);
+      }
+    },
+    [route, activeHistoryId, mode, bikeType, elevationPref]
+  );
+
+  const handleResetRouteName = useCallback(() => {
+    if (!route) return;
+    const autoName = computeAutoRouteName(route);
+    setRouteName(autoName);
+    setIsCustomRouteName(false);
+    if (activeHistoryId) {
+      const saved = saveRouteToHistory({
+        id: activeHistoryId,
+        name: autoName,
+        mode,
+        bikeType,
+        elevationPref,
+        route,
+      });
+      setHistory(saved.history);
+    }
+  }, [route, computeAutoRouteName, activeHistoryId, mode, bikeType, elevationPref]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -1127,6 +1220,75 @@ export default function App() {
                       : 'hidden lg:block'
                 }`}
               >
+                {/* Editable Route & Export Name */}
+                <div className="bg-slate-950 border border-slate-800 rounded-xl p-2.5 space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-semibold uppercase tracking-wide text-slate-400">
+                      Route Name
+                    </span>
+                    <div className="flex items-center gap-2">
+                      {suggestedRouteName &&
+                        (routeName || suggestedRouteName).trim() !== suggestedRouteName.trim() && (
+                          <button
+                            type="button"
+                            onClick={handleResetRouteName}
+                            className="text-[11px] text-sky-400 hover:text-sky-300 flex items-center gap-1"
+                            title="Reset to auto-generated name"
+                          >
+                            <RotateCcw className="w-3 h-3" /> Auto
+                          </button>
+                        )}
+                      {!editingRouteName && (
+                        <button
+                          type="button"
+                          onClick={() => setEditingRouteName(true)}
+                          className="text-[11px] text-slate-300 hover:text-sky-300 flex items-center gap-1"
+                          title="Edit route & export name"
+                        >
+                          <Pencil className="w-3 h-3" /> Rename
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  {editingRouteName ? (
+                    <div className="flex items-center gap-1.5">
+                      <input
+                        type="text"
+                        value={routeName}
+                        onChange={(e) => handleChangeRouteName(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' || e.key === 'Escape') {
+                            e.preventDefault();
+                            setEditingRouteName(false);
+                          }
+                        }}
+                        maxLength={120}
+                        placeholder={suggestedRouteName}
+                        aria-label="Route name"
+                        autoFocus
+                        className="flex-1 min-w-0 rounded-lg bg-slate-900 border border-sky-500/60 px-2.5 py-1.5 text-xs text-slate-100 focus:outline-none"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setEditingRouteName(false)}
+                        aria-label="Save route name"
+                        className="p-1.5 rounded-lg bg-sky-500 hover:bg-sky-400 text-slate-950 transition shrink-0"
+                      >
+                        <Check className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setEditingRouteName(true)}
+                      className="w-full text-left text-xs font-semibold text-slate-100 hover:text-sky-300 transition leading-snug break-words"
+                      title="Click to rename route"
+                    >
+                      {routeName || suggestedRouteName}
+                    </button>
+                  )}
+                </div>
+
                 <div className="space-y-1.5">
                   <span className="text-xs font-semibold text-slate-200 block">
                     Add Stop Along Route
@@ -1816,7 +1978,14 @@ export default function App() {
       )}
 
       {showExport && route && (
-        <ExportModal route={route} onClose={() => setShowExport(false)} />
+        <ExportModal
+          route={route}
+          routeName={routeName}
+          suggestedName={suggestedRouteName}
+          onChangeRouteName={handleChangeRouteName}
+          onResetRouteName={handleResetRouteName}
+          onClose={() => setShowExport(false)}
+        />
       )}
     </div>
   );

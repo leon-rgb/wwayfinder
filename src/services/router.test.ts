@@ -4,6 +4,7 @@ import {
   buildBrouterTerrainParams,
   buildGpx,
   buildTcx,
+  buildUrbanSoftNogos,
   generateSmartRoute,
   routeFromWaypoints,
   selectBrouterProfile,
@@ -452,5 +453,90 @@ describe('routeFromWaypoints and generateSmartRoute', () => {
     expect(route.quality?.passed).toBe(true);
     expect(route.quality?.metrics.gravelPct).toBe(0);
     expect(route.quality?.metrics.asphaltPct).toBe(100);
+  });
+
+  it('generates soft urban nogos only when avoidCities is enabled and skips user custom stops', () => {
+    const wps: Waypoint[] = [
+      { id: 'wp-start', lat: 48.8612, lon: 9.1855, label: 'Kornwestheim' },
+      { id: 'wp-end', lat: 48.9425, lon: 9.2485, label: 'Marbach' },
+    ];
+    expect(buildUrbanSoftNogos(wps, false)).toBe('');
+    const nogos = buildUrbanSoftNogos(wps, true);
+    expect(nogos).toContain('&nogos=');
+    // Ludwigsburg center should be included as a soft nogo
+    expect(nogos).toContain('9.1918,48.8973');
+
+    // If user explicitly places a custom stop in Ludwigsburg center, skip Ludwigsburg nogo
+    const withCustomStop: Waypoint[] = [
+      wps[0],
+      { id: 'wp-custom-1', lat: 48.8973, lon: 9.1918, label: 'Ludwigsburg Café' },
+      wps[1],
+    ];
+    const filteredNogos = buildUrbanSoftNogos(withCustomStop, true);
+    expect(filteredNogos).not.toContain('9.1918,48.8973');
+  });
+
+  it('prefers the scenic countryside candidate with fewer traffic lights when avoidCities is true', async () => {
+    let callNum = 0;
+    const fetchMock = vi.fn().mockImplementation(() => {
+      callNum++;
+      // Candidate 2 is open countryside (0 signals), Candidates 1 & 3 are city commuter streets
+      const isScenic = callNum === 2;
+      const messages = isScenic
+        ? [
+            ['Longitude', 'Latitude', 'Elevation', 'Distance', 'WayTags', 'NodeTags'],
+            ['9.18', '48.86', '295', '35000', 'highway=unclassified surface=asphalt route_bicycle_rcn=yes', ''],
+          ]
+        : [
+            ['Longitude', 'Latitude', 'Elevation', 'Distance', 'WayTags', 'NodeTags'],
+            ['9.18', '48.86', '295', '25000', 'highway=residential surface=asphalt maxspeed=30', 'highway=traffic_signals'],
+            ['9.19', '48.87', '300', '10000', 'highway=primary surface=asphalt estimated_traffic_class=6', 'highway=traffic_signals'],
+          ];
+      return Promise.resolve(
+        new Response(
+          JSON.stringify({
+            features: [
+              {
+                properties: {
+                  'track-length': '35000',
+                  'filtered ascend': '220',
+                  'total-time': '4800',
+                  messages,
+                },
+                geometry: {
+                  coordinates: [
+                    [9.18, 48.86, 295],
+                    [9.22, 48.92, 305],
+                    [9.18, 48.86, 295],
+                  ],
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        )
+      );
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const route = await generateSmartRoute(
+      {
+        mode: 'roundtrip',
+        start: { lat: 48.8612, lon: 9.1855, label: 'Kornwestheim' },
+        targetDistKm: 35,
+        elevationPref: 'rolling',
+        bikeType: 'race',
+        weatherMode: 'auto',
+        includePois: false,
+        windAware: false,
+        avoidCities: true,
+      },
+      null,
+      []
+    );
+
+    expect(fetchMock.mock.calls.some(([u]) => String(u).includes('&nogos='))).toBe(true);
+    expect(route.quality?.civilization?.trafficSignals).toBe(0);
+    expect(route.quality?.civilization?.scenicScore).toBeGreaterThanOrEqual(90);
   });
 });

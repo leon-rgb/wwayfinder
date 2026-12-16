@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  analyzeRouteCivilization,
   classifySurfaceTag,
   computeSurfaceMetrics,
   evaluateRouteQuality,
@@ -167,5 +168,33 @@ describe('evaluateRouteQuality — strict 4-category criteria', () => {
     expect(metrics.totalM).toBe(100000);
     expect(metrics.smoothPct).toBe(90);
     expect(metrics.offroadPct).toBe(10);
+  });
+
+  it('scores scenic rural cycling roads far higher than urban traffic-light routes', () => {
+    const scenicMsgs = [
+      ['Longitude', 'Latitude', 'Distance', 'WayTags', 'NodeTags'],
+      ['9.18', '48.86', '12000', 'highway=track surface=asphalt tracktype=grade1 route_bicycle_rcn=yes', ''],
+      ['9.22', '48.92', '8000', 'highway=unclassified surface=asphalt', ''],
+    ];
+    const urbanMsgs = [
+      ['Longitude', 'Latitude', 'Distance', 'WayTags', 'NodeTags'],
+      ['9.18', '48.86', '7000', 'highway=residential surface=asphalt maxspeed=30', 'highway=traffic_signals'],
+      ['9.19', '48.88', '7000', 'highway=primary surface=asphalt estimated_traffic_class=6', 'highway=crossing crossing=traffic_signals'],
+      ['9.20', '48.89', '6000', 'highway=residential surface=asphalt', 'highway=traffic_signals'],
+    ];
+
+    const scenic = analyzeRouteCivilization(scenicMsgs)!;
+    const urban = analyzeRouteCivilization(urbanMsgs)!;
+
+    expect(scenic.urbanPct).toBe(0);
+    expect(scenic.trafficSignals).toBe(0);
+    expect(scenic.scenicRuralPct).toBe(100);
+    expect(scenic.scenicScore).toBeGreaterThanOrEqual(90);
+
+    expect(urban.urbanPct).toBe(65);
+    expect(urban.highTrafficPct).toBe(35);
+    expect(urban.trafficSignals).toBe(3);
+    expect(urban.scenicScore).toBeLessThan(40);
+    expect(scenic.scenicScore).toBeGreaterThan(urban.scenicScore + 50);
   });
 });

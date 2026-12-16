@@ -35,6 +35,21 @@ export interface RouteSurfaceMetrics {
   otherPct: number;
 }
 
+export interface RouteCivilizationMetrics {
+  /** % of distance on residential / living_street / footway / pedestrian / service streets */
+  urbanPct: number;
+  /** % of distance on high-traffic roads (estimated_traffic_class>=4, primary, trunk) */
+  highTrafficPct: number;
+  /** % of distance on scenic rural roads (paved farm/forest tracks, unclassified, rcn/ncn/icn, rural cycleways) */
+  scenicRuralPct: number;
+  /** Total number of traffic-light nodes encountered along the route */
+  trafficSignals: number;
+  /** Average traffic lights per 10 km */
+  signalsPer10Km: number;
+  /** 0..100 score where higher means less city/commuter traffic and more scenic open cycling roads */
+  scenicScore: number;
+}
+
 export type RouteQualityGrade = 'A' | 'B' | 'C' | 'D';
 
 export interface RouteQualityReport {
@@ -44,6 +59,7 @@ export interface RouteQualityReport {
   grade: RouteQualityGrade;
   violations: string[];
   metrics: RouteSurfaceMetrics;
+  civilization?: RouteCivilizationMetrics;
   summary: string;
 }
 
@@ -202,9 +218,87 @@ export function computeSurfaceMetrics(surfaces: SurfaceBreakdown): RouteSurfaceM
   };
 }
 
+export function analyzeRouteCivilization(messages: unknown[]): RouteCivilizationMetrics | undefined {
+  if (!Array.isArray(messages) || messages.length < 2) return undefined;
+  const header = messages[0];
+  if (!Array.isArray(header)) return undefined;
+
+  const idxDist = header.indexOf('Distance');
+  const idxWayTags = header.indexOf('WayTags');
+  const idxNodeTags = header.indexOf('NodeTags');
+  if (idxDist === -1 || idxWayTags === -1) return undefined;
+
+  let totalM = 0;
+  let urbanM = 0;
+  let highTrafficM = 0;
+  let scenicRuralM = 0;
+  let trafficSignals = 0;
+
+  for (let i = 1; i < messages.length; i++) {
+    const row = messages[i];
+    if (!Array.isArray(row)) continue;
+    const dist = Number(row[idxDist]) || 0;
+    const wt = String(row[idxWayTags] || '');
+    const nt = idxNodeTags !== -1 ? String(row[idxNodeTags] || '') : '';
+
+    totalM += dist;
+
+    const isRuralTrackOrPath = /(?:^|\s)highway=(track|cycleway|path)(?:\s|$)/.test(wt);
+    const isUrbanStreet =
+      /(?:^|\s)highway=(residential|living_street|pedestrian|footway|service)(?:\s|$)/.test(wt) ||
+      (!isRuralTrackOrPath && /(?:^|\s)maxspeed=(10|20|30)(?:\s|$)/.test(wt));
+    const isHighTraffic =
+      /(?:^|\s)estimated_traffic_class=[4-9](?:\s|$)/.test(wt) ||
+      /(?:^|\s)highway=(primary|trunk|primary_link|trunk_link)(?:\s|$)/.test(wt);
+    const isCyclingNetwork = /(?:^|\s)route_bicycle_(rcn|ncn|icn)=yes(?:\s|$)/.test(wt);
+    const isRuralWay =
+      /(?:^|\s)highway=(track|unclassified|cycleway)(?:\s|$)/.test(wt) ||
+      (/(?:^|\s)highway=tertiary(?:\s|$)/.test(wt) && !isHighTraffic);
+
+    if (isUrbanStreet) urbanM += dist;
+    if (isHighTraffic) highTrafficM += dist;
+    if ((isCyclingNetwork || isRuralWay) && !isUrbanStreet && !isHighTraffic) {
+      scenicRuralM += dist;
+    }
+
+    if (/traffic_signals/.test(nt)) {
+      trafficSignals += 1;
+    }
+  }
+
+  if (totalM <= 0) return undefined;
+
+  const pct = (m: number) => Math.round((m / totalM) * 1000) / 10;
+  const urbanPct = pct(urbanM);
+  const highTrafficPct = pct(highTrafficM);
+  const scenicRuralPct = pct(scenicRuralM);
+  const distKm = Math.max(totalM / 1000, 0.5);
+  const signalsPer10Km = Math.round((trafficSignals / distKm) * 100) / 10;
+
+  // Scenic countryside score (0..100): penalize residential/commuter streets, heavy traffic, and traffic lights
+  const urbanPenalty = Math.max(0, urbanPct - 10) * 0.9;
+  const trafficPenalty = highTrafficPct * 1.4;
+  const signalPenalty = Math.min(35, Math.max(0, signalsPer10Km - 2.0) * 3.0);
+  const ruralBonus = Math.min(20, scenicRuralPct * 0.25);
+  const scenicScore = Math.max(
+    0,
+    Math.min(100, Math.round(85 - urbanPenalty - trafficPenalty - signalPenalty + ruralBonus))
+  );
+
+  return {
+    urbanPct,
+    highTrafficPct,
+    scenicRuralPct,
+    trafficSignals,
+    signalsPer10Km,
+    scenicScore,
+  };
+}
+
 export function evaluateRouteQuality(
   surfaces: SurfaceBreakdown,
-  bikeType: BikeType
+  bikeType: BikeType,
+  civilization?: RouteCivilizationMetrics
 ): RouteQualityReport {
   const criteria = ROUTE_QUALITY_CRITERIA[bikeType];
   const metrics = computeSurfaceMetrics(surfaces);
@@ -218,6 +312,7 @@ export function evaluateRouteQuality(
       grade: 'B',
       violations: [],
       metrics,
+      civilization,
       summary: `${criteria.label} · surface metadata unavailable`,
     };
   }
@@ -307,10 +402,14 @@ export function evaluateRouteQuality(
   else if (score >= 55) grade = 'C';
   else grade = 'D';
 
-  const summary =
+  const baseSummary =
     bikeType === 'race' || bikeType === 'asphalt_tour'
       ? `${criteria.label} ${grade} · ${metrics.smoothPct.toFixed(0)}% paved, ${metrics.offroadPct.toFixed(1)}% off-road`
       : `${criteria.label} ${grade} · ${metrics.offroadPct.toFixed(0)}% gravel/trail, ${metrics.asphaltPct.toFixed(0)}% asphalt`;
+
+  const summary = civilization
+    ? `${baseSummary} · Scenic ${civilization.scenicScore}/100 (${civilization.urbanPct.toFixed(0)}% urban, ${civilization.trafficSignals} signals)`
+    : baseSummary;
 
   return {
     bikeType,
@@ -319,6 +418,7 @@ export function evaluateRouteQuality(
     grade,
     violations,
     metrics,
+    civilization,
     summary,
   };
 }

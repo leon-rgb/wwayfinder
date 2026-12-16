@@ -9,7 +9,11 @@ import type {
   Waypoint,
   WeatherData,
 } from '../types';
-import { classifySurfaceTag, evaluateRouteQuality } from './routeQuality';
+import {
+  analyzeRouteCivilization,
+  classifySurfaceTag,
+  evaluateRouteQuality,
+} from './routeQuality';
 
 type AnchorTerrain = 'flat' | 'rolling' | 'hilly';
 
@@ -21,24 +25,71 @@ interface RegionalAnchor {
   terrain: AnchorTerrain;
   eleM: number;
   surface?: 'road' | 'offroad';
+  urban?: boolean;
 }
+
+interface UrbanAvoidZone {
+  name: string;
+  lat: number;
+  lon: number;
+  radiusM: number;
+  weight: number;
+}
+
+// Curated metropolitan & dense town centers avoided with soft BRouter nogos when "Avoid Cities" is ON
+const URBAN_AVOID_ZONES: UrbanAvoidZone[] = [
+  // Stuttgart metro & dense suburbs
+  { name: 'Stuttgart Center', lat: 48.7758, lon: 9.1829, radiusM: 3800, weight: 28 },
+  { name: 'Bad Cannstatt', lat: 48.8050, lon: 9.2180, radiusM: 2000, weight: 22 },
+  { name: 'Stuttgart-Feuerbach / Zuffenhausen', lat: 48.8260, lon: 9.1660, radiusM: 2100, weight: 22 },
+  { name: 'Stuttgart-Vaihingen', lat: 48.7310, lon: 9.1110, radiusM: 1800, weight: 20 },
+  { name: 'Ludwigsburg Center', lat: 48.8973, lon: 9.1918, radiusM: 1900, weight: 22 },
+  { name: 'Kornwestheim Center', lat: 48.8605, lon: 9.1850, radiusM: 1100, weight: 14 },
+  { name: 'Fellbach Center', lat: 48.8095, lon: 9.2775, radiusM: 1300, weight: 18 },
+  { name: 'Waiblingen Center', lat: 48.8315, lon: 9.3170, radiusM: 1400, weight: 18 },
+  { name: 'Esslingen Center', lat: 48.7425, lon: 9.3070, radiusM: 1800, weight: 22 },
+  { name: 'Bietigheim-Bissingen Center', lat: 48.9595, lon: 9.1295, radiusM: 1400, weight: 18 },
+  { name: 'Leonberg Center', lat: 48.8015, lon: 9.0135, radiusM: 1300, weight: 16 },
+  { name: 'Sindelfingen / Böblingen', lat: 48.6980, lon: 9.0080, radiusM: 2400, weight: 22 },
+  { name: 'Heilbronn Center', lat: 49.1427, lon: 9.2109, radiusM: 2400, weight: 22 },
+  { name: 'Backnang Center', lat: 48.9465, lon: 9.4310, radiusM: 1400, weight: 16 },
+  { name: 'Schorndorf Center', lat: 48.8055, lon: 9.5270, radiusM: 1300, weight: 16 },
+  { name: 'Göppingen Center', lat: 48.7035, lon: 9.6525, radiusM: 1800, weight: 18 },
+  { name: 'Pforzheim Center', lat: 48.8922, lon: 8.6946, radiusM: 2200, weight: 20 },
+  { name: 'Tübingen Center', lat: 48.5216, lon: 9.0576, radiusM: 1600, weight: 18 },
+  { name: 'Reutlingen Center', lat: 48.4914, lon: 9.2043, radiusM: 2000, weight: 20 },
+  // Major German urban centers (for trips outside the Stuttgart region)
+  { name: 'Karlsruhe Center', lat: 49.0069, lon: 8.4037, radiusM: 3200, weight: 24 },
+  { name: 'Mannheim Center', lat: 49.4875, lon: 8.4660, radiusM: 3400, weight: 24 },
+  { name: 'Heidelberg Center', lat: 49.3988, lon: 8.6724, radiusM: 2200, weight: 20 },
+  { name: 'Ulm Center', lat: 48.4011, lon: 9.9876, radiusM: 2400, weight: 22 },
+  { name: 'Munich Center', lat: 48.1351, lon: 11.5820, radiusM: 4800, weight: 28 },
+  { name: 'Frankfurt Center', lat: 50.1109, lon: 8.6821, radiusM: 4500, weight: 28 },
+  { name: 'Nuremberg Center', lat: 49.4521, lon: 11.0767, radiusM: 3600, weight: 24 },
+  { name: 'Freiburg Center', lat: 47.9990, lon: 7.8421, radiusM: 2200, weight: 20 },
+  { name: 'Cologne Center', lat: 50.9375, lon: 6.9603, radiusM: 4500, weight: 28 },
+  { name: 'Berlin Center', lat: 52.5200, lon: 13.4050, radiusM: 5500, weight: 28 },
+  { name: 'Hamburg Center', lat: 53.5511, lon: 9.9937, radiusM: 4800, weight: 28 },
+];
 
 // Curated through-road cycling corridor anchors around Stuttgart, Kornwestheim, Ludwigsburg & Heilbronn
 const REGIONAL_CYCLING_ANCHORS: RegionalAnchor[] = [
   // Hills & climbs (verified elevations & through-roads around Kornwestheim / Stuttgart / Remstal / Stromberg)
   { id: 'anchor-solitude', lat: 48.7868, lon: 9.0842, name: 'Schloss Solitude Climb', terrain: 'hilly', eleM: 494 },
   { id: 'anchor-schillerhoehe', lat: 48.7885, lon: 9.0685, name: 'Gerlingen Schillerhöhe', terrain: 'hilly', eleM: 489 },
-  { id: 'anchor-birkenkopf', lat: 48.7658, lon: 9.1325, name: 'Birkenkopf · Rotenwald Climb', terrain: 'hilly', eleM: 486 },
-  { id: 'anchor-frauenkopf', lat: 48.7645, lon: 9.2135, name: 'Stuttgart Frauenkopf Climb', terrain: 'hilly', eleM: 442 },
-  { id: 'anchor-bopser', lat: 48.7558, lon: 9.1905, name: 'Bopser · Fernsehturm Climb', terrain: 'hilly', eleM: 483 },
+  { id: 'anchor-birkenkopf', lat: 48.7658, lon: 9.1325, name: 'Birkenkopf · Rotenwald Climb', terrain: 'hilly', eleM: 486, urban: true },
+  { id: 'anchor-frauenkopf', lat: 48.7645, lon: 9.2135, name: 'Stuttgart Frauenkopf Climb', terrain: 'hilly', eleM: 442, urban: true },
+  { id: 'anchor-bopser', lat: 48.7558, lon: 9.1905, name: 'Bopser · Fernsehturm Climb', terrain: 'hilly', eleM: 483, urban: true },
   { id: 'anchor-engelberg', lat: 48.8015, lon: 9.0195, name: 'Leonberg Engelberg Climb', terrain: 'hilly', eleM: 481 },
   { id: 'anchor-buocher-hoehe', lat: 48.8470, lon: 9.4240, name: 'Buocher Höhe Climb', terrain: 'hilly', eleM: 510 },
   { id: 'anchor-manolzweiler', lat: 48.7655, lon: 9.4150, name: 'Schurwald · Manolzweiler', terrain: 'hilly', eleM: 485 },
   { id: 'anchor-kappelberg', lat: 48.7985, lon: 9.2885, name: 'Kappelberg · Fellbach Climb', terrain: 'hilly', eleM: 469 },
   { id: 'anchor-korber-kopf', lat: 48.8548, lon: 9.3685, name: 'Korber Kopf Climb', terrain: 'hilly', eleM: 436 },
   { id: 'anchor-jaegerhaus', lat: 48.7860, lon: 9.3180, name: 'Kernen · Stetten Jägerhaus', terrain: 'hilly', eleM: 418 },
-  { id: 'anchor-killesberg', lat: 48.7928, lon: 9.1605, name: 'Killesberg · Bismarckturm', terrain: 'hilly', eleM: 404 },
+  { id: 'anchor-killesberg', lat: 48.7928, lon: 9.1605, name: 'Killesberg · Bismarckturm', terrain: 'hilly', eleM: 404, urban: true },
   { id: 'anchor-hohenhaslach', lat: 48.9990, lon: 9.0155, name: 'Stromberg · Hohenhaslach', terrain: 'hilly', eleM: 405 },
+  { id: 'anchor-ochsenbach', lat: 49.0265, lon: 8.9790, name: 'Stromberg · Ochsenbach Climb', terrain: 'hilly', eleM: 410 },
+  { id: 'anchor-schnait-ridge', lat: 48.7920, lon: 9.3835, name: 'Remstal · Schnait Vineyard Climb', terrain: 'hilly', eleM: 425 },
   { id: 'anchor-kleinheppach', lat: 48.8365, lon: 9.3800, name: 'Kleinheppacher Kopf', terrain: 'hilly', eleM: 393 },
   { id: 'anchor-wunnenstein', lat: 49.0315, lon: 9.2775, name: 'Wunnenstein Climb', terrain: 'hilly', eleM: 393 },
   { id: 'anchor-loewenstein', lat: 49.0925, lon: 9.3920, name: 'Löwensteiner Platte Climb', terrain: 'hilly', eleM: 498 },
@@ -58,9 +109,17 @@ const REGIONAL_CYCLING_ANCHORS: RegionalAnchor[] = [
   { id: 'anchor-enz-gravel', lat: 48.9380, lon: 9.0210, name: 'Enztal Gravel Towpath', terrain: 'flat', eleM: 205, surface: 'offroad' },
   { id: 'anchor-neckar-gravel', lat: 48.9265, lon: 9.2355, name: 'Neckar Gravel Bank', terrain: 'flat', eleM: 202, surface: 'offroad' },
 
-  // Rolling corridors & scenic mixed terrain
+  // Rolling corridors & scenic countryside road-cycling classics (zero city traffic lights)
   { id: 'anchor-baerensee', lat: 48.7585, lon: 9.0970, name: 'Rotwildpark · Bärensee Road', terrain: 'rolling', eleM: 435 },
+  { id: 'anchor-mahdental', lat: 48.7655, lon: 9.0510, name: 'Glemswald · Mahdental Road', terrain: 'rolling', eleM: 395 },
   { id: 'anchor-krummbachtal', lat: 48.7650, lon: 9.0760, name: 'Krummbachtal Road', terrain: 'rolling', eleM: 390 },
+  { id: 'anchor-weissach-hecken', lat: 48.8470, lon: 8.9210, name: 'Heckengäu · Weissach Country Road', terrain: 'rolling', eleM: 375 },
+  { id: 'anchor-eberdingen', lat: 48.8810, lon: 8.9655, name: 'Strohgäu · Eberdingen Country Loop', terrain: 'rolling', eleM: 325 },
+  { id: 'anchor-bottwartal', lat: 49.0245, lon: 9.3180, name: 'Bottwartal · Oberstenfeld', terrain: 'rolling', eleM: 270 },
+  { id: 'anchor-beilstein', lat: 49.0405, lon: 9.3140, name: 'Bottwartal · Beilstein Vineyards', terrain: 'rolling', eleM: 260 },
+  { id: 'anchor-kirchberg-murr', lat: 48.9420, lon: 9.3385, name: 'Murrtal · Kirchberg Country Road', terrain: 'rolling', eleM: 290 },
+  { id: 'anchor-rietenau', lat: 48.9785, lon: 9.3860, name: 'Rietenau · Großaspach Countryside', terrain: 'rolling', eleM: 315 },
+  { id: 'anchor-rosswag-enz', lat: 48.9380, lon: 8.9185, name: 'Enztal · Roßwag Vineyard Loop', terrain: 'rolling', eleM: 235 },
   { id: 'anchor-solitudeallee', lat: 48.8475, lon: 9.1670, name: 'Solitudeallee Cycleway', terrain: 'rolling', eleM: 295 },
   { id: 'anchor-poppenweiler', lat: 48.9065, lon: 9.2610, name: 'Poppenweiler Neckar Slope', terrain: 'rolling', eleM: 280 },
   { id: 'anchor-markgroeningen', lat: 48.9045, lon: 9.0805, name: 'Glemstal-Radweg · Markgröningen', terrain: 'rolling', eleM: 255 },
@@ -69,29 +128,31 @@ const REGIONAL_CYCLING_ANCHORS: RegionalAnchor[] = [
   // Flat valley floors & level Strohgäu / Neckar / Enz / Rems plains
   { id: 'anchor-moeglingen', lat: 48.8880, lon: 9.1450, name: 'Strohgäu Plain · Möglingen', terrain: 'flat', eleM: 295 },
   { id: 'anchor-muenchingen', lat: 48.8550, lon: 9.0910, name: 'Strohgäu · Münchingen Flat', terrain: 'flat', eleM: 300 },
+  { id: 'anchor-hochdorf-enz', lat: 48.8935, lon: 9.0010, name: 'Strohgäu · Hochdorf an der Enz', terrain: 'flat', eleM: 298 },
   { id: 'anchor-tamm', lat: 48.9200, lon: 9.1220, name: 'Tamm · Bietigheim Plain', terrain: 'flat', eleM: 270 },
   { id: 'anchor-nippenburg', lat: 48.8750, lon: 9.0550, name: 'Schwieberdingen · Nippenburg', terrain: 'flat', eleM: 275 },
   { id: 'anchor-ditzingen', lat: 48.8265, lon: 9.0675, name: 'Glemstal · Ditzingen', terrain: 'flat', eleM: 300 },
   { id: 'anchor-aldingen', lat: 48.8712, lon: 9.2555, name: 'Neckartal-Radweg · Remseck-Aldingen', terrain: 'flat', eleM: 205 },
   { id: 'anchor-zugwiesen', lat: 48.8878, lon: 9.2665, name: 'Neckarbiotop Zugwiesen', terrain: 'flat', eleM: 205 },
-  { id: 'anchor-hoheneck', lat: 48.9125, lon: 9.2115, name: 'Ludwigsburg-Hoheneck Neckar', terrain: 'flat', eleM: 200 },
-  { id: 'anchor-freiberg', lat: 48.9345, lon: 9.1930, name: 'Freiberg am Neckar', terrain: 'flat', eleM: 210 },
+  { id: 'anchor-hoheneck', lat: 48.9125, lon: 9.2115, name: 'Ludwigsburg-Hoheneck Neckar', terrain: 'flat', eleM: 200, urban: true },
+  { id: 'anchor-freiberg', lat: 48.9345, lon: 9.1930, name: 'Freiberg am Neckar', terrain: 'flat', eleM: 210, urban: true },
   { id: 'anchor-marbach', lat: 48.9425, lon: 9.2485, name: 'Marbach–Benningen Neckar Bridge', terrain: 'flat', eleM: 200 },
-  { id: 'anchor-bietigheim', lat: 48.9590, lon: 9.1350, name: 'Bietigheim-Bissingen Enz-Neckar', terrain: 'flat', eleM: 188 },
+  { id: 'anchor-mundelsheim', lat: 48.9990, lon: 9.2055, name: 'Mundelsheim Neckar Vineyards', terrain: 'flat', eleM: 185 },
+  { id: 'anchor-bietigheim', lat: 48.9590, lon: 9.1350, name: 'Bietigheim-Bissingen Enz-Neckar', terrain: 'flat', eleM: 188, urban: true },
   { id: 'anchor-besigheim', lat: 48.9990, lon: 9.1460, name: 'Besigheim Neckar-Enz', terrain: 'flat', eleM: 178 },
   { id: 'anchor-kirchheim-n', lat: 49.0420, lon: 9.1520, name: 'Kirchheim am Neckar', terrain: 'flat', eleM: 172 },
   { id: 'anchor-lauffen', lat: 49.0760, lon: 9.1520, name: 'Lauffen am Neckar', terrain: 'flat', eleM: 166 },
-  { id: 'anchor-heilbronn', lat: 49.1400, lon: 9.2110, name: 'Heilbronn Neckarufer', terrain: 'flat', eleM: 158 },
+  { id: 'anchor-heilbronn', lat: 49.1400, lon: 9.2110, name: 'Heilbronn Neckarufer', terrain: 'flat', eleM: 158, urban: true },
   { id: 'anchor-neckarrems', lat: 48.8675, lon: 9.2775, name: 'Remstal-Radweg · Neckarrems', terrain: 'flat', eleM: 210 },
-  { id: 'anchor-waiblingen', lat: 48.8330, lon: 9.3175, name: 'Waiblingen Talaue · Rems', terrain: 'flat', eleM: 225 },
+  { id: 'anchor-waiblingen', lat: 48.8330, lon: 9.3175, name: 'Waiblingen Talaue · Rems', terrain: 'flat', eleM: 225, urban: true },
   { id: 'anchor-endersbach', lat: 48.8180, lon: 9.3660, name: 'Weinstadt-Endersbach Rems', terrain: 'flat', eleM: 232 },
   { id: 'anchor-winterbach', lat: 48.8035, lon: 9.4750, name: 'Winterbach Remstal-Radweg', terrain: 'flat', eleM: 245 },
-  { id: 'anchor-schorndorf', lat: 48.8050, lon: 9.5270, name: 'Schorndorf Remstal', terrain: 'flat', eleM: 253 },
+  { id: 'anchor-schorndorf', lat: 48.8050, lon: 9.5270, name: 'Schorndorf Remstal', terrain: 'flat', eleM: 253, urban: true },
   { id: 'anchor-vaihingen-enz', lat: 48.9325, lon: 8.9585, name: 'Vaihingen an der Enz', terrain: 'flat', eleM: 205 },
   { id: 'anchor-muehlacker', lat: 48.9475, lon: 8.8390, name: 'Mühlacker Enztal-Radweg', terrain: 'flat', eleM: 225 },
   { id: 'anchor-muehlhausen', lat: 48.8415, lon: 9.2285, name: 'Neckartal-Radweg · Mühlhausen', terrain: 'flat', eleM: 215 },
-  { id: 'anchor-cannstatt', lat: 48.8055, lon: 9.2135, name: 'Bad Cannstatt Neckarweg', terrain: 'flat', eleM: 220 },
-  { id: 'anchor-esslingen', lat: 48.7395, lon: 9.3065, name: 'Esslingen am Neckar', terrain: 'flat', eleM: 235 },
+  { id: 'anchor-cannstatt', lat: 48.8055, lon: 9.2135, name: 'Bad Cannstatt Neckarweg', terrain: 'flat', eleM: 220, urban: true },
+  { id: 'anchor-esslingen', lat: 48.7395, lon: 9.3065, name: 'Esslingen am Neckar', terrain: 'flat', eleM: 235, urban: true },
   { id: 'anchor-plochingen', lat: 48.7110, lon: 9.4165, name: 'Plochingen Neckar-Fils', terrain: 'flat', eleM: 248 },
 ];
 
@@ -197,6 +258,86 @@ export function buildBrouterTerrainParams(
     return '&profile:uphillcost=450&profile:uphillcutoff=0.5&profile:downhillcost=180';
   }
   return '&profile:uphillcost=0&profile:downhillcost=0';
+}
+
+/**
+ * Builds BRouter soft-nogo query parameter (`&nogos=lon,lat,radius,weight|...`)
+ * around nearby city/town centers so routes bypass urban cores, commuter streets,
+ * and traffic lights while still allowing clean exits if start/end sits inside a city.
+ */
+export function buildUrbanSoftNogos(waypoints: Waypoint[], avoidCities = false): string {
+  if (!avoidCities || waypoints.length < 2) return '';
+
+  let minLat = Infinity;
+  let maxLat = -Infinity;
+  let minLon = Infinity;
+  let maxLon = -Infinity;
+  for (const wp of waypoints) {
+    if (wp.lat < minLat) minLat = wp.lat;
+    if (wp.lat > maxLat) maxLat = wp.lat;
+    if (wp.lon < minLon) minLon = wp.lon;
+    if (wp.lon > maxLon) maxLon = wp.lon;
+  }
+
+  const centerLat = (minLat + maxLat) / 2;
+  const centerLon = (minLon + maxLon) / 2;
+  const spanKm = Math.max(12, haversineKm(minLat, minLon, maxLat, maxLon) * 0.85 + 10);
+
+  const protectedUserStops = waypoints.slice(1, -1).filter(
+    (wp) => wp.id.startsWith('wp-custom-') || wp.id.startsWith('wp-stop-')
+  );
+  const endpoints = [waypoints[0], waypoints[waypoints.length - 1]];
+
+  const relevant = URBAN_AVOID_ZONES.map((z) => ({
+    zone: z,
+    distKm: haversineKm(centerLat, centerLon, z.lat, z.lon),
+  }))
+    .filter(({ zone, distKm }) => {
+      if (distKm > spanKm + zone.radiusM / 1000) return false;
+      // Never fight a user's explicit custom stop inside a town
+      const nearUserStop = protectedUserStops.some(
+        (wp) => haversineKm(wp.lat, wp.lon, zone.lat, zone.lon) < zone.radiusM / 1000 + 0.5
+      );
+      return !nearUserStop;
+    })
+    .sort((a, b) => a.distKm - b.distKm)
+    .slice(0, 6);
+
+  if (relevant.length === 0) return '';
+
+  const parts = relevant.map(({ zone }) => {
+    const endpointInside = endpoints.some(
+      (ep) => haversineKm(ep.lat, ep.lon, zone.lat, zone.lon) < zone.radiusM / 1000
+    );
+    // Soften weight if start/end itself lies inside the town so BRouter exits cleanly without awkward loops
+    const weight = endpointInside ? Math.min(10, zone.weight) : zone.weight;
+    const radius = endpointInside ? Math.round(zone.radiusM * 0.75) : zone.radiusM;
+    return `${zone.lon.toFixed(4)},${zone.lat.toFixed(4)},${radius},${weight}`;
+  });
+
+  return `&nogos=${parts.join('|')}`;
+}
+
+function pushVertexOutOfUrbanZones(
+  lat: number,
+  lon: number,
+  avoidCities: boolean
+): { lat: number; lon: number } {
+  if (!avoidCities) return { lat, lon };
+
+  let curLat = lat;
+  let curLon = lon;
+  for (const zone of URBAN_AVOID_ZONES) {
+    const radiusKm = zone.radiusM / 1000;
+    const d = haversineKm(zone.lat, zone.lon, curLat, curLon);
+    if (d < radiusKm + 0.6) {
+      const awayBrng = d > 0.05 ? bearingDeg(zone.lat, zone.lon, curLat, curLon) : 45;
+      const pushed = destinationPoint(zone.lat, zone.lon, awayBrng, radiusKm + 1.4);
+      curLat = pushed.lat;
+      curLon = pushed.lon;
+    }
+  }
+  return { lat: curLat, lon: curLon };
 }
 
 function parseSurfaces(
@@ -415,17 +556,28 @@ export async function routeFromWaypoints(
   poisNearby: POI[] = [],
   routeName = 'WWayfinder Ride',
   elevationPref: ElevationPreference = 'rolling',
-  profileOverride?: string
+  profileOverride?: string,
+  avoidCities = false
 ): Promise<GeneratedRoute> {
   if (waypoints.length < 2) {
     throw new Error('At least 2 waypoints are required.');
   }
   const profile = profileOverride || selectBrouterProfile(bikeType, isDampOrCold);
   const terrainParams = buildBrouterTerrainParams(bikeType, elevationPref, profile);
+  const nogoParams = buildUrbanSoftNogos(waypoints, avoidCities);
   const lonlats = waypoints.map((w) => `${w.lon.toFixed(6)},${w.lat.toFixed(6)}`).join('|');
-  const url = `https://brouter.de/brouter?lonlats=${lonlats}&profile=${profile}${terrainParams}&alternativeidx=0&format=geojson`;
+  const url = `https://brouter.de/brouter?lonlats=${lonlats}&profile=${profile}${terrainParams}${nogoParams}&alternativeidx=0&format=geojson`;
 
-  const res = await fetch(url);
+  let res = await fetch(url);
+  if (!res.ok && (res.status === 400 || res.status === 429 || res.status === 503)) {
+    const firstErr = await res.text().catch(() => '');
+    if (firstErr.toLowerCase().includes('watchdog') || res.status === 429 || res.status === 503) {
+      await new Promise((resolve) => setTimeout(resolve, 450));
+      res = await fetch(url);
+    } else {
+      throw new Error(`Routing failed (${res.status}): ${firstErr || 'Check waypoint placement'}`);
+    }
+  }
   if (!res.ok) {
     const errText = await res.text().catch(() => '');
     throw new Error(`Routing failed (${res.status}): ${errText || 'Check waypoint placement'}`);
@@ -442,6 +594,7 @@ export async function routeFromWaypoints(
     props.messages || [],
     rawMetrics.cumDistKm
   );
+  const civilization = analyzeRouteCivilization(props.messages || []);
 
   const trimmedResult = trimResidualBacktracks(
     rawCoords,
@@ -459,7 +612,7 @@ export async function routeFromWaypoints(
   const distKm = Math.round((trimmedResult.trimmed ? finalTrackKm : rawDistKm) * 10) / 10;
   const ascentM = Math.round(Number(props['filtered ascend']) || 0);
   const estMinutes = Math.round((Number(props['total-time']) || 0) / 60);
-  const quality = evaluateRouteQuality(surfaces, bikeType);
+  const quality = evaluateRouteQuality(surfaces, bikeType, civilization);
 
   const gpx = buildGpx(coords, routeName);
   const tcx = buildTcx(coords, cumDistKm, routeName);
@@ -559,9 +712,10 @@ async function selectTerrainBearings(
   weather: WeatherData | null,
   radiusKm: number
 ): Promise<{ bearings: { theta: number; clockwise: boolean }[]; startEle: number | null }> {
+  const avoidCities = Boolean(config.avoidCities);
   if (config.elevationPref === 'rolling') {
     const primary = chooseLoopBearing(config, weather);
-    if (config.bikeType === 'gravel' || config.bikeType === 'mtb') {
+    if (config.bikeType === 'gravel' || config.bikeType === 'mtb' || avoidCities) {
       return {
         bearings: [
           primary,
@@ -619,7 +773,11 @@ async function selectTerrainBearings(
       if (config.elevationPref === 'hilly') {
         const relief = maxEle - minEle + Math.max(0, maxEle - startEle!) * 1.5 + climbSum * 0.8;
         const centerPenalty =
-          nearStuttgartSuburbs && angularDiff(b, bearingToStuttgart) < 12 ? 30 : 0;
+          nearStuttgartSuburbs && angularDiff(b, bearingToStuttgart) < (avoidCities ? 36 : 12)
+            ? avoidCities
+              ? 180
+              : 30
+            : 0;
         return { bearing: b, score: relief - centerPenalty };
       }
 
@@ -683,7 +841,8 @@ function pickBestAnchorOrPoi(
   usedIds: Set<string>,
   radKm: number,
   elevationPref: ElevationPreference,
-  bikeType: BikeType = 'race'
+  bikeType: BikeType = 'race',
+  avoidCities = false
 ): { id: string; lat: number; lon: number; label: string; isPoi: boolean } | null {
   const isOffroadBike = bikeType === 'gravel' || bikeType === 'mtb';
   const maxAnchorDist =
@@ -691,7 +850,7 @@ function pickBestAnchorOrPoi(
       ? Math.min(7.5, radKm * 1.15)
       : elevationPref === 'flat'
         ? Math.min(6.0, radKm * 0.85)
-        : isOffroadBike
+        : isOffroadBike || avoidCities
           ? Math.min(5.0, radKm * 0.8)
           : Math.min(2.2, radKm * 0.52);
 
@@ -703,6 +862,8 @@ function pickBestAnchorOrPoi(
 
   for (const anchor of REGIONAL_CYCLING_ANCHORS) {
     if (usedIds.has(anchor.id)) continue;
+    // Skip city-center anchors when "Avoid Cities" is enabled
+    if (avoidCities && anchor.urban) continue;
     // Road bikes strictly skip forest/gravel off-road anchors
     if (!isOffroadBike && anchor.surface === 'offroad') continue;
     if (elevationPref === 'flat' && anchor.terrain !== 'flat') continue;
@@ -961,7 +1122,8 @@ async function routeWithQualityFallback(
   isDampOrCold: boolean,
   poisNearby: POI[],
   routeName: string,
-  elevationPref: ElevationPreference
+  elevationPref: ElevationPreference,
+  avoidCities = false
 ): Promise<GeneratedRoute> {
   const primary = await routeFromWaypoints(
     waypoints,
@@ -969,7 +1131,9 @@ async function routeWithQualityFallback(
     isDampOrCold,
     poisNearby,
     routeName,
-    elevationPref
+    elevationPref,
+    undefined,
+    avoidCities
   );
 
   if (primary.quality?.passed) {
@@ -989,7 +1153,8 @@ async function routeWithQualityFallback(
       poisNearby,
       routeName,
       elevationPref,
-      fallbackProfile
+      fallbackProfile,
+      avoidCities
     );
     const primaryPassed = Boolean(primary.quality?.passed);
     const fallbackPassed = Boolean(fallback.quality?.passed);
@@ -1006,6 +1171,7 @@ export async function generateSmartRoute(
   weather: WeatherData | null,
   pois: POI[]
 ): Promise<GeneratedRoute> {
+  const avoidCities = Boolean(config.avoidCities);
   const isDampOrCold =
     config.weatherMode === 'cold_damp' ||
     config.weatherMode === 'rainy' ||
@@ -1022,7 +1188,8 @@ export async function generateSmartRoute(
       isDampOrCold,
       pois,
       `${config.start.label} → ${config.end.label}`,
-      config.elevationPref
+      config.elevationPref,
+      avoidCities
     );
   }
 
@@ -1072,7 +1239,10 @@ export async function generateSmartRoute(
       rawVertices = angles.map((angle) => destinationPoint(center.lat, center.lon, angle, rad));
     }
 
-    const viaWps: Waypoint[] = rawVertices.map((vertex, idx) => {
+    // Push raw vertices out of dense city centers into scenic countryside when avoidCities is ON
+    const cleanVertices = rawVertices.map((v) => pushVertexOutOfUrbanZones(v.lat, v.lon, avoidCities));
+
+    const viaWps: Waypoint[] = cleanVertices.map((vertex, idx) => {
       if (config.includePois) {
         const picked = pickBestAnchorOrPoi(
           config.start.lat,
@@ -1083,7 +1253,8 @@ export async function generateSmartRoute(
           usedIds,
           rad,
           config.elevationPref,
-          config.bikeType
+          config.bikeType,
+          avoidCities
         );
         if (picked) {
           usedIds.add(picked.id.replace('wp-poi-', ''));
@@ -1129,7 +1300,9 @@ export async function generateSmartRoute(
           isDampOrCold,
           pois,
           routeName,
-          config.elevationPref
+          config.elevationPref,
+          undefined,
+          avoidCities
         )
       )
     );
@@ -1153,18 +1326,33 @@ export async function generateSmartRoute(
 
       const aQual = a.route.quality?.score ?? 75;
       const bQual = b.route.quality?.score ?? 75;
+      const aScenic = a.route.quality?.civilization?.scenicScore ?? 75;
+      const bScenic = b.route.quality?.civilization?.scenicScore ?? 75;
 
       if (config.elevationPref === 'rolling') {
+        if (avoidCities) {
+          const aCombined = aQual * 0.55 + aScenic * 0.45;
+          const bCombined = bQual * 0.55 + bScenic * 0.45;
+          return bCombined - aCombined;
+        }
         return bQual - aQual;
       }
 
-      // If quality differs sharply (> 15 pts), prefer the cleaner surface route
+      // If surface quality differs sharply (> 15 pts), prefer the cleaner surface route
       if (Math.abs(aQual - bQual) > 15) {
         return bQual - aQual;
       }
 
       const aGain = a.route.ascentM / Math.max(a.route.distKm, 1);
       const bGain = b.route.ascentM / Math.max(b.route.distKm, 1);
+      if (avoidCities) {
+        // Balance strong elevation preference with avoiding heavy urban/traffic-light corridors
+        const aScore =
+          (config.elevationPref === 'hilly' ? aGain * 3.0 : -aGain * 4.5) + aScenic * 0.35;
+        const bScore =
+          (config.elevationPref === 'hilly' ? bGain * 3.0 : -bGain * 4.5) + bScenic * 0.35;
+        return bScore - aScore;
+      }
       return config.elevationPref === 'hilly' ? bGain - aGain : aGain - bGain;
     });
 
@@ -1179,7 +1367,9 @@ export async function generateSmartRoute(
       isDampOrCold,
       pois,
       routeName,
-      config.elevationPref
+      config.elevationPref,
+      undefined,
+      avoidCities
     );
   }
 
@@ -1196,7 +1386,9 @@ export async function generateSmartRoute(
       isDampOrCold,
       pois,
       routeName,
-      config.elevationPref
+      config.elevationPref,
+      undefined,
+      avoidCities
     );
     snap = snapWaypointsOutOfSpurs(waypoints, route.coords, route.cumDistKm);
   }
@@ -1209,7 +1401,9 @@ export async function generateSmartRoute(
       isDampOrCold,
       pois,
       routeName,
-      config.elevationPref
+      config.elevationPref,
+      undefined,
+      avoidCities
     );
     const snap2 = snapWaypointsOutOfSpurs(waypoints, route.coords, route.cumDistKm);
     if (snap2.changed) {
@@ -1220,7 +1414,9 @@ export async function generateSmartRoute(
         isDampOrCold,
         pois,
         routeName,
-        config.elevationPref
+        config.elevationPref,
+        undefined,
+        avoidCities
       );
     }
   }
@@ -1238,7 +1434,8 @@ export async function generateSmartRoute(
           pois,
           routeName,
           config.elevationPref,
-          fallbackProfile
+          fallbackProfile,
+          avoidCities
         );
         const fbPass = Boolean(fallbackRoute.quality?.passed);
         if (fbPass || (fallbackRoute.quality?.score ?? 0) > (route.quality?.score ?? 0)) {

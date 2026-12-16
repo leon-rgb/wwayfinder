@@ -79,6 +79,7 @@ export interface RouteRequestConfig {
   weatherMode: WeatherMode;
   includePois: boolean;
   windAware: boolean;
+  avoidCities?: boolean;
 }
 
 export interface RoutePhoto {

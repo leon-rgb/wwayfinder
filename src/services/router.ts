@@ -549,6 +549,77 @@ export function trimResidualBacktracks(
   };
 }
 
+let brouterQueueTail: Promise<unknown> = Promise.resolve();
+
+function enqueueBrouterTask<T>(task: () => Promise<T>): Promise<T> {
+  const run = brouterQueueTail.then(task, task);
+  brouterQueueTail = run.then(
+    () => undefined,
+    () => undefined
+  );
+  return run;
+}
+
+function getRetryDelayMs(attempt: number): number {
+  // Keep unit tests instantaneous while giving brouter.de real breathing room in production
+  if (import.meta.env?.MODE === 'test') return 5;
+  const baseDelays = [650, 1400, 2600];
+  const base = baseDelays[Math.min(attempt, baseDelays.length - 1)];
+  return base + Math.round(Math.random() * 250);
+}
+
+function isRetryableBrouterError(status: number, errText: string): boolean {
+  if (status === 429 || status === 502 || status === 503 || status === 504) return true;
+  if (status === 400) {
+    const lower = errText.toLowerCase();
+    return lower.includes('watchdog') || lower.includes('timeout') || lower.includes('overload');
+  }
+  return false;
+}
+
+async function fetchBrouterWithRetry(
+  primaryUrl: string,
+  fallbackNoNogoUrl?: string
+): Promise<any> {
+  const maxAttempts = 4;
+  let lastStatus = 0;
+  let lastErrText = '';
+
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    const useFallback = attempt === maxAttempts - 1 && Boolean(fallbackNoNogoUrl);
+    const targetUrl = useFallback ? fallbackNoNogoUrl! : primaryUrl;
+
+    try {
+      const res = await fetch(targetUrl);
+      if (res.ok) {
+        return await res.json();
+      }
+      lastStatus = res.status;
+      lastErrText = (await res.text().catch(() => '')).trim();
+      if (!isRetryableBrouterError(res.status, lastErrText) || attempt === maxAttempts - 1) {
+        break;
+      }
+    } catch (err: any) {
+      lastStatus = 0;
+      lastErrText = String(err?.message || 'Network error');
+      if (attempt === maxAttempts - 1) {
+        break;
+      }
+    }
+
+    await new Promise((resolve) => setTimeout(resolve, getRetryDelayMs(attempt)));
+  }
+
+  if (lastErrText.toLowerCase().includes('watchdog') || lastStatus === 429 || lastStatus === 503) {
+    throw new Error(
+      'Routing server is temporarily busy (BRouter load limit). Please tap Generate again in a few seconds.'
+    );
+  }
+  throw new Error(
+    `Routing failed (${lastStatus || 'network'}): ${lastErrText || 'Check waypoint placement'}`
+  );
+}
+
 export async function routeFromWaypoints(
   waypoints: Waypoint[],
   bikeType: BikeType,
@@ -567,22 +638,11 @@ export async function routeFromWaypoints(
   const nogoParams = buildUrbanSoftNogos(waypoints, avoidCities);
   const lonlats = waypoints.map((w) => `${w.lon.toFixed(6)},${w.lat.toFixed(6)}`).join('|');
   const url = `https://brouter.de/brouter?lonlats=${lonlats}&profile=${profile}${terrainParams}${nogoParams}&alternativeidx=0&format=geojson`;
+  const noNogoUrl = nogoParams
+    ? `https://brouter.de/brouter?lonlats=${lonlats}&profile=${profile}${terrainParams}&alternativeidx=0&format=geojson`
+    : undefined;
 
-  let res = await fetch(url);
-  if (!res.ok && (res.status === 400 || res.status === 429 || res.status === 503)) {
-    const firstErr = await res.text().catch(() => '');
-    if (firstErr.toLowerCase().includes('watchdog') || res.status === 429 || res.status === 503) {
-      await new Promise((resolve) => setTimeout(resolve, 450));
-      res = await fetch(url);
-    } else {
-      throw new Error(`Routing failed (${res.status}): ${firstErr || 'Check waypoint placement'}`);
-    }
-  }
-  if (!res.ok) {
-    const errText = await res.text().catch(() => '');
-    throw new Error(`Routing failed (${res.status}): ${errText || 'Check waypoint placement'}`);
-  }
-  const data = await res.json();
+  const data = await enqueueBrouterTask(() => fetchBrouterWithRetry(url, noNogoUrl));
   const feature = data.features?.[0];
   if (!feature) throw new Error('No route found between selected waypoints.');
 
@@ -1292,10 +1352,15 @@ export async function generateSmartRoute(
     const candidateWps = await Promise.all(
       bearings.map((b) => buildLoopWaypoints(b.theta, b.clockwise, radiusKm))
     );
-    const settled = await Promise.allSettled(
-      candidateWps.map((wps) =>
-        routeFromWaypoints(
-          wps,
+
+    const successes: { idx: number; route: GeneratedRoute; wps: Waypoint[] }[] = [];
+    let firstError: unknown = null;
+
+    // Route candidates sequentially to avoid triggering brouter.de's per-IP thread-priority-watchdog
+    for (let idx = 0; idx < candidateWps.length; idx++) {
+      try {
+        const candidateRoute = await routeFromWaypoints(
+          candidateWps[idx],
           config.bikeType,
           isDampOrCold,
           pois,
@@ -1303,20 +1368,15 @@ export async function generateSmartRoute(
           config.elevationPref,
           undefined,
           avoidCities
-        )
-      )
-    );
-
-    const successes: { idx: number; route: GeneratedRoute; wps: Waypoint[] }[] = [];
-    settled.forEach((res, idx) => {
-      if (res.status === 'fulfilled') {
-        successes.push({ idx, route: res.value, wps: candidateWps[idx] });
+        );
+        successes.push({ idx, route: candidateRoute, wps: candidateWps[idx] });
+      } catch (err) {
+        if (firstError === null) firstError = err;
       }
-    });
+    }
 
     if (successes.length === 0) {
-      const firstErr = settled.find((s) => s.status === 'rejected');
-      throw firstErr?.status === 'rejected' ? firstErr.reason : new Error('Routing failed.');
+      throw firstError instanceof Error ? firstError : new Error('Routing failed.');
     }
 
     successes.sort((a, b) => {

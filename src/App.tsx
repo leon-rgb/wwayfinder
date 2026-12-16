@@ -1018,7 +1018,7 @@ export default function App() {
           <div className="min-w-0">
             <h1 className="text-sm sm:text-base font-bold tracking-tight leading-none flex items-center gap-1.5 sm:gap-2">
               <span className="truncate">WWayfinder</span>
-              <span className="text-[10px] sm:text-[11px] font-semibold px-1.5 sm:px-2 py-0.5 rounded bg-yellow-400/15 text-yellow-300 border border-yellow-400/30 shrink-0">
+              <span className="hidden sm:inline-block text-[11px] font-semibold px-2 py-0.5 rounded bg-yellow-400/15 text-yellow-300 border border-yellow-400/30 shrink-0">
                 TourDeWW
               </span>
             </h1>
@@ -1059,13 +1059,13 @@ export default function App() {
           </div>
         )}
 
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
           <button
             type="button"
             onClick={() => setShowSettings(true)}
             title="App & default routing settings"
             aria-label="Open app settings"
-            className="flex items-center gap-1.5 px-2.5 py-1.5 sm:px-3 sm:py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-xs sm:text-sm font-medium transition shrink-0"
+            className="flex items-center gap-1.5 px-2 py-1.5 sm:px-3 sm:py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-xs sm:text-sm font-medium transition shrink-0"
           >
             <Settings className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0" />
             <span className="hidden xl:inline">Settings</span>
@@ -1074,7 +1074,7 @@ export default function App() {
             type="button"
             onClick={() => setShowImportShared(true)}
             title="Open a shared WWayfinder route link or code"
-            className="flex items-center gap-1.5 px-2.5 py-1.5 sm:px-3 sm:py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-sky-300 border border-slate-700 text-xs sm:text-sm font-medium transition shrink-0"
+            className="flex items-center gap-1.5 px-2 py-1.5 sm:px-3 sm:py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-sky-300 border border-slate-700 text-xs sm:text-sm font-medium transition shrink-0"
           >
             <Link2 className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0" />
             <span className="hidden sm:inline">Open Shared</span>
@@ -1088,7 +1088,7 @@ export default function App() {
                 ? `Undo: ${undoStack[undoStack.length - 1].actionLabel} (Ctrl+Z)`
                 : 'Nothing to undo'
             }
-            className="flex items-center gap-1.5 px-2.5 py-1.5 sm:px-3 sm:py-2 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-35 disabled:pointer-events-none text-amber-200 border border-slate-700 text-xs sm:text-sm font-medium transition shrink-0"
+            className="flex items-center gap-1.5 px-2 py-1.5 sm:px-3 sm:py-2 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-35 disabled:pointer-events-none text-amber-200 border border-slate-700 text-xs sm:text-sm font-medium transition shrink-0"
           >
             <Undo2 className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0" />
             <span className="hidden sm:inline">Undo</span>
@@ -1096,10 +1096,12 @@ export default function App() {
           <button
             disabled={!route}
             onClick={() => setShowExport(true)}
-            className="flex items-center gap-1.5 sm:gap-2 px-3 py-1.5 sm:px-4 sm:py-2 rounded-xl bg-sky-500 hover:bg-sky-400 disabled:opacity-40 disabled:pointer-events-none text-slate-950 font-bold text-xs sm:text-sm whitespace-nowrap shrink-0 shadow-lg shadow-sky-500/20 transition"
+            className="flex items-center gap-1.5 sm:gap-2 px-2.5 py-1.5 sm:px-4 sm:py-2 rounded-xl bg-sky-500 hover:bg-sky-400 disabled:opacity-40 disabled:pointer-events-none text-slate-950 font-bold text-xs sm:text-sm whitespace-nowrap shrink-0 shadow-lg shadow-sky-500/20 transition"
           >
             <Download className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0" />
-            <span>Share / Export</span>
+            <span>
+              <span className="hidden sm:inline">Share / </span>Export
+            </span>
           </button>
         </div>
       </header>

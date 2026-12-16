@@ -539,4 +539,81 @@ describe('routeFromWaypoints and generateSmartRoute', () => {
     expect(route.quality?.civilization?.trafficSignals).toBe(0);
     expect(route.quality?.civilization?.scenicScore).toBeGreaterThanOrEqual(90);
   });
+
+  it('retries automatically on thread-priority-watchdog and falls back to nogo-free URL on final attempt', async () => {
+    let attempt = 0;
+    const fetchMock = vi.fn().mockImplementation((url: string) => {
+      attempt++;
+      // Fail first 3 attempts with exact brouter.de watchdog error, succeed on 4th (nogo-free fallback)
+      if (attempt < 4) {
+        return Promise.resolve(
+          new Response('operation killed by thread-priority-watchdog after 0 seconds', {
+            status: 400,
+          })
+        );
+      }
+      expect(url).not.toContain('&nogos=');
+      return Promise.resolve(makeMockBrouterResponse(35000, 0));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const wps: Waypoint[] = [
+      { id: 'wp-start', lat: 48.8612, lon: 9.1855, label: 'Kornwestheim' },
+      { id: 'wp-end', lat: 48.9425, lon: 9.2485, label: 'Marbach' },
+    ];
+    const route = await routeFromWaypoints(wps, 'race', false, [], 'Test', 'rolling', undefined, true);
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+    expect(String(fetchMock.mock.calls[0][0])).toContain('&nogos=');
+    expect(String(fetchMock.mock.calls[3][0])).not.toContain('&nogos=');
+    expect(route.distKm).toBe(35);
+  });
+
+  it('serializes concurrent routeFromWaypoints calls so brouter.de never sees overlapping requests', async () => {
+    let inFlight = 0;
+    let maxInFlight = 0;
+
+    const fetchMock = vi.fn().mockImplementation(async () => {
+      inFlight++;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      await new Promise((r) => setTimeout(r, 15));
+      inFlight--;
+      return makeMockBrouterResponse(20000, 0);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const wps: Waypoint[] = [
+      { id: 'wp-start', lat: 48.8612, lon: 9.1855, label: 'Kornwestheim' },
+      { id: 'wp-end', lat: 48.9425, lon: 9.2485, label: 'Marbach' },
+    ];
+
+    const results = await Promise.all([
+      routeFromWaypoints(wps, 'race', false),
+      routeFromWaypoints(wps, 'race', false),
+      routeFromWaypoints(wps, 'race', false),
+    ]);
+
+    expect(results).toHaveLength(3);
+    expect(maxInFlight).toBe(1);
+  });
+
+  it('returns a clear user-friendly error when brouter.de stays overloaded across all retries', async () => {
+    const fetchMock = vi.fn().mockImplementation(() =>
+      Promise.resolve(
+        new Response('operation killed by thread-priority-watchdog after 0 seconds', {
+          status: 400,
+        })
+      )
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const wps: Waypoint[] = [
+      { id: 'wp-start', lat: 48.8612, lon: 9.1855, label: 'Kornwestheim' },
+      { id: 'wp-end', lat: 48.9425, lon: 9.2485, label: 'Marbach' },
+    ];
+
+    await expect(routeFromWaypoints(wps, 'race', false)).rejects.toThrow(
+      /temporarily busy \(BRouter load limit\)/i
+    );
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+  });
 });

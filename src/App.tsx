@@ -29,10 +29,13 @@ import {
   RotateCcw,
   Route as RouteIcon,
   Search,
+  Settings,
   ShoppingCart,
+  SlidersHorizontal,
   Sparkles,
   Sun,
   Trash2,
+  Trees,
   Undo2,
   Wind,
   X,
@@ -66,6 +69,12 @@ import {
   saveRouteToHistory,
   type RouteHistoryEntry,
 } from './services/history';
+import {
+  loadAppSettings,
+  resetAppSettings,
+  saveAppSettings,
+  type AppSettings,
+} from './services/settings';
 import { generateSmartRoute, routeFromWaypoints } from './services/router';
 import { generateRouteName } from './utils/routeName';
 import {
@@ -89,6 +98,7 @@ import { AddWaypointSearch } from './components/AddWaypointSearch';
 import { ElevationProfile, type SurfaceFilter } from './components/ElevationProfile';
 import { ExportModal } from './components/ExportModal';
 import { ImportSharedRouteModal } from './components/ImportSharedRouteModal';
+import { SettingsModal } from './components/SettingsModal';
 
 const FALLBACK_CENTER: GeoPoint = {
   lat: 51.1657,
@@ -136,8 +146,14 @@ async function getCurrentCoords(
 }
 
 export default function App() {
-  // Form state
-  const [mode, setMode] = useState<RouteMode>('roundtrip');
+  // Persisted app & default routing settings
+  const [appSettings, setAppSettings] = useState<AppSettings>(() => loadAppSettings());
+  const [showSettings, setShowSettings] = useState(false);
+  const [showAdvancedRouting, setShowAdvancedRouting] = useState(false);
+  const [defaultsNotice, setDefaultsNotice] = useState<string | null>(null);
+
+  // Form state (initialized from user's saved default routing settings)
+  const [mode, setMode] = useState<RouteMode>(() => appSettings.defaultMode);
   const [startQuery, setStartQuery] = useState('');
   const [startPoint, setStartPoint] = useState<GeoPoint>(FALLBACK_CENTER);
   const [hasStart, setHasStart] = useState(false);
@@ -147,12 +163,15 @@ export default function App() {
   const [endPoint, setEndPoint] = useState<GeoPoint | undefined>(undefined);
   const [endResults, setEndResults] = useState<GeoPoint[]>([]);
 
-  const [targetDistKm, setTargetDistKm] = useState(35);
-  const [elevationPref, setElevationPref] = useState<ElevationPreference>('rolling');
-  const [bikeType, setBikeType] = useState<BikeType>('race');
-  const [weatherMode, setWeatherMode] = useState<WeatherMode>('auto');
-  const [includePois, setIncludePois] = useState(true);
-  const [windAware, setWindAware] = useState(true);
+  const [targetDistKm, setTargetDistKm] = useState(() => appSettings.defaultTargetDistKm);
+  const [elevationPref, setElevationPref] = useState<ElevationPreference>(
+    () => appSettings.defaultElevationPref
+  );
+  const [bikeType, setBikeType] = useState<BikeType>(() => appSettings.defaultBikeType);
+  const [weatherMode, setWeatherMode] = useState<WeatherMode>(() => appSettings.defaultWeatherMode);
+  const [includePois, setIncludePois] = useState(() => appSettings.defaultIncludePois);
+  const [windAware, setWindAware] = useState(() => appSettings.defaultWindAware);
+  const [avoidCities, setAvoidCities] = useState(() => appSettings.defaultAvoidCities);
 
   // Live data & route state
   const [weather, setWeather] = useState<WeatherData | null>(null);
@@ -210,8 +229,60 @@ export default function App() {
   const [showPhotos, setShowPhotos] = useState(true);
   const [activePhotoIndex, setActivePhotoIndex] = useState<number | null>(null);
 
-  const routePhotos = route && photoState.key === route.coords ? photoState.items : [];
-  const photosLoading = Boolean(route && photoState.key === route.coords && photoState.loading);
+  const routePhotos =
+    appSettings.photosEnabled && route && photoState.key === route.coords ? photoState.items : [];
+  const photosLoading = Boolean(
+    appSettings.photosEnabled && route && photoState.key === route.coords && photoState.loading
+  );
+
+  const handleUpdateSettings = (next: AppSettings) => {
+    const saved = saveAppSettings(next);
+    setAppSettings(saved);
+    if (!saved.photosEnabled) {
+      setActivePhotoIndex(null);
+    }
+  };
+
+  const applyDefaultsToPlanner = (source: AppSettings) => {
+    setMode(source.defaultMode);
+    setTargetDistKm(source.defaultTargetDistKm);
+    setBikeType(source.defaultBikeType);
+    setElevationPref(source.defaultElevationPref);
+    setWeatherMode(source.defaultWeatherMode);
+    setIncludePois(source.defaultIncludePois);
+    setWindAware(source.defaultWindAware);
+    setAvoidCities(source.defaultAvoidCities);
+  };
+
+  const handleApplyDefaultsFromModal = (source: AppSettings) => {
+    applyDefaultsToPlanner(source);
+    setShowSettings(false);
+    setDefaultsNotice('Applied default routing settings.');
+    window.setTimeout(() => setDefaultsNotice(null), 2500);
+  };
+
+  const handleResetFactoryDefaults = () => {
+    const fresh = resetAppSettings();
+    setAppSettings(fresh);
+    applyDefaultsToPlanner(fresh);
+  };
+
+  const handleSaveCurrentAsDefaults = () => {
+    const saved = saveAppSettings({
+      ...appSettings,
+      defaultMode: mode,
+      defaultTargetDistKm: targetDistKm,
+      defaultBikeType: bikeType,
+      defaultElevationPref: elevationPref,
+      defaultWeatherMode: weatherMode,
+      defaultIncludePois: includePois,
+      defaultWindAware: windAware,
+      defaultAvoidCities: avoidCities,
+    });
+    setAppSettings(saved);
+    setDefaultsNotice('Saved current selections as defaults.');
+    window.setTimeout(() => setDefaultsNotice(null), 2500);
+  };
 
   useEffect(() => {
     return () => {
@@ -225,7 +296,7 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (!route) return;
+    if (!route || !appSettings.photosEnabled) return;
     const coordsKey = route.coords;
     const controller = new AbortController();
     Promise.resolve()
@@ -255,7 +326,7 @@ export default function App() {
     return () => {
       controller.abort();
     };
-  }, [route]);
+  }, [route, appSettings.photosEnabled]);
 
   // Auto-detect user's GPS location on first load
   useEffect(() => {
@@ -399,6 +470,7 @@ export default function App() {
           weatherMode,
           includePois,
           windAware,
+          avoidCities,
         },
         weather,
         nearby
@@ -451,7 +523,9 @@ export default function App() {
           isDampOrCold,
           pois,
           routeName || 'WWayfinder Ride',
-          elevationPref
+          elevationPref,
+          undefined,
+          avoidCities
         );
         if (seq === recalcSeqRef.current) {
           const nextName =
@@ -493,6 +567,7 @@ export default function App() {
       activeHistoryId,
       mode,
       elevationPref,
+      avoidCities,
       isCustomRouteName,
       routeName,
       computeAutoRouteName,
@@ -987,6 +1062,16 @@ export default function App() {
         <div className="flex items-center gap-2 shrink-0">
           <button
             type="button"
+            onClick={() => setShowSettings(true)}
+            title="App & default routing settings"
+            aria-label="Open app settings"
+            className="flex items-center gap-1.5 px-2.5 py-1.5 sm:px-3 sm:py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-xs sm:text-sm font-medium transition shrink-0"
+          >
+            <Settings className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0" />
+            <span className="hidden xl:inline">Settings</span>
+          </button>
+          <button
+            type="button"
             onClick={() => setShowImportShared(true)}
             title="Open a shared WWayfinder route link or code"
             className="flex items-center gap-1.5 px-2.5 py-1.5 sm:px-3 sm:py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-sky-300 border border-slate-700 text-xs sm:text-sm font-medium transition shrink-0"
@@ -1276,85 +1361,177 @@ export default function App() {
                 </div>
               </div>
 
-              {/* Weather Condition & Live Card */}
-              <div className="space-y-2">
-                <label className="text-xs font-medium text-slate-300">Weather & Road Conditions</label>
-                <div className="grid grid-cols-5 gap-1">
-                  {(
-                    [
-                      { id: 'auto', label: 'Auto', icon: Sparkles },
-                      { id: 'sunny_dry', label: 'Dry', icon: Sun },
-                      { id: 'cold_damp', label: 'Damp', icon: CloudSun },
-                      { id: 'windy', label: 'Wind', icon: Wind },
-                      { id: 'rainy', label: 'Rain', icon: CloudRain },
-                    ] as { id: WeatherMode; label: string; icon: any }[]
-                  ).map((w) => {
-                    const Icon = w.icon;
-                    return (
-                      <button
-                        key={w.id}
-                        onClick={() => setWeatherMode(w.id)}
-                        className={`py-1.5 px-1 rounded-lg text-[11px] border flex flex-col items-center gap-0.5 transition ${
-                          weatherMode === w.id
-                            ? 'bg-sky-500/15 border-sky-400 text-sky-300 font-semibold'
-                            : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-slate-200'
-                        }`}
-                      >
-                        <Icon className="w-3.5 h-3.5" />
-                        <span>{w.label}</span>
-                      </button>
-                    );
-                  })}
-                </div>
-
-                {weather && (
-                  <div className="bg-slate-950/80 border border-slate-800 rounded-xl p-2.5 text-xs space-y-1">
-                    <div className="font-medium text-slate-200">{weather.summary}</div>
-                    <div className="text-[11px] text-slate-400 leading-relaxed">{weather.advice}</div>
+              {/* Avoid Cities & Traffic Lights Toggle */}
+              <label className="flex items-start justify-between gap-2 bg-slate-950/70 border border-slate-800 rounded-xl px-3 py-2 cursor-pointer">
+                <div className="space-y-0.5">
+                  <span className="text-xs text-slate-200 flex items-center gap-1.5 font-medium">
+                    <Trees className="w-3.5 h-3.5 text-emerald-400" />
+                    Avoid Cities &amp; Traffic Lights
+                  </span>
+                  <div className="text-[11px] text-slate-400 leading-snug">
+                    {avoidCities
+                      ? 'Routes around urban centers onto scenic countryside & cycling roads'
+                      : 'Off — direct routing including city & commuter roads'}
                   </div>
-                )}
-              </div>
-
-              {/* POI Toggle */}
-              <label className="flex items-center justify-between bg-slate-950/70 border border-slate-800 rounded-xl px-3 py-2 cursor-pointer">
-                <span className="text-xs text-slate-300 flex items-center gap-1.5">
-                  <Compass className="w-3.5 h-3.5 text-purple-400" />
-                  Route via Popular POIs & Highlights
-                </span>
+                </div>
                 <input
                   type="checkbox"
-                  checked={includePois}
-                  onChange={(e) => setIncludePois(e.target.checked)}
-                  className="accent-sky-500 w-4 h-4"
+                  checked={avoidCities}
+                  onChange={(e) => setAvoidCities(e.target.checked)}
+                  className="accent-sky-500 w-4 h-4 mt-0.5 shrink-0"
                 />
               </label>
 
-              {/* Optional Wind-Aware Routing Toggle */}
-              {mode === 'roundtrip' && (
-                <label className="flex items-start justify-between gap-2 bg-slate-950/70 border border-slate-800 rounded-xl px-3 py-2 cursor-pointer">
-                  <div className="space-y-0.5">
-                    <span className="text-xs text-slate-300 flex items-center gap-1.5 font-medium">
-                      <Wind className="w-3.5 h-3.5 text-sky-400" />
-                      Optimize for Wind (Headwind Out)
-                    </span>
-                    <div className="text-[11px] text-slate-400 leading-snug">
-                      {weather && windAware && (weather.windKmh >= 12 || weatherMode === 'windy')
-                        ? `Headwind out (${weather.windDirLabel}, ${weather.windKmh} km/h) → Tailwind home (${weather.tailwindDirLabel})`
-                        : weather && windAware
-                          ? `Active when wind ≥ 12 km/h (currently ${weather.windKmh} km/h ${weather.windDirLabel})`
-                          : windAware
-                            ? 'Starts into headwind for a tailwind return when breezy'
-                            : 'Off — loop direction ignores wind'}
+              {/* Collapsible Advanced Settings */}
+              <div className="rounded-xl border border-slate-800 bg-slate-950/60 overflow-hidden">
+                <button
+                  type="button"
+                  onClick={() => setShowAdvancedRouting((v) => !v)}
+                  aria-expanded={showAdvancedRouting}
+                  className="w-full px-3 py-2.5 flex items-center justify-between gap-2 text-left hover:bg-slate-900/70 transition"
+                >
+                  <div className="min-w-0">
+                    <div className="text-xs font-medium text-slate-200 flex items-center gap-1.5">
+                      <SlidersHorizontal className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+                      <span>Advanced Settings</span>
+                    </div>
+                    <div className="text-[11px] text-slate-400 truncate mt-0.5">
+                      Weather: {weatherMode.replace('_', ' ')}
+                      {includePois ? ' · POIs' : ''}
+                      {mode === 'roundtrip' && windAware ? ' · Wind' : ''}
+                      {weather ? ` · ${Math.round(weather.tempC)}°C` : ''}
                     </div>
                   </div>
-                  <input
-                    type="checkbox"
-                    checked={windAware}
-                    onChange={(e) => setWindAware(e.target.checked)}
-                    className="accent-sky-500 w-4 h-4 mt-0.5 shrink-0"
-                  />
-                </label>
-              )}
+                  {showAdvancedRouting ? (
+                    <ChevronUp className="w-4 h-4 text-slate-400 shrink-0" />
+                  ) : (
+                    <ChevronDown className="w-4 h-4 text-slate-400 shrink-0" />
+                  )}
+                </button>
+
+                {showAdvancedRouting && (
+                  <div className="px-3 pb-3 pt-2 border-t border-slate-800/90 space-y-3">
+                    {/* Weather Condition & Live Card */}
+                    <div className="space-y-2">
+                      <label className="text-xs font-medium text-slate-300">
+                        Weather &amp; Road Conditions
+                      </label>
+                      <div className="grid grid-cols-5 gap-1">
+                        {(
+                          [
+                            { id: 'auto', label: 'Auto', icon: Sparkles },
+                            { id: 'sunny_dry', label: 'Dry', icon: Sun },
+                            { id: 'cold_damp', label: 'Damp', icon: CloudSun },
+                            { id: 'windy', label: 'Wind', icon: Wind },
+                            { id: 'rainy', label: 'Rain', icon: CloudRain },
+                          ] as { id: WeatherMode; label: string; icon: any }[]
+                        ).map((w) => {
+                          const Icon = w.icon;
+                          return (
+                            <button
+                              key={w.id}
+                              type="button"
+                              onClick={() => setWeatherMode(w.id)}
+                              className={`py-1.5 px-1 rounded-lg text-[11px] border flex flex-col items-center gap-0.5 transition ${
+                                weatherMode === w.id
+                                  ? 'bg-sky-500/15 border-sky-400 text-sky-300 font-semibold'
+                                  : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-slate-200'
+                              }`}
+                            >
+                              <Icon className="w-3.5 h-3.5" />
+                              <span>{w.label}</span>
+                            </button>
+                          );
+                        })}
+                      </div>
+
+                      {weather && (
+                        <div className="bg-slate-900/80 border border-slate-800 rounded-xl p-2.5 text-xs space-y-1">
+                          <div className="font-medium text-slate-200">{weather.summary}</div>
+                          <div className="text-[11px] text-slate-400 leading-relaxed">
+                            {weather.advice}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+
+                    {/* POI Toggle */}
+                    <label className="flex items-center justify-between bg-slate-900/70 border border-slate-800 rounded-xl px-3 py-2 cursor-pointer">
+                      <span className="text-xs text-slate-300 flex items-center gap-1.5">
+                        <Compass className="w-3.5 h-3.5 text-purple-400" />
+                        Route via Popular POIs &amp; Highlights
+                      </span>
+                      <input
+                        type="checkbox"
+                        checked={includePois}
+                        onChange={(e) => setIncludePois(e.target.checked)}
+                        className="accent-sky-500 w-4 h-4"
+                      />
+                    </label>
+
+                    {/* Optional Wind-Aware Routing Toggle */}
+                    {mode === 'roundtrip' && (
+                      <label className="flex items-start justify-between gap-2 bg-slate-900/70 border border-slate-800 rounded-xl px-3 py-2 cursor-pointer">
+                        <div className="space-y-0.5">
+                          <span className="text-xs text-slate-300 flex items-center gap-1.5 font-medium">
+                            <Wind className="w-3.5 h-3.5 text-sky-400" />
+                            Optimize for Wind (Headwind Out)
+                          </span>
+                          <div className="text-[11px] text-slate-400 leading-snug">
+                            {weather && windAware && (weather.windKmh >= 12 || weatherMode === 'windy')
+                              ? `Headwind out (${weather.windDirLabel}, ${weather.windKmh} km/h) → Tailwind home (${weather.tailwindDirLabel})`
+                              : weather && windAware
+                                ? `Active when wind ≥ 12 km/h (currently ${weather.windKmh} km/h ${weather.windDirLabel})`
+                                : windAware
+                                  ? 'Starts into headwind for a tailwind return when breezy'
+                                  : 'Off — loop direction ignores wind'}
+                          </div>
+                        </div>
+                        <input
+                          type="checkbox"
+                          checked={windAware}
+                          onChange={(e) => setWindAware(e.target.checked)}
+                          className="accent-sky-500 w-4 h-4 mt-0.5 shrink-0"
+                        />
+                      </label>
+                    )}
+
+                    {/* Defaults bar */}
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-slate-800/80 text-[11px]">
+                      <button
+                        type="button"
+                        onClick={handleSaveCurrentAsDefaults}
+                        className="text-sky-400 hover:text-sky-300 font-medium"
+                      >
+                        Save as Defaults
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          applyDefaultsToPlanner(appSettings);
+                          setDefaultsNotice('Reset to your saved defaults.');
+                          window.setTimeout(() => setDefaultsNotice(null), 2200);
+                        }}
+                        className="text-slate-400 hover:text-slate-200 flex items-center gap-1"
+                      >
+                        <RotateCcw className="w-3 h-3" />
+                        <span>Reset to Defaults</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setShowSettings(true)}
+                        className="text-slate-400 hover:text-sky-300 flex items-center gap-1"
+                      >
+                        <Settings className="w-3 h-3" />
+                        <span>All Settings</span>
+                      </button>
+                    </div>
+                    {defaultsNotice && (
+                      <p className="text-[11px] text-emerald-300">{defaultsNotice}</p>
+                    )}
+                  </div>
+                )}
+              </div>
 
               {/* Generate Button */}
               <button
@@ -1755,7 +1932,7 @@ export default function App() {
               }
               pois={pois}
               photos={routePhotos}
-              showPhotos={showPhotos}
+              showPhotos={showPhotos && appSettings.photosEnabled}
               onSelectPhoto={(photo) => {
                 const idx = routePhotos.findIndex((p) => p.id === photo.id);
                 if (idx >= 0) setActivePhotoIndex(idx);
@@ -1867,25 +2044,27 @@ export default function App() {
                   )}
                   <span>+ Bakery / Café</span>
                 </button>
-                <button
-                  onClick={() => {
-                    if (routePhotos.length > 0) setActivePhotoIndex(0);
-                  }}
-                  disabled={routePhotos.length === 0 && !photosLoading}
-                  className="pointer-events-auto flex items-center gap-1.5 px-2.5 py-1.5 sm:px-3 sm:py-2 rounded-xl text-xs sm:text-sm font-medium bg-slate-900/90 hover:bg-slate-800 text-yellow-300 border border-slate-700 shadow-lg disabled:opacity-45"
-                  title="View photos along route"
-                >
-                  {photosLoading ? (
-                    <Loader2 className="w-3.5 h-3.5 sm:w-4 sm:h-4 animate-spin" />
-                  ) : (
-                    <Camera className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
-                  )}
-                  <span>
-                    {photosLoading
-                      ? 'Photos...'
-                      : `Photos (${routePhotos.length})`}
-                  </span>
-                </button>
+                {appSettings.photosEnabled && (
+                  <button
+                    onClick={() => {
+                      if (routePhotos.length > 0) setActivePhotoIndex(0);
+                    }}
+                    disabled={routePhotos.length === 0 && !photosLoading}
+                    className="pointer-events-auto flex items-center gap-1.5 px-2.5 py-1.5 sm:px-3 sm:py-2 rounded-xl text-xs sm:text-sm font-medium bg-slate-900/90 hover:bg-slate-800 text-yellow-300 border border-slate-700 shadow-lg disabled:opacity-45"
+                    title="View photos along route"
+                  >
+                    {photosLoading ? (
+                      <Loader2 className="w-3.5 h-3.5 sm:w-4 sm:h-4 animate-spin" />
+                    ) : (
+                      <Camera className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
+                    )}
+                    <span>
+                      {photosLoading
+                        ? 'Photos...'
+                        : `Photos (${routePhotos.length})`}
+                    </span>
+                  </button>
+                )}
               </div>
             )}
           </div>
@@ -2210,6 +2389,16 @@ export default function App() {
         <ImportSharedRouteModal
           onImport={handleLoadSharedRoute}
           onClose={() => setShowImportShared(false)}
+        />
+      )}
+
+      {showSettings && (
+        <SettingsModal
+          settings={appSettings}
+          onUpdateSettings={handleUpdateSettings}
+          onApplyDefaultsToPlanner={handleApplyDefaultsFromModal}
+          onResetFactoryDefaults={handleResetFactoryDefaults}
+          onClose={() => setShowSettings(false)}
         />
       )}
     </div>

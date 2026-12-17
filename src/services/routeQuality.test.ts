@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   analyzeRouteCivilization,
+  analyzeRouteSmoothness,
   classifySurfaceTag,
   computeSurfaceMetrics,
   evaluateRouteQuality,
@@ -196,5 +197,41 @@ describe('evaluateRouteQuality — strict 4-category criteria', () => {
     expect(urban.trafficSignals).toBe(3);
     expect(urban.scenicScore).toBeLessThan(40);
     expect(scenic.scenicScore).toBeGreaterThan(urban.scenicScore + 50);
+  });
+
+  it('scores a straight flowing corridor far smoother than a zig-zag track with frequent turns', () => {
+    // 5 km straight line north (~0.045 deg lat in 50 steps of ~100 m)
+    const straightCoords: [number, number, number][] = [];
+    const straightCum: number[] = [];
+    for (let i = 0; i <= 50; i++) {
+      straightCoords.push([9.18, 48.86 + i * 0.0009, 250]);
+      straightCum.push(i * 0.1);
+    }
+
+    // 5 km zig-zag alternating E/N every ~200 m (90-degree turns)
+    const zigCoords: [number, number, number][] = [];
+    const zigCum: number[] = [];
+    let lat = 48.86;
+    let lon = 9.18;
+    for (let i = 0; i <= 25; i++) {
+      zigCoords.push([lon, lat, 250]);
+      zigCum.push(i * 0.2);
+      if (i % 2 === 0) lon += 0.0027;
+      else lat += 0.0018;
+    }
+
+    const smoothRes = analyzeRouteSmoothness(straightCoords, straightCum, [
+      ['Distance', 'TurnCost'],
+      ['5000', '40'],
+    ])!;
+    const zigRes = analyzeRouteSmoothness(zigCoords, zigCum, [
+      ['Distance', 'TurnCost'],
+      ['5000', '2200'],
+    ])!;
+
+    expect(smoothRes.sharpTurns).toBe(0);
+    expect(smoothRes.smoothnessScore).toBeGreaterThanOrEqual(95);
+    expect(zigRes.sharpTurns).toBeGreaterThanOrEqual(15);
+    expect(zigRes.smoothnessScore).toBeLessThan(55);
   });
 });

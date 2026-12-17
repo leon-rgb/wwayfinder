@@ -11,6 +11,7 @@ import type {
 } from '../types';
 import {
   analyzeRouteCivilization,
+  analyzeRouteSmoothness,
   classifySurfaceTag,
   evaluateRouteQuality,
 } from './routeQuality';
@@ -321,7 +322,10 @@ export function buildUrbanSoftNogos(waypoints: Waypoint[], avoidCities = false):
 function pushVertexOutOfUrbanZones(
   lat: number,
   lon: number,
-  avoidCities: boolean
+  avoidCities: boolean,
+  startLat?: number,
+  startLon?: number,
+  maxStartDistKm?: number
 ): { lat: number; lon: number } {
   if (!avoidCities) return { lat, lon };
 
@@ -330,11 +334,31 @@ function pushVertexOutOfUrbanZones(
   for (const zone of URBAN_AVOID_ZONES) {
     const radiusKm = zone.radiusM / 1000;
     const d = haversineKm(zone.lat, zone.lon, curLat, curLon);
-    if (d < radiusKm + 0.6) {
+    if (d < radiusKm + 0.5) {
       const awayBrng = d > 0.05 ? bearingDeg(zone.lat, zone.lon, curLat, curLon) : 45;
-      const pushed = destinationPoint(zone.lat, zone.lon, awayBrng, radiusKm + 1.4);
-      curLat = pushed.lat;
-      curLon = pushed.lon;
+      const targetClearance = radiusKm + 1.1;
+      const candidate = destinationPoint(zone.lat, zone.lon, awayBrng, targetClearance);
+
+      if (
+        startLat !== undefined &&
+        startLon !== undefined &&
+        maxStartDistKm !== undefined &&
+        haversineKm(startLat, startLon, candidate.lat, candidate.lon) > maxStartDistKm
+      ) {
+        // Outward push would overshoot target route distance — try tangential bypass around the city
+        const leftCand = destinationPoint(zone.lat, zone.lon, (awayBrng + 75) % 360, targetClearance);
+        const rightCand = destinationPoint(zone.lat, zone.lon, (awayBrng + 285) % 360, targetClearance);
+        const leftDist = haversineKm(startLat, startLon, leftCand.lat, leftCand.lon);
+        const rightDist = haversineKm(startLat, startLon, rightCand.lat, rightCand.lon);
+        const bestTangential = leftDist <= rightDist ? leftCand : rightCand;
+        if (Math.min(leftDist, rightDist) <= maxStartDistKm * 1.05) {
+          curLat = bestTangential.lat;
+          curLon = bestTangential.lon;
+        }
+      } else {
+        curLat = candidate.lat;
+        curLon = candidate.lon;
+      }
     }
   }
   return { lat: curLat, lon: curLon };
@@ -570,8 +594,11 @@ function getRetryDelayMs(attempt: number): number {
 
 function isRetryableBrouterError(status: number, errText: string): boolean {
   if (status === 429 || status === 502 || status === 503 || status === 504) return true;
+  const lower = errText.toLowerCase();
+  if (status === 403 && (lower.includes('retry') || lower.includes('limit') || lower.includes('busy'))) {
+    return true;
+  }
   if (status === 400) {
-    const lower = errText.toLowerCase();
     return lower.includes('watchdog') || lower.includes('timeout') || lower.includes('overload');
   }
   return false;
@@ -610,7 +637,12 @@ async function fetchBrouterWithRetry(
     await new Promise((resolve) => setTimeout(resolve, getRetryDelayMs(attempt)));
   }
 
-  if (lastErrText.toLowerCase().includes('watchdog') || lastStatus === 429 || lastStatus === 503) {
+  if (
+    lastErrText.toLowerCase().includes('watchdog') ||
+    lastErrText.toLowerCase().includes('retry later') ||
+    lastStatus === 429 ||
+    lastStatus === 503
+  ) {
     throw new Error(
       'Routing server is temporarily busy (BRouter load limit). Please tap Generate again in a few seconds.'
     );
@@ -672,7 +704,8 @@ export async function routeFromWaypoints(
   const distKm = Math.round((trimmedResult.trimmed ? finalTrackKm : rawDistKm) * 10) / 10;
   const ascentM = Math.round(Number(props['filtered ascend']) || 0);
   const estMinutes = Math.round((Number(props['total-time']) || 0) / 60);
-  const quality = evaluateRouteQuality(surfaces, bikeType, civilization);
+  const smoothness = analyzeRouteSmoothness(coords, cumDistKm, props.messages || []);
+  const quality = evaluateRouteQuality(surfaces, bikeType, civilization, smoothness);
 
   const gpx = buildGpx(coords, routeName);
   const tcx = buildTcx(coords, cumDistKm, routeName);
@@ -779,8 +812,7 @@ async function selectTerrainBearings(
       return {
         bearings: [
           primary,
-          { theta: (primary.theta + 110) % 360, clockwise: !primary.clockwise },
-          { theta: (primary.theta + 230) % 360, clockwise: primary.clockwise },
+          { theta: (primary.theta + 135) % 360, clockwise: !primary.clockwise },
         ],
         startEle: null,
       };
@@ -867,11 +899,7 @@ async function selectTerrainBearings(
   ).slice(0, 4);
 
   const firstIdx = loopVariationCounter % Math.min(2, pool.length);
-  const candidateIndices = [
-    firstIdx,
-    (firstIdx + 1) % pool.length,
-    (firstIdx + 2) % pool.length,
-  ];
+  const candidateIndices = [firstIdx, (firstIdx + 1) % pool.length];
   const uniqueIndices = Array.from(new Set(candidateIndices));
   const baseCw = loopVariationCounter % 2 === 0;
   loopVariationCounter++;
@@ -902,20 +930,33 @@ function pickBestAnchorOrPoi(
   radKm: number,
   elevationPref: ElevationPreference,
   bikeType: BikeType = 'race',
-  avoidCities = false
+  avoidCities = false,
+  targetDistKm = 35,
+  loopCenter?: { lat: number; lon: number }
 ): { id: string; lat: number; lon: number; label: string; isPoi: boolean } | null {
   const isOffroadBike = bikeType === 'gravel' || bikeType === 'mtb';
-  const maxAnchorDist =
+  // Strictly bound anchor snap distance to targetDistKm so short loops (e.g. 30 km) never inflate to 55-60 km
+  const distBoundSnap = Math.max(1.4, targetDistKm * 0.095);
+  const rawMaxAnchorDist =
     elevationPref === 'hilly'
-      ? Math.min(7.5, radKm * 1.15)
+      ? Math.min(5.5, radKm * 0.72)
       : elevationPref === 'flat'
-        ? Math.min(6.0, radKm * 0.85)
+        ? Math.min(4.8, radKm * 0.65)
         : isOffroadBike || avoidCities
-          ? Math.min(5.0, radKm * 0.8)
-          : Math.min(2.2, radKm * 0.52);
+          ? Math.min(3.8, radKm * 0.6)
+          : Math.min(2.2, radKm * 0.5);
+  const maxAnchorDist = Math.min(rawMaxAnchorDist, distBoundSnap);
 
-  const maxStartDist =
-    elevationPref === 'flat' || elevationPref === 'hilly' ? radKm * 3.4 : radKm * 2.85;
+  // Max straight-line reach from start for a loop of targetDistKm (~37% allows smooth road factor without overshoot)
+  const maxStartDist = Math.min(
+    targetDistKm * (elevationPref === 'flat' ? 0.39 : 0.36),
+    radKm * (elevationPref === 'flat' || elevationPref === 'hilly' ? 2.65 : 2.45)
+  );
+  const minStartDist = Math.min(2.2, Math.max(1.2, targetDistKm * 0.05));
+
+  const vertexSectorBrng = loopCenter
+    ? bearingDeg(loopCenter.lat, loopCenter.lon, vertexLat, vertexLon)
+    : null;
 
   let bestAnchor: RegionalAnchor | null = null;
   let bestAnchorScore = Infinity;
@@ -932,19 +973,30 @@ function pickBestAnchorOrPoi(
 
     const distFromStart = haversineKm(startLat, startLon, anchor.lat, anchor.lon);
     const distFromVertex = haversineKm(vertexLat, vertexLon, anchor.lat, anchor.lon);
-    if (distFromStart <= 2.0 || distFromStart > maxStartDist || distFromVertex > maxAnchorDist)
+    if (
+      distFromStart <= minStartDist ||
+      distFromStart > maxStartDist ||
+      distFromVertex > maxAnchorDist
+    ) {
       continue;
+    }
+
+    // Prevent an anchor from snapping backward/across the loop or onto the opposite leg of a river corridor
+    if (loopCenter && vertexSectorBrng !== null) {
+      const anchorSectorBrng = bearingDeg(loopCenter.lat, loopCenter.lon, anchor.lat, anchor.lon);
+      if (angularDiff(vertexSectorBrng, anchorSectorBrng) > 40) continue;
+    }
 
     let score = distFromVertex;
     if (isOffroadBike && anchor.surface === 'offroad') {
-      score -= 2.4;
+      score -= 1.6;
     }
     if (elevationPref === 'hilly') {
-      const terrainBonus = anchor.terrain === 'hilly' ? -1.4 : 0;
-      const climbBonus = -Math.max(0, anchor.eleM - 300) * 0.014;
+      const terrainBonus = anchor.terrain === 'hilly' ? -0.9 : 0;
+      const climbBonus = -Math.max(0, anchor.eleM - 300) * 0.008;
       score += terrainBonus + climbBonus;
     } else if (elevationPref === 'flat') {
-      score += Math.max(0, anchor.eleM - 240) * 0.015;
+      score += Math.max(0, anchor.eleM - 240) * 0.012;
     }
 
     if (score < bestAnchorScore) {
@@ -963,7 +1015,7 @@ function pickBestAnchorOrPoi(
     };
   }
 
-  const maxPoiDist = Math.min(1.8, radKm * 0.42);
+  const maxPoiDist = Math.min(1.6, radKm * 0.38, distBoundSnap * 0.75);
   let bestPoi: POI | null = null;
   let bestScore = Infinity;
 
@@ -977,7 +1029,12 @@ function pickBestAnchorOrPoi(
     }
     const distFromStart = haversineKm(startLat, startLon, poi.lat, poi.lon);
     const distFromVertex = haversineKm(vertexLat, vertexLon, poi.lat, poi.lon);
-    if (distFromStart <= 2.0 || distFromVertex > maxPoiDist) continue;
+    if (distFromStart <= minStartDist || distFromStart > maxStartDist || distFromVertex > maxPoiDist)
+      continue;
+    if (loopCenter && vertexSectorBrng !== null) {
+      const poiSectorBrng = bearingDeg(loopCenter.lat, loopCenter.lon, poi.lat, poi.lon);
+      if (angularDiff(vertexSectorBrng, poiSectorBrng) > 40) continue;
+    }
     const bonus =
       elevationPref === 'hilly' && (poi.category === 'peak' || poi.category === 'viewpoint')
         ? 0.65
@@ -1129,51 +1186,134 @@ export function snapWaypointsOutOfSpurs(
   let changed = false;
   let removedKm = 0;
   const n = coords.length;
-  if (n < 10) return { waypoints: newWps, changed: false, removedKm: 0 };
+  const totalTrackKm = cumDistKm[n - 1] || 0;
+  if (n < 12 || newWps.length < 3 || totalTrackKm < 2.0) {
+    return { waypoints: newWps, changed: false, removedKm: 0 };
+  }
+
+  // Locate each waypoint monotonically along the track so duplicate/parallel legs never collide
+  const wpTrackIdx: number[] = new Array(newWps.length).fill(0);
+  wpTrackIdx[0] = 0;
+  wpTrackIdx[newWps.length - 1] = n - 1;
+  let searchFrom = 1;
+  for (let idx = 1; idx < newWps.length - 1; idx++) {
+    const wp = newWps[idx];
+    const searchTo = Math.max(searchFrom, n - 2 - (newWps.length - 2 - idx));
+    let bestK = searchFrom;
+    let bestDist = Infinity;
+    for (let k = searchFrom; k <= searchTo; k++) {
+      const d = haversineKm(wp.lat, wp.lon, coords[k][1], coords[k][0]);
+      if (d < bestDist) {
+        bestDist = d;
+        bestK = k;
+      }
+    }
+    wpTrackIdx[idx] = bestK;
+    searchFrom = Math.min(n - 2, bestK + 1);
+  }
+
+  const maxSpurSpanKm = Math.min(2.6, Math.max(0.5, totalTrackKm * 0.14));
+  const maxBulgeSpanKm = Math.min(3.2, Math.max(0.8, totalTrackKm * 0.16));
+  const removeIndices = new Set<number>();
 
   for (let idx = 1; idx < newWps.length - 1; idx++) {
     const wp = newWps[idx];
-    let p = 0;
-    let minWpDist = Infinity;
-    for (let k = 0; k < n; k++) {
-      const d = haversineKm(wp.lat, wp.lon, coords[k][1], coords[k][0]);
-      if (d < minWpDist) {
-        minWpDist = d;
-        p = k;
-      }
-    }
+    const p = wpTrackIdx[idx];
+    const prevBound = Math.min(p - 1, Math.max(wpTrackIdx[idx - 1] + 2, p - 140));
+    const nextBound = Math.max(p + 1, Math.min(wpTrackIdx[idx + 1] - 2, p + 140));
+    if (prevBound >= p || nextBound <= p) continue;
 
-    let bestNeck: { i: number; j: number; d: number; span: number } | null = null;
-    const iStart = Math.max(0, p - 240);
-    const jEnd = Math.min(n - 1, p + 240);
+    const isProtected = wp.id.startsWith('wp-custom-') || wp.id.startsWith('wp-stop-');
+    let bestNeck: { i: number; j: number; d: number; span: number; isBulge: boolean } | null = null;
 
-    for (let i = iStart; i < p; i++) {
-      if (cumDistKm[p] - cumDistKm[i] > 6.5) continue;
-      for (let j = p + 1; j <= jEnd; j++) {
+    for (let i = prevBound; i < p; i++) {
+      if (cumDistKm[p] - cumDistKm[i] > 1.8) continue;
+      for (let j = p + 1; j <= nextBound; j++) {
         const span = cumDistKm[j] - cumDistKm[i];
-        if (span < 0.08 || span > 11.0) continue;
+        if (span < 0.08 || span > maxBulgeSpanKm) continue;
         const d = haversineKm(coords[i][1], coords[i][0], coords[j][1], coords[j][0]);
-        if ((d < 0.032 && span > 0.08) || (d < 0.075 && span > Math.max(0.22, d * 10.0))) {
+
+        // Check whether the track continues in roughly the same direction before i and after j
+        const iPre = Math.max(0, i - 3);
+        const jPost = Math.min(n - 1, j + 3);
+        const inBrng =
+          i > iPre
+            ? bearingDeg(coords[iPre][1], coords[iPre][0], coords[i][1], coords[i][0])
+            : null;
+        const outBrng =
+          jPost > j
+            ? bearingDeg(coords[j][1], coords[j][0], coords[jPost][1], coords[jPost][0])
+            : null;
+        const headingChange =
+          inBrng !== null && outBrng !== null ? angularDiff(inBrng, outBrng) : 0;
+        const isTurnaroundApex = headingChange > 135;
+
+        // 1. Tight dead-end spur (out-and-back along a side street, not a valley turnaround apex)
+        const isDeadEndSpur =
+          !isTurnaroundApex &&
+          span <= maxSpurSpanKm &&
+          ((d < 0.032 && span > 0.08) || (d < 0.075 && span > Math.max(0.22, d * 10.0)));
+
+        // 2. River-bridge / parallel-bank zig-zag bulge: track continues forward (< 75 deg) after detouring sideways
+        const isBridgeOrZigZagBulge =
+          !isProtected &&
+          !wp.isPoi &&
+          headingChange < 75 &&
+          span >= 0.35 &&
+          span <= maxBulgeSpanKm &&
+          d >= 0.06 &&
+          d < 0.85 &&
+          span / Math.max(d, 0.05) >= 2.5;
+
+        if (isDeadEndSpur || isBridgeOrZigZagBulge) {
           if (!bestNeck || span > bestNeck.span) {
-            bestNeck = { i, j, d, span };
+            bestNeck = { i, j, d, span, isBulge: !isDeadEndSpur };
           }
         }
       }
     }
 
     if (bestNeck) {
-      const pick = Math.min(n - 1, bestNeck.j + 1);
-      newWps[idx] = {
-        ...wp,
-        lat: coords[pick][1],
-        lon: coords[pick][0],
-      };
-      changed = true;
-      removedKm += Math.max(0, bestNeck.span - bestNeck.d);
+      const remainingAfterPrune = newWps.length - removeIndices.size - 1;
+      if (bestNeck.isBulge && remainingAfterPrune >= 4) {
+        // Dropping the redundant geometric pin lets BRouter stay on one continuous corridor/bank
+        removeIndices.add(idx);
+        changed = true;
+        removedKm += Math.max(0, bestNeck.span - bestNeck.d);
+        continue;
+      }
+
+      const pick = Math.min(nextBound, bestNeck.j + 1);
+      const candLat = coords[pick][1];
+      const candLon = coords[pick][0];
+
+      // Guard: never collapse a waypoint onto the start/finish or right on top of a neighbor waypoint
+      const distToStart = haversineKm(newWps[0].lat, newWps[0].lon, candLat, candLon);
+      const distToEnd = haversineKm(
+        newWps[newWps.length - 1].lat,
+        newWps[newWps.length - 1].lon,
+        candLat,
+        candLon
+      );
+      const distToPrev = haversineKm(newWps[idx - 1].lat, newWps[idx - 1].lon, candLat, candLon);
+      const distToNext = haversineKm(newWps[idx + 1].lat, newWps[idx + 1].lon, candLat, candLon);
+
+      if (distToStart >= 0.7 && distToEnd >= 0.7 && distToPrev >= 0.5 && distToNext >= 0.5) {
+        newWps[idx] = {
+          ...wp,
+          lat: candLat,
+          lon: candLon,
+        };
+        changed = true;
+        removedKm += Math.max(0, bestNeck.span - bestNeck.d);
+      }
     }
   }
 
-  return { waypoints: newWps, changed, removedKm };
+  const finalWps =
+    removeIndices.size > 0 ? newWps.filter((_, i) => !removeIndices.has(i)) : newWps;
+
+  return { waypoints: finalWps, changed, removedKm };
 }
 
 async function routeWithQualityFallback(
@@ -1256,18 +1396,23 @@ export async function generateSmartRoute(
   let radiusKm = Math.max(1.5, config.targetDistKm / (5.878 * 1.28));
   const { bearings, startEle } = await selectTerrainBearings(config, weather, radiusKm);
 
+  const maxStartReachKm = Math.max(3.5, config.targetDistKm * (config.elevationPref === 'flat' ? 0.39 : 0.36));
+
   const buildLoopWaypoints = async (
     theta: number,
     clockwise: boolean,
-    rad: number
+    rad: number,
+    allowAnchors = true
   ): Promise<Waypoint[]> => {
     const usedIds = new Set<string>();
     let rawVertices: { lat: number; lon: number }[];
+    let loopCenter: { lat: number; lon: number };
 
     if (config.elevationPref === 'flat') {
       const longReach = rad * 1.55;
       const sideOffset = Math.min(4.8, rad * 0.42);
       const sideSign = clockwise ? 1 : -1;
+      loopCenter = destinationPoint(config.start.lat, config.start.lon, theta, longReach * 0.55);
       const offsetPoint = (fwdKm: number, latKm: number) => {
         const along = destinationPoint(config.start.lat, config.start.lon, theta, fwdKm);
         if (Math.abs(latKm) < 1e-4) return along;
@@ -1282,7 +1427,7 @@ export async function generateSmartRoute(
       ];
       rawVertices = pattern.map((o) => offsetPoint(o.fwd, o.latSide));
     } else {
-      const center = destinationPoint(config.start.lat, config.start.lon, theta, rad);
+      loopCenter = destinationPoint(config.start.lat, config.start.lon, theta, rad);
       const angles = clockwise
         ? [
             (theta - 108 + 360) % 360,
@@ -1296,14 +1441,23 @@ export async function generateSmartRoute(
             (theta - 36 + 360) % 360,
             (theta - 108 + 360) % 360,
           ];
-      rawVertices = angles.map((angle) => destinationPoint(center.lat, center.lon, angle, rad));
+      rawVertices = angles.map((angle) => destinationPoint(loopCenter.lat, loopCenter.lon, angle, rad));
     }
 
-    // Push raw vertices out of dense city centers into scenic countryside when avoidCities is ON
-    const cleanVertices = rawVertices.map((v) => pushVertexOutOfUrbanZones(v.lat, v.lon, avoidCities));
+    // Push raw vertices out of dense city centers into scenic countryside without inflating route distance
+    const cleanVertices = rawVertices.map((v) =>
+      pushVertexOutOfUrbanZones(
+        v.lat,
+        v.lon,
+        avoidCities,
+        config.start.lat,
+        config.start.lon,
+        maxStartReachKm
+      )
+    );
 
     const viaWps: Waypoint[] = cleanVertices.map((vertex, idx) => {
-      if (config.includePois) {
+      if (config.includePois && allowAnchors) {
         const picked = pickBestAnchorOrPoi(
           config.start.lat,
           config.start.lon,
@@ -1314,7 +1468,9 @@ export async function generateSmartRoute(
           rad,
           config.elevationPref,
           config.bikeType,
-          avoidCities
+          avoidCities,
+          config.targetDistKm,
+          loopCenter
         );
         if (picked) {
           usedIds.add(picked.id.replace('wp-poi-', ''));
@@ -1384,18 +1540,26 @@ export async function generateSmartRoute(
       const bPass = b.route.quality?.passed ? 1 : 0;
       if (aPass !== bPass) return bPass - aPass;
 
+      // Penalize candidates that are wildly off target distance (> 30% error)
+      const aDistErr = Math.abs(a.route.distKm - config.targetDistKm) / Math.max(config.targetDistKm, 1);
+      const bDistErr = Math.abs(b.route.distKm - config.targetDistKm) / Math.max(config.targetDistKm, 1);
+      const aDistPen = Math.max(0, aDistErr - 0.25) * 45;
+      const bDistPen = Math.max(0, bDistErr - 0.25) * 45;
+
       const aQual = a.route.quality?.score ?? 75;
       const bQual = b.route.quality?.score ?? 75;
       const aScenic = a.route.quality?.civilization?.scenicScore ?? 75;
       const bScenic = b.route.quality?.civilization?.scenicScore ?? 75;
+      const aFlow = a.route.quality?.smoothness?.smoothnessScore ?? 75;
+      const bFlow = b.route.quality?.smoothness?.smoothnessScore ?? 75;
 
       if (config.elevationPref === 'rolling') {
         if (avoidCities) {
-          const aCombined = aQual * 0.55 + aScenic * 0.45;
-          const bCombined = bQual * 0.55 + bScenic * 0.45;
+          const aCombined = aQual * 0.45 + aScenic * 0.35 + aFlow * 0.20 - aDistPen;
+          const bCombined = bQual * 0.45 + bScenic * 0.35 + bFlow * 0.20 - bDistPen;
           return bCombined - aCombined;
         }
-        return bQual - aQual;
+        return (bQual + bFlow * 0.25 - bDistPen) - (aQual + aFlow * 0.25 - aDistPen);
       }
 
       // If surface quality differs sharply (> 15 pts), prefer the cleaner surface route
@@ -1406,11 +1570,17 @@ export async function generateSmartRoute(
       const aGain = a.route.ascentM / Math.max(a.route.distKm, 1);
       const bGain = b.route.ascentM / Math.max(b.route.distKm, 1);
       if (avoidCities) {
-        // Balance strong elevation preference with avoiding heavy urban/traffic-light corridors
+        // Balance strong elevation preference with avoiding urban traffic lights & excessive turns
         const aScore =
-          (config.elevationPref === 'hilly' ? aGain * 3.0 : -aGain * 4.5) + aScenic * 0.35;
+          (config.elevationPref === 'hilly' ? aGain * 3.0 : -aGain * 4.5) +
+          aScenic * 0.30 +
+          aFlow * 0.15 -
+          aDistPen;
         const bScore =
-          (config.elevationPref === 'hilly' ? bGain * 3.0 : -bGain * 4.5) + bScenic * 0.35;
+          (config.elevationPref === 'hilly' ? bGain * 3.0 : -bGain * 4.5) +
+          bScenic * 0.30 +
+          bFlow * 0.15 -
+          bDistPen;
         return bScore - aScore;
       }
       return config.elevationPref === 'hilly' ? bGain - aGain : aGain - bGain;
@@ -1433,43 +1603,43 @@ export async function generateSmartRoute(
     );
   }
 
+  // Track best valid route across distance calibration & detour cleanup so distance can never regress
+  const relDistErr = (r: GeneratedRoute) =>
+    Math.abs(r.distKm - config.targetDistKm) / Math.max(config.targetDistKm, 1);
+  let bestRoute = route;
+  let bestWaypoints = waypoints;
+
+  const updateBestIfCloser = (cand: GeneratedRoute, candWps: Waypoint[]) => {
+    if (cand.distKm < Math.max(3.0, config.targetDistKm * 0.35)) return;
+    if (relDistErr(cand) <= relDistErr(bestRoute) + 0.02) {
+      bestRoute = cand;
+      bestWaypoints = candWps;
+    }
+  };
+
   let snap = snapWaypointsOutOfSpurs(waypoints, route.coords, route.cumDistKm);
-  const estCleanKm = Math.max(2.0, route.distKm - snap.removedKm);
-  const ratio = config.targetDistKm / estCleanKm;
+  const estCleanKm = Math.max(3.0, route.distKm - snap.removedKm);
 
-  if (ratio < 0.90 || ratio > 1.10) {
-    radiusKm = Math.max(1.5, radiusKm * Math.pow(ratio, 0.9));
-    waypoints = await buildLoopWaypoints(winningBearing.theta, winningBearing.clockwise, radiusKm);
-    route = await routeFromWaypoints(
-      waypoints,
-      config.bikeType,
-      isDampOrCold,
-      pois,
-      routeName,
-      config.elevationPref,
-      undefined,
-      avoidCities
-    );
-    snap = snapWaypointsOutOfSpurs(waypoints, route.coords, route.cumDistKm);
-  }
+  // Bounded 2-pass distance convergence loop (target: within ±13% of targetDistKm)
+  for (let pass = 0; pass < 2; pass++) {
+    const curKm = pass === 0 ? estCleanKm : Math.max(3.0, route.distKm);
+    const ratio = config.targetDistKm / curKm;
+    if (ratio >= 0.87 && ratio <= 1.13) break;
 
-  if (snap.changed) {
-    waypoints = snap.waypoints;
-    route = await routeFromWaypoints(
-      waypoints,
-      config.bikeType,
-      isDampOrCold,
-      pois,
-      routeName,
-      config.elevationPref,
-      undefined,
-      avoidCities
+    const clampedScale = Math.max(0.58, Math.min(1.75, Math.pow(ratio, 0.88)));
+    radiusKm = Math.max(1.4, radiusKm * clampedScale);
+
+    // On pass 2, if fixed regional anchors kept pulling the loop off target, use clean geometry so distance converges accurately
+    const allowAnchorsOnPass = pass === 0;
+    const resizedWps = await buildLoopWaypoints(
+      winningBearing.theta,
+      winningBearing.clockwise,
+      radiusKm,
+      allowAnchorsOnPass
     );
-    const snap2 = snapWaypointsOutOfSpurs(waypoints, route.coords, route.cumDistKm);
-    if (snap2.changed) {
-      waypoints = snap2.waypoints;
-      route = await routeFromWaypoints(
-        waypoints,
+    try {
+      const resizedRoute = await routeFromWaypoints(
+        resizedWps,
         config.bikeType,
         isDampOrCold,
         pois,
@@ -1478,6 +1648,39 @@ export async function generateSmartRoute(
         undefined,
         avoidCities
       );
+      waypoints = resizedWps;
+      route = resizedRoute;
+      updateBestIfCloser(resizedRoute, resizedWps);
+      snap = snapWaypointsOutOfSpurs(waypoints, route.coords, route.cumDistKm);
+    } catch {
+      break;
+    }
+  }
+
+  // Prefer the best-distance route found so far before running final spur/bridge-detour cleanup
+  route = bestRoute;
+  waypoints = bestWaypoints;
+  snap = snapWaypointsOutOfSpurs(waypoints, route.coords, route.cumDistKm);
+
+  if (snap.changed) {
+    try {
+      const cleanedRoute = await routeFromWaypoints(
+        snap.waypoints,
+        config.bikeType,
+        isDampOrCold,
+        pois,
+        routeName,
+        config.elevationPref,
+        undefined,
+        avoidCities
+      );
+      // Only accept spur/bulge cleanup if it didn't collapse the route far below target distance
+      if (cleanedRoute.distKm >= config.targetDistKm * 0.72) {
+        waypoints = snap.waypoints;
+        route = cleanedRoute;
+      }
+    } catch {
+      // Keep pre-cleanup route on transient error
     }
   }
 

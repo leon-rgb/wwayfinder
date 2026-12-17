@@ -50,6 +50,17 @@ export interface RouteCivilizationMetrics {
   scenicScore: number;
 }
 
+export interface RouteSmoothnessMetrics {
+  /** Number of significant direction turns (>= 50 deg) along the track */
+  sharpTurns: number;
+  /** Average significant turns per 10 km */
+  turnsPer10Km: number;
+  /** Average BRouter TurnCost per km (when available in messages) */
+  turnCostPerKm: number;
+  /** 0..100 score where higher means longer flowing corridors and fewer zig-zag turns */
+  smoothnessScore: number;
+}
+
 export type RouteQualityGrade = 'A' | 'B' | 'C' | 'D';
 
 export interface RouteQualityReport {
@@ -60,6 +71,7 @@ export interface RouteQualityReport {
   violations: string[];
   metrics: RouteSurfaceMetrics;
   civilization?: RouteCivilizationMetrics;
+  smoothness?: RouteSmoothnessMetrics;
   summary: string;
 }
 
@@ -295,10 +307,86 @@ export function analyzeRouteCivilization(messages: unknown[]): RouteCivilization
   };
 }
 
+function segmentBearingDeg(lat1: number, lon1: number, lat2: number, lon2: number): number {
+  const y = Math.sin(((lon2 - lon1) * Math.PI) / 180) * Math.cos((lat2 * Math.PI) / 180);
+  const x =
+    Math.cos((lat1 * Math.PI) / 180) * Math.sin((lat2 * Math.PI) / 180) -
+    Math.sin((lat1 * Math.PI) / 180) *
+      Math.cos((lat2 * Math.PI) / 180) *
+      Math.cos(((lon2 - lon1) * Math.PI) / 180);
+  return ((Math.atan2(y, x) * 180) / Math.PI + 360) % 360;
+}
+
+export function analyzeRouteSmoothness(
+  coords: [number, number, number][],
+  cumDistKm: number[],
+  messages: unknown[] = []
+): RouteSmoothnessMetrics | undefined {
+  const totalKm = cumDistKm[cumDistKm.length - 1] || 0;
+  if (coords.length < 4 || totalKm < 0.2) return undefined;
+
+  // Sample heading vectors every ~50 m so curved roads don't trigger false turns
+  const chordKm = 0.05;
+  const bearings: { distKm: number; brng: number }[] = [];
+  let prevIdx = 0;
+  for (let i = 1; i < coords.length; i++) {
+    if (cumDistKm[i] - cumDistKm[prevIdx] >= chordKm) {
+      const brng = segmentBearingDeg(
+        coords[prevIdx][1],
+        coords[prevIdx][0],
+        coords[i][1],
+        coords[i][0]
+      );
+      bearings.push({ distKm: cumDistKm[i], brng });
+      prevIdx = i;
+    }
+  }
+
+  let sharpTurns = 0;
+  let lastTurnDistKm = -1;
+  for (let i = 1; i < bearings.length; i++) {
+    const rawDiff = Math.abs(bearings[i].brng - bearings[i - 1].brng) % 360;
+    const diff = rawDiff > 180 ? 360 - rawDiff : rawDiff;
+    if (diff >= 50 && bearings[i].distKm - lastTurnDistKm >= 0.09) {
+      sharpTurns += 1;
+      lastTurnDistKm = bearings[i].distKm;
+    }
+  }
+
+  let totalTurnCost = 0;
+  if (Array.isArray(messages) && messages.length >= 2 && Array.isArray(messages[0])) {
+    const idxTurnCost = (messages[0] as unknown[]).indexOf('TurnCost');
+    if (idxTurnCost !== -1) {
+      for (let i = 1; i < messages.length; i++) {
+        const row = messages[i];
+        if (Array.isArray(row)) {
+          totalTurnCost += Number(row[idxTurnCost]) || 0;
+        }
+      }
+    }
+  }
+
+  const turnsPer10Km = Math.round((sharpTurns / Math.max(totalKm, 0.5)) * 100) / 10;
+  const turnCostPerKm = Math.round((totalTurnCost / Math.max(totalKm, 0.5)) * 10) / 10;
+
+  // Smoothness score (0..100): flowing corridors (< 8 turns/10km) score 80-100; zig-zag routes drop fast
+  const turnPenalty = Math.max(0, turnsPer10Km - 5) * 2.4;
+  const costPenalty = Math.max(0, turnCostPerKm - 120) * 0.08;
+  const smoothnessScore = Math.max(0, Math.min(100, Math.round(98 - turnPenalty - costPenalty)));
+
+  return {
+    sharpTurns,
+    turnsPer10Km,
+    turnCostPerKm,
+    smoothnessScore,
+  };
+}
+
 export function evaluateRouteQuality(
   surfaces: SurfaceBreakdown,
   bikeType: BikeType,
-  civilization?: RouteCivilizationMetrics
+  civilization?: RouteCivilizationMetrics,
+  smoothness?: RouteSmoothnessMetrics
 ): RouteQualityReport {
   const criteria = ROUTE_QUALITY_CRITERIA[bikeType];
   const metrics = computeSurfaceMetrics(surfaces);
@@ -313,6 +401,7 @@ export function evaluateRouteQuality(
       violations: [],
       metrics,
       civilization,
+      smoothness,
       summary: `${criteria.label} · surface metadata unavailable`,
     };
   }
@@ -407,9 +496,16 @@ export function evaluateRouteQuality(
       ? `${criteria.label} ${grade} · ${metrics.smoothPct.toFixed(0)}% paved, ${metrics.offroadPct.toFixed(1)}% off-road`
       : `${criteria.label} ${grade} · ${metrics.offroadPct.toFixed(0)}% gravel/trail, ${metrics.asphaltPct.toFixed(0)}% asphalt`;
 
-  const summary = civilization
-    ? `${baseSummary} · Scenic ${civilization.scenicScore}/100 (${civilization.urbanPct.toFixed(0)}% urban, ${civilization.trafficSignals} signals)`
-    : baseSummary;
+  const extras: string[] = [];
+  if (civilization) {
+    extras.push(
+      `Scenic ${civilization.scenicScore}/100 (${civilization.urbanPct.toFixed(0)}% urban, ${civilization.trafficSignals} signals)`
+    );
+  }
+  if (smoothness) {
+    extras.push(`Flow ${smoothness.smoothnessScore}/100 (${smoothness.turnsPer10Km} turns/10km)`);
+  }
+  const summary = extras.length > 0 ? `${baseSummary} · ${extras.join(' · ')}` : baseSummary;
 
   return {
     bikeType,
@@ -419,6 +515,7 @@ export function evaluateRouteQuality(
     violations,
     metrics,
     civilization,
+    smoothness,
     summary,
   };
 }

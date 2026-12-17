@@ -9,6 +9,7 @@ import {
   routeFromWaypoints,
   selectBrouterProfile,
   selectFallbackBrouterProfile,
+  snapWaypointsOutOfSpurs,
   trimResidualBacktracks,
 } from './router';
 
@@ -615,5 +616,105 @@ describe('routeFromWaypoints and generateSmartRoute', () => {
       /temporarily busy \(BRouter load limit\)/i
     );
     expect(fetchMock).toHaveBeenCalledTimes(4);
+  });
+
+  it('never collapses an elongated flat valley loop onto the start point in snapWaypointsOutOfSpurs', () => {
+    // Outbound 5 km north along a valley road and 5 km south back along the exact same road (10 km total)
+    const coords: [number, number, number][] = [];
+    const cumDistKm: number[] = [];
+    for (let i = 0; i <= 50; i++) {
+      coords.push([9.25, 48.86 + i * 0.0009, 205]);
+      cumDistKm.push(i * 0.1);
+    }
+    for (let i = 1; i <= 50; i++) {
+      coords.push([9.25005, 48.905 - i * 0.0009, 205]);
+      cumDistKm.push(5.0 + i * 0.1);
+    }
+    const wps: Waypoint[] = [
+      { id: 'wp-start', lat: 48.86, lon: 9.25, label: 'Start' },
+      { id: 'wp-1', lat: 48.882, lon: 9.25, label: 'Via Point 1' },
+      { id: 'wp-2', lat: 48.905, lon: 9.25, label: 'Via Point 2' },
+      { id: 'wp-3', lat: 48.882, lon: 9.25005, label: 'Via Point 3' },
+      { id: 'wp-end', lat: 48.86, lon: 9.25, label: 'Finish' },
+    ];
+
+    const res = snapWaypointsOutOfSpurs(wps, coords, cumDistKm);
+    expect(res.waypoints).toHaveLength(5);
+    // Midpoint turnaround must stay ~5 km north, NOT collapse onto start (48.86)
+    expect(res.waypoints[2].lat).toBeGreaterThan(48.90);
+  });
+
+  it('prunes a redundant geometric via point that causes a river-bridge-and-back bulge detour', () => {
+    // Main river path goes north along lon=9.25; around lat=48.88 it crosses east to lon=9.258 (~600 m),
+    // rides 200 m north, and crosses right back to lon=9.25 (~1.4 km bulge for ~200 m forward progress)
+    const coords: [number, number, number][] = [];
+    const cumDistKm: number[] = [];
+    const pushPt = (lon: number, lat: number) => {
+      if (coords.length === 0) {
+        coords.push([lon, lat, 205]);
+        cumDistKm.push(0);
+        return;
+      }
+      const prev = coords[coords.length - 1];
+      const dLat = (lat - prev[1]) * 111.32;
+      const dLon = (lon - prev[0]) * 111.32 * Math.cos((lat * Math.PI) / 180);
+      const step = Math.hypot(dLat, dLon);
+      coords.push([lon, lat, 205]);
+      cumDistKm.push(cumDistKm[cumDistKm.length - 1] + step);
+    };
+
+    // 3 km north on west bank
+    for (let i = 0; i <= 30; i++) pushPt(9.25, 48.86 + i * 0.0009);
+    // Bridge east 600 m -> north 200 m -> bridge west 600 m (1.4 km bulge)
+    for (let i = 1; i <= 6; i++) pushPt(9.25 + i * 0.0014, 48.887);
+    for (let i = 1; i <= 2; i++) pushPt(9.2584, 48.887 + i * 0.0009);
+    for (let i = 1; i <= 6; i++) pushPt(9.2584 - i * 0.0014, 48.8888);
+    // Continue 4 km north on west bank, then loop back
+    for (let i = 1; i <= 40; i++) pushPt(9.25, 48.8888 + i * 0.0009);
+    for (let i = 1; i <= 30; i++) pushPt(9.25 - i * 0.002, 48.9248 - i * 0.0021);
+
+    const wps: Waypoint[] = [
+      { id: 'wp-start', lat: 48.86, lon: 9.25, label: 'Start' },
+      { id: 'wp-1', lat: 48.872, lon: 9.25, label: 'Via Point 1' },
+      { id: 'wp-2', lat: 48.8879, lon: 9.2584, label: 'Via Point 2' }, // Offending far-bank pin!
+      { id: 'wp-3', lat: 48.918, lon: 9.25, label: 'Via Point 3' },
+      { id: 'wp-4', lat: 48.895, lon: 9.21, label: 'Via Point 4' },
+      { id: 'wp-end', lat: 48.86, lon: 9.25, label: 'Finish' },
+    ];
+
+    const res = snapWaypointsOutOfSpurs(wps, coords, cumDistKm);
+    expect(res.changed).toBe(true);
+    expect(res.waypoints.some((w) => w.id === 'wp-2')).toBe(false);
+    expect(res.waypoints).toHaveLength(5);
+  });
+
+  it('converges onto a 30km target across calibration passes instead of returning 58km or 10km', async () => {
+    let call = 0;
+    const fetchMock = vi.fn().mockImplementation(() => {
+      call++;
+      // Initial route is wildly too long (58 km); Pass 1 scales to 39 km; Pass 2 converges to 30.4 km
+      const lenM = call === 1 ? 58000 : call === 2 ? 39000 : 30400;
+      return Promise.resolve(makeMockBrouterResponse(lenM, 0));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const route = await generateSmartRoute(
+      {
+        mode: 'roundtrip',
+        start: { lat: 48.8612, lon: 9.1855, label: 'Kornwestheim' },
+        targetDistKm: 30,
+        elevationPref: 'rolling',
+        bikeType: 'race',
+        weatherMode: 'auto',
+        includePois: true,
+        windAware: false,
+        avoidCities: false,
+      },
+      null,
+      []
+    );
+
+    expect(route.distKm).toBeGreaterThanOrEqual(26);
+    expect(route.distKm).toBeLessThanOrEqual(34);
   });
 });

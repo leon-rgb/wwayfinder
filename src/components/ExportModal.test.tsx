@@ -5,10 +5,11 @@ import type { GeneratedRoute } from '../types';
 
 vi.mock('@capacitor/core', () => ({
   Capacitor: { isNativePlatform: () => false },
+  registerPlugin: vi.fn(() => ({})),
 }));
 
 vi.mock('@capacitor/filesystem', () => ({
-  Directory: { Cache: 'CACHE' },
+  Directory: { Cache: 'CACHE', Documents: 'DOCUMENTS' },
   Encoding: { UTF8: 'utf8' },
   Filesystem: { writeFile: vi.fn() },
 }));
@@ -130,5 +131,38 @@ describe('ExportModal', () => {
     expect(capturedBlob).not.toBeNull();
     const xmlText = await new Response(capturedBlob!).text();
     expect(xmlText).toContain('<name>Kornwestheim – Bärensee 40km</name>');
+  });
+
+  it('shares an actual GPX File without text when clicking Share .GPX File', async () => {
+    const shareMock = vi.fn().mockResolvedValue(undefined);
+    const canShareMock = vi.fn().mockReturnValue(true);
+    Object.defineProperty(navigator, 'share', {
+      configurable: true,
+      value: shareMock,
+    });
+    Object.defineProperty(navigator, 'canShare', {
+      configurable: true,
+      value: canShareMock,
+    });
+
+    render(
+      <ExportModal
+        route={makeRoute()}
+        routeName="Kornwestheim – Bärensee 40km"
+        suggestedName="Kornwestheim – Schloss Solitude Loop · 39.9 km · ↑458m"
+        onChangeRouteName={vi.fn()}
+        onResetRouteName={vi.fn()}
+        onClose={vi.fn()}
+      />
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: /share \.gpx file/i }));
+
+    await vi.waitFor(() => expect(shareMock).toHaveBeenCalledTimes(1));
+    const shareArg = shareMock.mock.calls[0][0];
+    expect(shareArg).not.toHaveProperty('text');
+    expect(shareArg.files).toHaveLength(1);
+    expect(shareArg.files[0]).toBeInstanceOf(File);
+    expect(shareArg.files[0].name).toBe('Kornwestheim-Baerensee-40km.gpx');
   });
 });

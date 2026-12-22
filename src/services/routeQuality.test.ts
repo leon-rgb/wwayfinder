@@ -384,4 +384,118 @@ describe('evaluateRouteQuality — strict 4-category criteria', () => {
     });
     expect(lowOvScore).toBeGreaterThan(100);
   });
+
+  it('strongly separates flat vs hilly candidates in computeCompositeRouteScore', () => {
+    const baseCiv = {
+      urbanPct: 12,
+      highTrafficPct: 5,
+      scenicRuralPct: 75,
+      trafficSignals: 2,
+      signalsPer10Km: 0.5,
+      scenicScore: 90,
+    };
+    const baseSmooth = {
+      sharpTurns: 30,
+      turnsPer10Km: 7.5,
+      turnCostPerKm: 55,
+      smoothnessScore: 92,
+    };
+
+    const flatValleyQuality = evaluateRouteQuality(
+      makeSurfaces({ asphalt: 50, gravel: 40, unpaved: 10 }),
+      'gravel',
+      baseCiv,
+      baseSmooth,
+      {
+        overlapPct: 10,
+        uTurnCount: 1,
+        longSpurCount: 0,
+        circularity: 0.25,
+        steepRampCount: 1,
+        geometryScore: 86,
+      }
+    );
+
+    const mountainWallQuality = evaluateRouteQuality(
+      makeSurfaces({ asphalt: 50, gravel: 40, unpaved: 10 }),
+      'gravel',
+      baseCiv,
+      baseSmooth,
+      {
+        overlapPct: 2,
+        uTurnCount: 0,
+        longSpurCount: 0,
+        circularity: 0.55,
+        steepRampCount: 45,
+        geometryScore: 100,
+      }
+    );
+
+    // For FLAT preference: true flat valley (4 m/km, 1 ramp) must decisively beat steep mountain wall (30 m/km, 45 ramps)
+    const flatValleyScoreForFlat = computeCompositeRouteScore({
+      quality: flatValleyQuality,
+      distKm: 80,
+      targetDistKm: 80,
+      ascentM: 320, // 4 m/km
+      elevationPref: 'flat',
+      bikeType: 'gravel',
+    });
+    const mountainScoreForFlat = computeCompositeRouteScore({
+      quality: mountainWallQuality,
+      distKm: 80,
+      targetDistKm: 80,
+      ascentM: 2400, // 30 m/km
+      elevationPref: 'flat',
+      bikeType: 'gravel',
+    });
+    expect(flatValleyScoreForFlat).toBeGreaterThan(mountainScoreForFlat + 80);
+
+    // For HILLY preference: climbing route (18 m/km) must clearly beat a flat plain (3 m/km) even with slightly higher overlap
+    const flatPlainQuality = evaluateRouteQuality(
+      makeSurfaces({ asphalt: 98, paved: 2 }),
+      'race',
+      baseCiv,
+      baseSmooth,
+      {
+        overlapPct: 1,
+        uTurnCount: 0,
+        longSpurCount: 0,
+        circularity: 0.55,
+        steepRampCount: 0,
+        geometryScore: 100,
+      }
+    );
+    const hillyMountainQuality = evaluateRouteQuality(
+      makeSurfaces({ asphalt: 98, paved: 2 }),
+      'race',
+      baseCiv,
+      baseSmooth,
+      {
+        overlapPct: 7,
+        uTurnCount: 0,
+        longSpurCount: 0,
+        circularity: 0.4,
+        steepRampCount: 8,
+        geometryScore: 95,
+      }
+    );
+
+    const flatPlainScoreForHilly = computeCompositeRouteScore({
+      quality: flatPlainQuality,
+      distKm: 40,
+      targetDistKm: 40,
+      ascentM: 120, // 3 m/km
+      elevationPref: 'hilly',
+      bikeType: 'race',
+    });
+    const hillyScoreForHilly = computeCompositeRouteScore({
+      quality: hillyMountainQuality,
+      distKm: 40,
+      targetDistKm: 40,
+      ascentM: 720, // 18 m/km
+      elevationPref: 'hilly',
+      bikeType: 'race',
+    });
+    expect(hillyScoreForHilly).toBeGreaterThan(flatPlainScoreForHilly + 40);
+  });
 });

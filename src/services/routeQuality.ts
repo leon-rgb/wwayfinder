@@ -854,10 +854,15 @@ export function computeCompositeRouteScore(params: {
   const ascentPerKm = ascentM / Math.max(distKm, 1);
   let elevAdj = 0;
   if (elevationPref === 'hilly') {
-    elevAdj = Math.min(28, ascentPerKm * 1.25);
+    // Strongly reward genuine climbing and penalize flat-plain sectors selected for hilly mode
+    const climbBonus = Math.min(55, ascentPerKm * 2.4);
+    const flatPenalty = ascentPerKm < 9 ? (9 - ascentPerKm) * 5.0 : 0;
+    elevAdj = climbBonus - flatPenalty;
   } else if (elevationPref === 'flat') {
-    const rampPen = (geom?.steepRampCount ?? 0) * 2.5;
-    elevAdj = -Math.min(35, ascentPerKm * 2.4 + rampPen);
+    // Uncapped enough so steep hillside loops (>12 m/km or many >=8% ramps) never beat truly flat valley loops
+    const excessAscentPen = Math.max(0, ascentPerKm - 6.5) * 4.5;
+    const rampPen = (geom?.steepRampCount ?? 0) * 4.0;
+    elevAdj = -Math.min(125, ascentPerKm * 3.6 + excessAscentPen + rampPen);
   }
 
   return (

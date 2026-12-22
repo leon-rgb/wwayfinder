@@ -90,7 +90,13 @@ import {
   saveAppSettings,
   type AppSettings,
 } from './services/settings';
-import { generateSmartRoute, routeFromWaypoints } from './services/router';
+import {
+  generateSmartRoute,
+  getBrouterCooldownStatus,
+  isBrouterError,
+  routeFromWaypoints,
+  type BrouterErrorKind,
+} from './services/router';
 import { generateRouteName } from './utils/routeName';
 import {
   extractSharedRouteFromLocation,
@@ -251,6 +257,10 @@ export default function App() {
   const [focusedStopId, setFocusedStopId] = useState<string | null>(null);
   const [stopStatus, setStopStatus] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [brouterCooldown, setBrouterCooldown] = useState<{
+    remainingSec: number;
+    kind: BrouterErrorKind | null;
+  }>({ remainingSec: 0, kind: null });
 
   // Waypoint placement & reorder state
   const [pendingWaypoint, setPendingWaypoint] = useState<{
@@ -572,7 +582,59 @@ export default function App() {
     [routeName, isCustomRouteName, bikeType, elevationPref, avoidCities, weatherMode]
   );
 
+  const syncBrouterCooldown = useCallback((err?: unknown) => {
+    const status = getBrouterCooldownStatus();
+    if (status.active) {
+      setBrouterCooldown({
+        remainingSec: Math.max(1, Math.ceil(status.remainingMs / 1000)),
+        kind: status.kind,
+      });
+      return true;
+    }
+    if (isBrouterError(err) && err.cooldownUntilMs && err.cooldownUntilMs > Date.now()) {
+      setBrouterCooldown({
+        remainingSec: Math.max(1, Math.ceil((err.cooldownUntilMs - Date.now()) / 1000)),
+        kind: err.kind,
+      });
+      return true;
+    }
+    setBrouterCooldown({ remainingSec: 0, kind: null });
+    return false;
+  }, []);
+
+  const isBrouterCooldownActive = brouterCooldown.remainingSec > 0;
+
+  useEffect(() => {
+    if (!isBrouterCooldownActive) return;
+    const timer = window.setInterval(() => {
+      const status = getBrouterCooldownStatus();
+      if (status.active) {
+        setBrouterCooldown({
+          remainingSec: Math.max(1, Math.ceil(status.remainingMs / 1000)),
+          kind: status.kind,
+        });
+      } else {
+        setBrouterCooldown((prev) =>
+          prev.remainingSec > 1 ? { ...prev, remainingSec: prev.remainingSec - 1 } : { remainingSec: 0, kind: null }
+        );
+      }
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [isBrouterCooldownActive]);
+
   const handleGenerate = async () => {
+    if (loading) return;
+    const cooldown = getBrouterCooldownStatus();
+    if (cooldown.active) {
+      syncBrouterCooldown();
+      const secs = Math.max(1, Math.ceil(cooldown.remainingMs / 1000));
+      setError(
+        cooldown.kind === 'forbidden'
+          ? `Routing paused (${secs}s cooldown after HTTP 403). Please try again later or configure a local BRouter endpoint (VITE_BROUTER_URL).`
+          : `Routing paused (${secs}s cooldown after rate limit). Please wait briefly before trying again.`
+      );
+      return;
+    }
     if (!hasStart) {
       setError('Please allow GPS or search and select a starting address first.');
       return;
@@ -638,6 +700,7 @@ export default function App() {
       setHistory(saved.history);
       setMobileTab('map');
     } catch (e: any) {
+      syncBrouterCooldown(e);
       setError(e?.message || 'Failed to generate route.');
     } finally {
       setLoading(false);
@@ -762,6 +825,7 @@ export default function App() {
             actionLabel: override.actionLabel || 'Updated route options',
           });
         }
+        syncBrouterCooldown(e);
         setError(e?.message || 'Failed to recalculate route.');
       } finally {
         if (seq === recalcSeqRef.current) {
@@ -781,6 +845,7 @@ export default function App() {
       avoidCities,
       isCustomRouteName,
       routeName,
+      syncBrouterCooldown,
       computeAutoRouteName,
       recordUndoPoint,
       clearLoadedStops,
@@ -2413,13 +2478,18 @@ export default function App() {
               {/* Generate Button */}
               <button
                 onClick={handleGenerate}
-                disabled={loading}
+                disabled={loading || brouterCooldown.remainingSec > 0}
                 className="w-full py-2.5 px-4 rounded-xl bg-sky-500 hover:bg-sky-400 disabled:opacity-60 text-slate-950 font-bold text-sm flex items-center justify-center gap-2 shadow-lg shadow-sky-500/20 transition"
               >
                 {loading ? (
                   <>
                     <Loader2 className="w-4 h-4 animate-spin" />
                     {loadingMessage || 'Generating Route...'}
+                  </>
+                ) : brouterCooldown.remainingSec > 0 ? (
+                  <>
+                    <AlertTriangle className="w-4 h-4" />
+                    Routing paused ({brouterCooldown.remainingSec}s)
                   </>
                 ) : (
                   <>
@@ -2428,6 +2498,17 @@ export default function App() {
                   </>
                 )}
               </button>
+
+              {brouterCooldown.remainingSec > 0 && (
+                <div
+                  role="status"
+                  className="p-2 rounded-xl bg-amber-500/10 border border-amber-500/35 text-[11px] text-amber-200 leading-snug"
+                >
+                  {brouterCooldown.kind === 'forbidden'
+                    ? `Cooldown active (${brouterCooldown.remainingSec}s) after HTTP 403 to prevent repeated blocked requests.`
+                    : `Cooldown active (${brouterCooldown.remainingSec}s) to let the routing server recover.`}
+                </div>
+              )}
 
               {error && (
                 <div

@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { RouteRequestConfig, Waypoint, WeatherData } from '../types';
 import {
   buildBrouterSafetyParams,
@@ -6,15 +6,25 @@ import {
   buildGpx,
   buildTcx,
   buildUrbanSoftNogos,
+  computeFlatSideOffsetFactor,
+  DEFAULT_BROUTER_URL,
+  fetchBrouterWithRetry,
   generateSmartRoute,
+  getBrouterBaseUrl,
+  getBrouterCooldownStatus,
+  isBrouterError,
   MAX_SMART_ROUTE_BROUTER_CALLS,
+  MAX_SMART_ROUTE_HTTP_REQUESTS,
   repairMisplacedRoadViaPoints,
+  resetBrouterCooldown,
   routeFromWaypoints,
   selectBrouterProfile,
   selectFallbackBrouterProfile,
+  setBrouterBaseUrlOverride,
   snapWaypointsOutOfSpurs,
   trimResidualBacktracks,
 } from './router';
+import { resolveBrouterUrl } from '../../scripts/benchmark-routes';
 
 describe('selectBrouterProfile & buildBrouterTerrainParams', () => {
   it('maps each bike type to the expected BRouter profile and fallback profile', () => {
@@ -124,6 +134,18 @@ describe('trimResidualBacktracks', () => {
 });
 
 describe('routeFromWaypoints and generateSmartRoute', () => {
+  beforeEach(() => {
+    resetBrouterCooldown();
+    setBrouterBaseUrlOverride(null);
+  });
+
+  afterEach(() => {
+    resetBrouterCooldown();
+    setBrouterBaseUrlOverride(null);
+    vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
+  });
+
   function makeMockBrouterResponse(lengthMeters = 35000, gravelMeters = 15000) {
     const asphaltMeters = Math.max(0, lengthMeters - gravelMeters);
     const rows = [
@@ -544,12 +566,12 @@ describe('routeFromWaypoints and generateSmartRoute', () => {
     expect(route.quality?.civilization?.scenicScore).toBeGreaterThanOrEqual(90);
   });
 
-  it('retries automatically on thread-priority-watchdog and falls back to nogo-free URL on final attempt', async () => {
+  it('retries once on thread-priority-watchdog and falls back to nogo-free URL on retry attempt', async () => {
     let attempt = 0;
     const fetchMock = vi.fn().mockImplementation((url: string) => {
       attempt++;
-      // Fail first 3 attempts with exact brouter.de watchdog error, succeed on 4th (nogo-free fallback)
-      if (attempt < 4) {
+      // Fail 1st attempt with exact brouter.de watchdog error, succeed on 2nd (nogo-free fallback)
+      if (attempt < 2) {
         return Promise.resolve(
           new Response('operation killed by thread-priority-watchdog after 0 seconds', {
             status: 400,
@@ -566,9 +588,9 @@ describe('routeFromWaypoints and generateSmartRoute', () => {
       { id: 'wp-end', lat: 48.9425, lon: 9.2485, label: 'Marbach' },
     ];
     const route = await routeFromWaypoints(wps, 'race', false, [], 'Test', 'rolling', undefined, true);
-    expect(fetchMock).toHaveBeenCalledTimes(4);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
     expect(String(fetchMock.mock.calls[0][0])).toContain('&nogos=');
-    expect(String(fetchMock.mock.calls[3][0])).not.toContain('&nogos=');
+    expect(String(fetchMock.mock.calls[1][0])).not.toContain('&nogos=');
     expect(route.distKm).toBe(35);
   });
 
@@ -600,7 +622,7 @@ describe('routeFromWaypoints and generateSmartRoute', () => {
     expect(maxInFlight).toBe(1);
   });
 
-  it('returns a clear user-friendly error when brouter.de stays overloaded across all retries', async () => {
+  it('fails fast after at most 1 retry with cooldown when brouter.de stays overloaded', async () => {
     const fetchMock = vi.fn().mockImplementation(() =>
       Promise.resolve(
         new Response('operation killed by thread-priority-watchdog after 0 seconds', {
@@ -616,9 +638,181 @@ describe('routeFromWaypoints and generateSmartRoute', () => {
     ];
 
     await expect(routeFromWaypoints(wps, 'race', false)).rejects.toThrow(
-      /temporarily busy \(BRouter load limit\)/i
+      /rate limit \/ load limit reached/i
     );
-    expect(fetchMock).toHaveBeenCalledTimes(4);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(getBrouterCooldownStatus().active).toBe(true);
+    expect(getBrouterCooldownStatus().kind).toBe('rate_limit');
+  });
+
+  it('aborts immediately with 0 retries + 60s cooldown on HTTP 403 and stops subsequent sectors', async () => {
+    const fetchMock = vi.fn().mockImplementation((url: string) => {
+      if (url.includes('api.open-meteo.com/v1/elevation')) {
+        const count = (new URL(url).searchParams.get('latitude') || '').split(',').length;
+        return Promise.resolve(
+          new Response(JSON.stringify({ elevation: new Array(count).fill(300) }), { status: 200 })
+        );
+      }
+      return Promise.resolve(new Response('Forbidden - retry later', { status: 403 }));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    let caught: unknown = null;
+    try {
+      await generateSmartRoute(
+        {
+          mode: 'roundtrip',
+          start: { lat: 48.8612, lon: 9.1855, label: 'Kornwestheim' },
+          targetDistKm: 40,
+          elevationPref: 'hilly',
+          bikeType: 'race',
+          weatherMode: 'sunny_dry',
+          includePois: false,
+          windAware: false,
+          avoidCities: true,
+        },
+        null,
+        []
+      );
+    } catch (err) {
+      caught = err;
+    }
+
+    expect(isBrouterError(caught)).toBe(true);
+    if (isBrouterError(caught)) {
+      expect(caught.kind).toBe('forbidden');
+      expect(caught.status).toBe(403);
+      expect(caught.message).toMatch(/HTTP 403/i);
+      expect(caught.message).not.toMatch(/in a few seconds/i);
+    }
+
+    // Exactly 1 BRouter HTTP request (0 retries, no Sector #2/#3 hammering)
+    const brouterReqs = fetchMock.mock.calls.filter(([u]) => String(u).includes('brouter'));
+    expect(brouterReqs).toHaveLength(1);
+    expect(getBrouterCooldownStatus().active).toBe(true);
+    expect(getBrouterCooldownStatus().kind).toBe('forbidden');
+
+    // Immediate subsequent call is blocked locally without hitting fetch
+    await expect(
+      fetchBrouterWithRetry('https://brouter.de/brouter?lonlats=9.1,48.8|9.2,48.9')
+    ).rejects.toThrow(/cooldown after HTTP 403/i);
+    expect(
+      fetchMock.mock.calls.filter(([u]) => String(u).includes('brouter'))
+    ).toHaveLength(1);
+  });
+
+  it('limits HTTP 429 to max 1 retry + cooldown, HTTP 503 to max 2 retries, and network errors to max 1 retry', async () => {
+    const mock429 = vi
+      .fn()
+      .mockImplementation(() => Promise.resolve(new Response('Too Many Requests', { status: 429 })));
+    vi.stubGlobal('fetch', mock429);
+    await expect(fetchBrouterWithRetry('https://brouter.de/brouter?test=429')).rejects.toThrow(
+      /rate limit/i
+    );
+    expect(mock429).toHaveBeenCalledTimes(2);
+    expect(getBrouterCooldownStatus().kind).toBe('rate_limit');
+
+    resetBrouterCooldown();
+    const mock503 = vi
+      .fn()
+      .mockImplementation(() => Promise.resolve(new Response('Service Unavailable', { status: 503 })));
+    vi.stubGlobal('fetch', mock503);
+    await expect(fetchBrouterWithRetry('https://brouter.de/brouter?test=503')).rejects.toThrow(
+      /temporarily unavailable \(HTTP 503\)/i
+    );
+    expect(mock503).toHaveBeenCalledTimes(3);
+
+    resetBrouterCooldown();
+    const mockNet = vi.fn().mockRejectedValue(new TypeError('Failed to fetch'));
+    vi.stubGlobal('fetch', mockNet);
+    await expect(fetchBrouterWithRetry('https://brouter.de/brouter?test=net')).rejects.toThrow(
+      /Network error or timeout/i
+    );
+    expect(mockNet).toHaveBeenCalledTimes(2);
+  });
+
+  it('enforces hard total HTTP request budget (<= 10 requests including retries) in generateSmartRoute', async () => {
+    let brouterHttpCount = 0;
+    const fetchMock = vi.fn().mockImplementation((url: string) => {
+      if (url.includes('api.open-meteo.com/v1/elevation')) {
+        const count = (new URL(url).searchParams.get('latitude') || '').split(',').length;
+        return Promise.resolve(
+          new Response(JSON.stringify({ elevation: new Array(count).fill(300) }), { status: 200 })
+        );
+      }
+      brouterHttpCount++;
+      return Promise.resolve(new Response('Service Unavailable', { status: 503 }));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    await expect(
+      generateSmartRoute(
+        {
+          mode: 'roundtrip',
+          start: { lat: 48.8612, lon: 9.1855, label: 'Kornwestheim' },
+          targetDistKm: 40,
+          elevationPref: 'hilly',
+          bikeType: 'race',
+          weatherMode: 'sunny_dry',
+          includePois: false,
+          windAware: false,
+          avoidCities: true,
+        },
+        null,
+        []
+      )
+    ).rejects.toThrow(/HTTP 503/i);
+
+    expect(brouterHttpCount).toBeLessThanOrEqual(MAX_SMART_ROUTE_HTTP_REQUESTS);
+    expect(brouterHttpCount).toBeGreaterThan(0);
+  });
+
+  it('supports configurable BRouter endpoint via VITE_BROUTER_URL and runtime override', async () => {
+    expect(getBrouterBaseUrl()).toBe(DEFAULT_BROUTER_URL);
+
+    vi.stubEnv('VITE_BROUTER_URL', 'http://localhost:17777/brouter/');
+    expect(getBrouterBaseUrl()).toBe('http://localhost:17777/brouter');
+
+    const fetchMock = vi.fn().mockResolvedValue(makeMockBrouterResponse(20000, 0));
+    vi.stubGlobal('fetch', fetchMock);
+    const wps: Waypoint[] = [
+      { id: 'wp-start', lat: 48.86, lon: 9.18, label: 'Start' },
+      { id: 'wp-end', lat: 48.89, lon: 9.21, label: 'End' },
+    ];
+    await routeFromWaypoints(wps, 'race', false);
+    expect(String(fetchMock.mock.calls[0][0])).toMatch(
+      /^http:\/\/localhost:17777\/brouter\?lonlats=/
+    );
+
+    // Explicit runtime override takes precedence over env var
+    setBrouterBaseUrlOverride('http://127.0.0.1:17777/brouter/');
+    expect(getBrouterBaseUrl()).toBe('http://127.0.0.1:17777/brouter');
+  });
+
+  it('damps flat loop sideOffset proportionally to lateral DEM relief', () => {
+    expect(computeFlatSideOffsetFactor(0)).toBe(0.8);
+    expect(computeFlatSideOffsetFactor(45)).toBe(0.8);
+    expect(computeFlatSideOffsetFactor(100)).toBe(0.61);
+    expect(computeFlatSideOffsetFactor(140)).toBe(0.48);
+    expect(computeFlatSideOffsetFactor(200)).toBe(0.41);
+    expect(computeFlatSideOffsetFactor(260)).toBe(0.34);
+    expect(computeFlatSideOffsetFactor(500)).toBe(0.34);
+  });
+
+  it('resolves --brouter-url CLI flag and BROUTER_URL env var in benchmark script', () => {
+    expect(resolveBrouterUrl([], {})).toBeNull();
+    expect(resolveBrouterUrl([], { BROUTER_URL: 'http://localhost:17777/brouter/' })).toBe(
+      'http://localhost:17777/brouter'
+    );
+    expect(
+      resolveBrouterUrl(
+        ['--city=stuttgart', '--brouter-url=http://127.0.0.1:17777/brouter/'],
+        { BROUTER_URL: 'http://localhost:17777/brouter' }
+      )
+    ).toBe('http://127.0.0.1:17777/brouter');
+    expect(
+      resolveBrouterUrl(['--brouter-url', 'http://localhost:17777/brouter'], {})
+    ).toBe('http://localhost:17777/brouter');
   });
 
   it('never collapses an elongated flat valley loop onto the start point in snapWaypointsOutOfSpurs', () => {

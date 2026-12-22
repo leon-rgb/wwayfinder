@@ -11,6 +11,8 @@
  *   node scripts/benchmark-routes.ts --city=girona
  *   node scripts/benchmark-routes.ts --fresh
  *   node scripts/benchmark-routes.ts --out=benchmark-output/phase-b
+ *   node scripts/benchmark-routes.ts --brouter-url=http://localhost:17777/brouter
+ *   BROUTER_URL=http://localhost:17777/brouter node scripts/benchmark-routes.ts
  */
 
 import crypto from 'node:crypto';
@@ -167,6 +169,24 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.resolve(__dirname, '..');
 const CACHE_DIR = path.join(ROOT_DIR, '.benchmark-cache');
 
+export function resolveBrouterUrl(
+  args: string[] = process.argv.slice(2),
+  env: Record<string, string | undefined> = process.env
+): string | null {
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a.startsWith('--brouter-url=')) {
+      const val = a.slice('--brouter-url='.length).trim().replace(/\/+$/, '');
+      if (val) return val;
+    } else if (a === '--brouter-url' && args[i + 1]) {
+      const val = args[i + 1].trim().replace(/\/+$/, '');
+      if (val) return val;
+    }
+  }
+  const envVal = (env.BROUTER_URL || env.VITE_BROUTER_URL || '').trim().replace(/\/+$/, '');
+  return envVal || null;
+}
+
 function parseArgs() {
   const args = process.argv.slice(2);
   let cityFilter: string | null = null;
@@ -179,7 +199,8 @@ function parseArgs() {
     else if (a === '--no-anchors') disableRegionalAnchors = true;
     else if (a.startsWith('--out=')) outDir = path.resolve(ROOT_DIR, a.slice('--out='.length));
   }
-  return { cityFilter, fresh, disableRegionalAnchors, outDir };
+  const brouterUrl = resolveBrouterUrl(args, process.env);
+  return { cityFilter, fresh, disableRegionalAnchors, outDir, brouterUrl };
 }
 
 function bearingDeg(lat1: number, lon1: number, lat2: number, lon2: number): number {
@@ -559,10 +580,17 @@ function routeToGeoJson(route: GeneratedRoute, meta: Record<string, unknown>): s
 }
 
 async function main() {
-  const { cityFilter, fresh, disableRegionalAnchors, outDir } = parseArgs();
+  const { cityFilter, fresh, disableRegionalAnchors, outDir, brouterUrl } = parseArgs();
   fs.mkdirSync(CACHE_DIR, { recursive: true });
   fs.mkdirSync(path.join(outDir, 'gpx'), { recursive: true });
   fs.mkdirSync(path.join(outDir, 'geojson'), { recursive: true });
+
+  const effectiveBrouterUrl = brouterUrl || 'https://brouter.de/brouter';
+  const brouterHost = new URL(effectiveBrouterUrl).hostname;
+  const isLocalBrouter = brouterHost === 'localhost' || brouterHost === '127.0.0.1';
+  if (brouterUrl) {
+    console.log(`Using custom BRouter endpoint: ${brouterUrl}`);
+  }
 
   // Intercept fetch with disk cache + polite per-host throttling + BRouter message capture
   const realFetch = globalThis.fetch.bind(globalThis);
@@ -573,6 +601,7 @@ async function main() {
     'overpass-api.de': 1300,
     'lz4.overpass-api.de': 1300,
     'api.open-meteo.com': 350,
+    ...(isLocalBrouter ? { [brouterHost]: 40 } : {}),
   };
 
   let runBrouterCalls = 0;
@@ -593,7 +622,8 @@ async function main() {
     const u = new URL(urlStr);
     const host = u.hostname;
 
-    const isBrouter = host.includes('brouter.de');
+    const isBrouter =
+      host === brouterHost || host.includes('brouter.de') || u.pathname.includes('/brouter');
     const isDem = host.includes('open-meteo.com');
     if (isBrouter) runBrouterCalls++;
     if (isDem) runDemCalls++;
@@ -678,7 +708,11 @@ async function main() {
         pois: POI[]
       ) => Promise<GeneratedRoute>;
       selectBrouterProfile: (bikeType: BikeType, isDampOrCold: boolean) => string;
+      setBrouterBaseUrlOverride: (url: string | null) => void;
     };
+    if (brouterUrl) {
+      routerMod.setBrouterBaseUrlOverride(brouterUrl);
+    }
     const poiMod = (await vite.ssrLoadModule('/src/services/poi.ts')) as {
       fetchNearbyPois: (lat: number, lon: number, radiusM: number) => Promise<POI[]>;
     };
@@ -881,7 +915,13 @@ async function main() {
   }
 }
 
-main().catch((err) => {
-  console.error(err);
-  process.exit(1);
-});
+const isDirectRun =
+  Boolean(process.argv[1]) &&
+  path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+
+if (isDirectRun) {
+  main().catch((err) => {
+    console.error(err);
+    process.exit(1);
+  });
+}

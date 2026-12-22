@@ -677,41 +677,229 @@ function enqueueBrouterTask<T>(task: () => Promise<T>, signal?: AbortSignal): Pr
   return run;
 }
 
+export const DEFAULT_BROUTER_URL = 'https://brouter.de/brouter';
+export const MAX_SMART_ROUTE_BROUTER_CALLS = 8;
+export const MAX_SMART_ROUTE_HTTP_REQUESTS = 10;
+export const BROUTER_FORBIDDEN_COOLDOWN_MS = 60_000;
+export const BROUTER_RATE_LIMIT_COOLDOWN_MS = 20_000;
+
+export type BrouterErrorKind = 'forbidden' | 'rate_limit' | 'busy' | 'network' | 'http';
+
+export class BrouterError extends Error {
+  readonly kind: BrouterErrorKind;
+  readonly status?: number;
+  readonly cooldownUntilMs?: number;
+
+  constructor(
+    kind: BrouterErrorKind,
+    message: string,
+    status?: number,
+    cooldownUntilMs?: number
+  ) {
+    super(message);
+    this.name = 'BrouterError';
+    this.kind = kind;
+    this.status = status;
+    this.cooldownUntilMs = cooldownUntilMs;
+  }
+}
+
+export function isBrouterError(err: unknown): err is BrouterError {
+  return err instanceof BrouterError || Boolean(err && typeof err === 'object' && (err as { name?: string }).name === 'BrouterError');
+}
+
+export interface BrouterHttpBudget {
+  used: number;
+  max: number;
+}
+
+let brouterBaseUrlOverride: string | null = null;
+let brouterCooldownUntilMs = 0;
+let brouterCooldownKind: BrouterErrorKind | null = null;
+
+export function setBrouterBaseUrlOverride(url: string | null): void {
+  brouterBaseUrlOverride = url && url.trim() ? url.trim().replace(/\/+$/, '') : null;
+}
+
+export function getBrouterBaseUrl(): string {
+  if (brouterBaseUrlOverride) return brouterBaseUrlOverride;
+  const envUrl =
+    typeof import.meta !== 'undefined' &&
+    import.meta.env &&
+    typeof import.meta.env.VITE_BROUTER_URL === 'string'
+      ? import.meta.env.VITE_BROUTER_URL.trim()
+      : '';
+  if (envUrl) return envUrl.replace(/\/+$/, '');
+  return DEFAULT_BROUTER_URL;
+}
+
+export function getBrouterCooldownStatus(nowMs = Date.now()): {
+  active: boolean;
+  remainingMs: number;
+  kind: BrouterErrorKind | null;
+  untilMs: number;
+} {
+  if (brouterCooldownUntilMs > nowMs) {
+    return {
+      active: true,
+      remainingMs: brouterCooldownUntilMs - nowMs,
+      kind: brouterCooldownKind,
+      untilMs: brouterCooldownUntilMs,
+    };
+  }
+  return { active: false, remainingMs: 0, kind: null, untilMs: 0 };
+}
+
+export function resetBrouterCooldown(): void {
+  brouterCooldownUntilMs = 0;
+  brouterCooldownKind = null;
+}
+
+function setBrouterCooldown(kind: BrouterErrorKind, durationMs: number): number {
+  const until = Date.now() + durationMs;
+  if (until > brouterCooldownUntilMs) {
+    brouterCooldownUntilMs = until;
+    brouterCooldownKind = kind;
+  }
+  return brouterCooldownUntilMs;
+}
+
 function getRetryDelayMs(attempt: number): number {
-  // Keep unit tests instantaneous while giving brouter.de real breathing room in production
+  // Keep unit tests instantaneous while giving BRouter breathing room in production
   if (import.meta.env?.MODE === 'test') return 5;
-  const baseDelays = [650, 1400, 2600];
+  const baseDelays = [700, 1600];
   const base = baseDelays[Math.min(attempt, baseDelays.length - 1)];
-  return base + Math.round(Math.random() * 250);
+  return base + Math.round(Math.random() * 350);
 }
 
-function isRetryableBrouterError(status: number, errText: string): boolean {
-  if (status === 429 || status === 502 || status === 503 || status === 504) return true;
+function isLoadLimitErrorText(errText: string): boolean {
   const lower = errText.toLowerCase();
-  if (status === 403 && (lower.includes('retry') || lower.includes('limit') || lower.includes('busy'))) {
-    return true;
-  }
-  if (status === 400) {
-    return lower.includes('watchdog') || lower.includes('timeout') || lower.includes('overload');
-  }
-  return false;
+  return (
+    lower.includes('watchdog') ||
+    lower.includes('retry later') ||
+    lower.includes('rate limit') ||
+    lower.includes('load limit') ||
+    lower.includes('overload')
+  );
 }
 
-async function fetchBrouterWithRetry(
+function classifyBrouterFailure(
+  status: number,
+  errText: string,
+  wasNetworkError: boolean
+): { kind: BrouterErrorKind; maxRetries: number; cooldownMs: number } {
+  if (status === 403) {
+    // Fail-fast: 0 retries on HTTP 403 Forbidden + local circuit-breaker cooldown
+    return { kind: 'forbidden', maxRetries: 0, cooldownMs: BROUTER_FORBIDDEN_COOLDOWN_MS };
+  }
+  if (status === 429 || (status > 0 && isLoadLimitErrorText(errText))) {
+    // At most 1 retry (with nogo-free fallback if available), then fail-fast + cooldown
+    return { kind: 'rate_limit', maxRetries: 1, cooldownMs: BROUTER_RATE_LIMIT_COOLDOWN_MS };
+  }
+  if (status === 502 || status === 503 || status === 504) {
+    return { kind: 'busy', maxRetries: 2, cooldownMs: 0 };
+  }
+  if (wasNetworkError || status === 0) {
+    return { kind: 'network', maxRetries: 1, cooldownMs: 0 };
+  }
+  return { kind: 'http', maxRetries: 0, cooldownMs: 0 };
+}
+
+function buildBrouterError(
+  kind: BrouterErrorKind,
+  status: number,
+  errText: string,
+  cooldownUntilMs?: number
+): BrouterError {
+  if (kind === 'forbidden') {
+    return new BrouterError(
+      'forbidden',
+      'Routing server temporarily rejected requests from this connection/client (HTTP 403). Please try again later or configure a local BRouter endpoint (VITE_BROUTER_URL).',
+      403,
+      cooldownUntilMs
+    );
+  }
+  if (kind === 'rate_limit') {
+    return new BrouterError(
+      'rate_limit',
+      'Routing server rate limit / load limit reached. Please wait briefly before trying again.',
+      status || 429,
+      cooldownUntilMs
+    );
+  }
+  if (kind === 'busy') {
+    return new BrouterError(
+      'busy',
+      `Routing server temporarily unavailable (HTTP ${status}). Please try again shortly.`,
+      status
+    );
+  }
+  if (kind === 'network') {
+    return new BrouterError(
+      'network',
+      `Network error or timeout contacting routing server: ${errText || 'Check your internet connection.'}`
+    );
+  }
+  return new BrouterError(
+    'http',
+    `Routing failed (HTTP ${status || 'unknown'}): ${errText || 'Check waypoint placement.'}`,
+    status || undefined
+  );
+}
+
+export async function fetchBrouterWithRetry(
   primaryUrl: string,
   fallbackNoNogoUrl?: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  httpBudget?: BrouterHttpBudget
 ): Promise<any> {
-  const maxAttempts = 4;
+  const cooldown = getBrouterCooldownStatus();
+  if (cooldown.active && cooldown.kind) {
+    const secs = Math.max(1, Math.ceil(cooldown.remainingMs / 1000));
+    if (cooldown.kind === 'forbidden') {
+      throw new BrouterError(
+        'forbidden',
+        `Routing paused (${secs}s cooldown after HTTP 403). Try again later or configure a local BRouter endpoint (VITE_BROUTER_URL).`,
+        403,
+        cooldown.untilMs
+      );
+    }
+    throw new BrouterError(
+      'rate_limit',
+      `Routing paused (${secs}s cooldown after rate limit). Please wait briefly before trying again.`,
+      429,
+      cooldown.untilMs
+    );
+  }
+
   let lastStatus = 0;
   let lastErrText = '';
+  let lastKind: BrouterErrorKind = 'http';
+  let lastCooldownMs = 0;
+  let allowedAttempts = 3; // upper cap for transient 502/503/504 (1 initial + max 2 retries)
 
-  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+  for (let attempt = 0; attempt < allowedAttempts; attempt++) {
     if (signal?.aborted) {
       throw createAbortError();
     }
-    const useFallback = attempt === maxAttempts - 1 && Boolean(fallbackNoNogoUrl);
+    if (httpBudget && httpBudget.used >= httpBudget.max) {
+      throw buildBrouterError(
+        lastKind === 'http' ? 'rate_limit' : lastKind,
+        lastStatus,
+        lastErrText || 'HTTP request budget reached'
+      );
+    }
+
+    const isRetryAttempt = attempt > 0;
+    const useFallback =
+      isRetryAttempt &&
+      attempt === allowedAttempts - 1 &&
+      Boolean(fallbackNoNogoUrl);
     const targetUrl = useFallback ? fallbackNoNogoUrl! : primaryUrl;
+
+    if (httpBudget) {
+      httpBudget.used++;
+    }
 
     try {
       const res = signal ? await fetch(targetUrl, { signal }) : await fetch(targetUrl);
@@ -720,7 +908,15 @@ async function fetchBrouterWithRetry(
       }
       lastStatus = res.status;
       lastErrText = (await res.text().catch(() => '')).trim();
-      if (!isRetryableBrouterError(res.status, lastErrText) || attempt === maxAttempts - 1) {
+      const classified = classifyBrouterFailure(lastStatus, lastErrText, false);
+      lastKind = classified.kind;
+      lastCooldownMs = classified.cooldownMs;
+      allowedAttempts = Math.min(allowedAttempts, 1 + classified.maxRetries);
+
+      if (attempt >= allowedAttempts - 1) {
+        break;
+      }
+      if (httpBudget && httpBudget.used >= httpBudget.max) {
         break;
       }
     } catch (err: any) {
@@ -729,7 +925,15 @@ async function fetchBrouterWithRetry(
       }
       lastStatus = 0;
       lastErrText = String(err?.message || 'Network error');
-      if (attempt === maxAttempts - 1) {
+      const classified = classifyBrouterFailure(0, lastErrText, true);
+      lastKind = classified.kind;
+      lastCooldownMs = classified.cooldownMs;
+      allowedAttempts = Math.min(allowedAttempts, 1 + classified.maxRetries);
+
+      if (attempt >= allowedAttempts - 1) {
+        break;
+      }
+      if (httpBudget && httpBudget.used >= httpBudget.max) {
         break;
       }
     }
@@ -737,19 +941,9 @@ async function fetchBrouterWithRetry(
     await waitWithAbort(getRetryDelayMs(attempt), signal);
   }
 
-  if (
-    lastErrText.toLowerCase().includes('watchdog') ||
-    lastErrText.toLowerCase().includes('retry later') ||
-    lastStatus === 429 ||
-    lastStatus === 503
-  ) {
-    throw new Error(
-      'Routing server is temporarily busy (BRouter load limit). Please tap Generate again in a few seconds.'
-    );
-  }
-  throw new Error(
-    `Routing failed (${lastStatus || 'network'}): ${lastErrText || 'Check waypoint placement'}`
-  );
+  const cooldownUntilMs =
+    lastCooldownMs > 0 ? setBrouterCooldown(lastKind, lastCooldownMs) : undefined;
+  throw buildBrouterError(lastKind, lastStatus, lastErrText, cooldownUntilMs);
 }
 
 export async function routeFromWaypoints(
@@ -761,7 +955,8 @@ export async function routeFromWaypoints(
   elevationPref: ElevationPreference = 'rolling',
   profileOverride?: string,
   avoidCities = false,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  httpBudget?: BrouterHttpBudget
 ): Promise<GeneratedRoute> {
   if (waypoints.length < 2) {
     throw new Error('At least 2 waypoints are required.');
@@ -769,18 +964,19 @@ export async function routeFromWaypoints(
   if (signal?.aborted) {
     throw createAbortError();
   }
+  const baseUrl = getBrouterBaseUrl();
   const profile = profileOverride || selectBrouterProfile(bikeType, isDampOrCold);
   const terrainParams = buildBrouterTerrainParams(bikeType, elevationPref, profile);
   const safetyParams = buildBrouterSafetyParams(bikeType, profile, isDampOrCold, avoidCities);
   const nogoParams = buildUrbanSoftNogos(waypoints, avoidCities);
   const lonlats = waypoints.map((w) => `${w.lon.toFixed(6)},${w.lat.toFixed(6)}`).join('|');
-  const url = `https://brouter.de/brouter?lonlats=${lonlats}&profile=${profile}${terrainParams}${safetyParams}${nogoParams}&alternativeidx=0&format=geojson`;
+  const url = `${baseUrl}?lonlats=${lonlats}&profile=${profile}${terrainParams}${safetyParams}${nogoParams}&alternativeidx=0&format=geojson`;
   const noNogoUrl = nogoParams
-    ? `https://brouter.de/brouter?lonlats=${lonlats}&profile=${profile}${terrainParams}${safetyParams}&alternativeidx=0&format=geojson`
+    ? `${baseUrl}?lonlats=${lonlats}&profile=${profile}${terrainParams}${safetyParams}&alternativeidx=0&format=geojson`
     : undefined;
 
   const data = await enqueueBrouterTask(
-    () => fetchBrouterWithRetry(url, noNogoUrl, signal),
+    () => fetchBrouterWithRetry(url, noNogoUrl, signal, httpBudget),
     signal
   );
   const feature = data.features?.[0];
@@ -917,11 +1113,36 @@ function chooseLoopBearing(
   return { theta: candidates[idx], clockwise };
 }
 
+/**
+ * Computes DEM-damped lateral `sideOffset` factor (as multiple of `rad`) for `flat` loops.
+ * - Open flat plains (<= 45 m lateral relief): wide 0.80 factor for low-overlap circular loops.
+ * - Moderate valley flanks (45..140 m): smoothly damped 0.80 -> 0.48.
+ * - Steep alpine/basin walls (> 140 m, e.g. Kyoto/Annecy/Boulder): damped down to 0.34
+ *   so lateral vertices stay on the flat valley floor instead of climbing surrounding mountains.
+ */
+export function computeFlatSideOffsetFactor(lateralReliefM: number): number {
+  if (!Number.isFinite(lateralReliefM) || lateralReliefM <= 45) return 0.8;
+  if (lateralReliefM <= 140) {
+    return Math.round((0.8 - ((lateralReliefM - 45) / 95) * 0.32) * 100) / 100;
+  }
+  const clamped = Math.min(260, lateralReliefM);
+  return Math.round((0.48 - ((clamped - 140) / 120) * 0.14) * 100) / 100;
+}
+
+interface TerrainBearingCandidate {
+  theta: number;
+  clockwise: boolean;
+  /** DEM-damped lateral sideOffset multiplier for `flat` loops (0.34..0.80) */
+  flatSideFactor?: number;
+  /** Optional asymmetry (-1 = flatter on CCW side, +1 = flatter on CW side) */
+  flatSideBias?: number;
+}
+
 async function selectTerrainBearings(
   config: RouteRequestConfig,
   weather: WeatherData | null,
   radiusKm: number
-): Promise<{ bearings: { theta: number; clockwise: boolean }[]; startEle: number | null }> {
+): Promise<{ bearings: TerrainBearingCandidate[]; startEle: number | null }> {
   const avoidCities = Boolean(config.avoidCities);
   const distToStuttgartCenter = haversineKm(config.start.lat, config.start.lon, 48.778, 9.180);
   const nearStuttgartSuburbs = distToStuttgartCenter > 2.5 && distToStuttgartCenter < 18.0;
@@ -937,7 +1158,6 @@ async function selectTerrainBearings(
       avoidCities ||
       !nearStuttgartSuburbs
     ) {
-      // Globally test up to 3 broadly spaced sectors (120° apart) with early-exit on first strong route
       return {
         bearings: [
           primary,
@@ -970,9 +1190,23 @@ async function selectTerrainBearings(
   const elevations = await fetchElevations(samplePts);
   let startEle: number | null = null;
   let rankedBearings: number[];
+  const flatMetaByBearing = new Map<number, { sideFactor: number; sideBias: number }>();
 
   if (elevations) {
     startEle = elevations[0];
+    const reliefByIdx = compassBearings.map((_b, bi) => {
+      const e1 = elevations[1 + bi * 4];
+      const e2 = elevations[2 + bi * 4];
+      const e3 = elevations[3 + bi * 4];
+      const e4 = elevations[4 + bi * 4];
+      return Math.max(
+        Math.abs(e1 - startEle!),
+        Math.abs(e2 - startEle!),
+        Math.abs(e3 - startEle!),
+        Math.abs(e4 - startEle!)
+      );
+    });
+
     const scored = compassBearings.map((b, bi) => {
       const e1 = elevations[1 + bi * 4];
       const e2 = elevations[2 + bi * 4];
@@ -997,8 +1231,22 @@ async function selectTerrainBearings(
         return { bearing: b, score: relief - centerPenalty };
       }
 
+      // Compute DEM lateral cross-slope from adjacent ±30° and ±60° compass spokes (0 extra API calls)
+      const ccw30 = reliefByIdx[(bi + 11) % 12];
+      const cw30 = reliefByIdx[(bi + 1) % 12];
+      const ccw60 = reliefByIdx[(bi + 10) % 12];
+      const cw60 = reliefByIdx[(bi + 2) % 12];
+      const leftWall = Math.max(ccw30, ccw60 * 0.75);
+      const rightWall = Math.max(cw30, cw60 * 0.75);
+      const lateralReliefM = Math.max(leftWall, rightWall);
+      const sideFactor = computeFlatSideOffsetFactor(lateralReliefM);
+      const sideBias =
+        rightWall + 50 < leftWall ? 0.3 : leftWall + 50 < rightWall ? -0.3 : 0;
+      flatMetaByBearing.set(b, { sideFactor, sideBias });
+
       const valleySpread = maxEle - minEle;
-      const flatCost = climbSum + valleySpread * 1.1;
+      const lateralPenalty = Math.max(0, lateralReliefM - 60) * 0.45;
+      const flatCost = climbSum + valleySpread * 1.1 + lateralPenalty;
       const centerPenalty =
         nearStuttgartSuburbs && angularDiff(b, bearingToStuttgart) < 35 ? 120 : 0;
       return { bearing: b, score: -(flatCost + centerPenalty) };
@@ -1013,7 +1261,8 @@ async function selectTerrainBearings(
         : [350, 110, 230, 75, 315];
   }
 
-  // Pick up to 3 well-separated bearings (>= 75° apart) so candidates escape local barriers/cities/lakes
+  // For hilly: keep 2nd sector >= 45° so both top sectors stay in mountain terrain on one-sided mountain cities
+  // (e.g. Boulder West / Lucca North), while 3rd sector stays >= 75° as a broad fallback.
   const diverseBearings: number[] = [];
   const seedOrder = useWind
     ? Array.from(
@@ -1028,7 +1277,9 @@ async function selectTerrainBearings(
     : rankedBearings;
 
   for (const b of seedOrder) {
-    if (diverseBearings.every((chosen) => angularDiff(chosen, b) >= 75)) {
+    const minSep =
+      config.elevationPref === 'hilly' && diverseBearings.length === 1 ? 45 : 75;
+    if (diverseBearings.every((chosen) => angularDiff(chosen, b) >= minSep)) {
       diverseBearings.push(b);
       if (diverseBearings.length >= 3) break;
     }
@@ -1054,10 +1305,16 @@ async function selectTerrainBearings(
   };
 
   return {
-    bearings: ordered.map((theta, slot) => ({
-      theta,
-      clockwise: pickCw(theta, slot % 2 === 0 ? baseCw : !baseCw),
-    })),
+    bearings: ordered.map((theta, slot) => {
+      const flatMeta = flatMetaByBearing.get(theta);
+      return {
+        theta,
+        clockwise: pickCw(theta, slot % 2 === 0 ? baseCw : !baseCw),
+        ...(flatMeta
+          ? { flatSideFactor: flatMeta.sideFactor, flatSideBias: flatMeta.sideBias }
+          : {}),
+      };
+    }),
     startEle,
   };
 }
@@ -1273,14 +1530,17 @@ async function nudgeVerticesForTerrain(
 
     const estimateLoopClimb = (offsets: number[]) => {
       let climb = 0;
+      let ridgePenalty = 0;
       let prev = refEle;
       offsets.forEach((off, slot) => {
         const e = elevations[slot * stencilPerIdx + off];
         if (e > prev) climb += e - prev;
+        // Discourage nudging flat loop vertices onto hillsides >25m above start valley floor
+        if (e > refEle + 25) ridgePenalty += (e - (refEle + 25)) * 2.2;
         prev = e;
       });
       if (refEle > prev) climb += refEle - prev;
-      return climb;
+      return climb + ridgePenalty;
     };
 
     const candidates = [seqMinOffsets, seqContourOffsets, seqOrigOffsets];
@@ -1615,7 +1875,8 @@ async function routeWithQualityFallback(
   poisNearby: POI[],
   routeName: string,
   elevationPref: ElevationPreference,
-  avoidCities = false
+  avoidCities = false,
+  httpBudget?: BrouterHttpBudget
 ): Promise<GeneratedRoute> {
   const primary = await routeFromWaypoints(
     waypoints,
@@ -1625,7 +1886,9 @@ async function routeWithQualityFallback(
     routeName,
     elevationPref,
     undefined,
-    avoidCities
+    avoidCities,
+    undefined,
+    httpBudget
   );
 
   if (primary.quality?.passed) {
@@ -1633,7 +1896,11 @@ async function routeWithQualityFallback(
   }
 
   const fallbackProfile = selectFallbackBrouterProfile(bikeType);
-  if (!fallbackProfile) {
+  if (
+    !fallbackProfile ||
+    getBrouterCooldownStatus().active ||
+    (httpBudget && httpBudget.used >= httpBudget.max)
+  ) {
     return primary;
   }
 
@@ -1646,7 +1913,9 @@ async function routeWithQualityFallback(
       routeName,
       elevationPref,
       fallbackProfile,
-      avoidCities
+      avoidCities,
+      undefined,
+      httpBudget
     );
     const accept = shouldAcceptFallbackRoute({
       primary,
@@ -1661,8 +1930,6 @@ async function routeWithQualityFallback(
   }
 }
 
-export const MAX_SMART_ROUTE_BROUTER_CALLS = 8;
-
 export async function generateSmartRoute(
   config: RouteRequestConfig,
   weather: WeatherData | null,
@@ -1674,6 +1941,8 @@ export async function generateSmartRoute(
     config.weatherMode === 'cold_damp' ||
     config.weatherMode === 'rainy' ||
     (config.weatherMode === 'auto' && Boolean(weather?.isDampOrCold));
+
+  const httpBudget: BrouterHttpBudget = { used: 0, max: MAX_SMART_ROUTE_HTTP_REQUESTS };
 
   if (config.mode === 'point_to_point' && config.end) {
     const waypoints: Waypoint[] = [
@@ -1687,7 +1956,8 @@ export async function generateSmartRoute(
       pois,
       `${config.start.label} → ${config.end.label}`,
       config.elevationPref,
-      avoidCities
+      avoidCities,
+      httpBudget
     );
   }
 
@@ -1705,19 +1975,21 @@ export async function generateSmartRoute(
   );
 
   const buildLoopWaypoints = async (
-    theta: number,
-    clockwise: boolean,
+    bearing: TerrainBearingCandidate,
     rad: number,
     allowAnchors = true
   ): Promise<Waypoint[]> => {
+    const { theta, clockwise } = bearing;
     const usedIds = new Set<string>();
     let rawVertices: { lat: number; lon: number }[];
     let loopCenter: { lat: number; lon: number };
 
     if (config.elevationPref === 'flat') {
-      // Widened open flat loop with perimeter matched to Pentagon/Hexagon so flat starts near targetDistKm
-      const longReach = rad * 1.65;
-      const sideOffset = rad * 0.85;
+      // DEM-damped flat loop: wide on open plains (0.80*rad), damped in steep valleys (down to 0.34*rad)
+      const sideFactor = bearing.flatSideFactor ?? 0.65;
+      const sideBias = bearing.flatSideBias ?? 0;
+      const longReach = rad * (1.85 - sideFactor * 0.28);
+      const sideOffset = rad * sideFactor;
       const sideSign = clockwise ? 1 : -1;
       loopCenter = destinationPoint(config.start.lat, config.start.lon, theta, longReach * 0.55);
       const offsetPoint = (fwdKm: number, latKm: number) => {
@@ -1728,17 +2000,17 @@ export async function generateSmartRoute(
       };
       const pattern = useHexagon
         ? [
-            { fwd: 0.35 * longReach, latSide: 0.92 * sideOffset * sideSign },
-            { fwd: 0.85 * longReach, latSide: 0.85 * sideOffset * sideSign },
-            { fwd: 1.05 * longReach, latSide: 0 },
-            { fwd: 0.85 * longReach, latSide: -0.85 * sideOffset * sideSign },
-            { fwd: 0.35 * longReach, latSide: -0.92 * sideOffset * sideSign },
+            { fwd: 0.35 * longReach, latSide: (0.92 * sideSign + sideBias) * sideOffset },
+            { fwd: 0.85 * longReach, latSide: (0.85 * sideSign + sideBias) * sideOffset },
+            { fwd: 1.05 * longReach, latSide: sideBias * 0.5 * sideOffset },
+            { fwd: 0.85 * longReach, latSide: (-0.85 * sideSign + sideBias) * sideOffset },
+            { fwd: 0.35 * longReach, latSide: (-0.92 * sideSign + sideBias) * sideOffset },
           ]
         : [
-            { fwd: 0.38 * longReach, latSide: 0.9 * sideOffset * sideSign },
-            { fwd: 0.95 * longReach, latSide: 0.62 * sideOffset * sideSign },
-            { fwd: 0.97 * longReach, latSide: -0.62 * sideOffset * sideSign },
-            { fwd: 0.4 * longReach, latSide: -0.9 * sideOffset * sideSign },
+            { fwd: 0.38 * longReach, latSide: (0.9 * sideSign + sideBias) * sideOffset },
+            { fwd: 0.95 * longReach, latSide: (0.62 * sideSign + sideBias) * sideOffset },
+            { fwd: 0.97 * longReach, latSide: (-0.62 * sideSign + sideBias) * sideOffset },
+            { fwd: 0.4 * longReach, latSide: (-0.9 * sideSign + sideBias) * sideOffset },
           ];
       rawVertices = pattern.map((o) => offsetPoint(o.fwd, o.latSide));
     } else {
@@ -1813,6 +2085,11 @@ export async function generateSmartRoute(
   const routeName = `WWayfinder ${config.targetDistKm}km Loop`;
   let brouterCallsUsed = 0;
 
+  const canMakeCall = (reserve = 0): boolean =>
+    brouterCallsUsed < MAX_SMART_ROUTE_BROUTER_CALLS - reserve &&
+    httpBudget.used < httpBudget.max - reserve &&
+    !getBrouterCooldownStatus().active;
+
   const callRoute = async (
     wps: Waypoint[],
     profileOverride?: string
@@ -1826,9 +2103,14 @@ export async function generateSmartRoute(
       routeName,
       config.elevationPref,
       profileOverride,
-      avoidCities
+      avoidCities,
+      undefined,
+      httpBudget
     );
   };
+
+  const isHardStopBrouterError = (err: unknown): boolean =>
+    isBrouterError(err) && (err.kind === 'forbidden' || err.kind === 'rate_limit');
 
   const scoreCandidate = (r: GeneratedRoute): number =>
     computeCompositeRouteScore({
@@ -1853,17 +2135,17 @@ export async function generateSmartRoute(
       return false;
     }
     const gainPerKm = r.ascentM / Math.max(r.distKm, 1);
-    if (config.elevationPref === 'hilly' && gainPerKm < 12) return false;
+    if (config.elevationPref === 'hilly' && gainPerKm < 14) return false;
     if (
       config.elevationPref === 'flat' &&
-      (gainPerKm > 6.5 || (geom?.steepRampCount ?? 0) > 1)
+      (gainPerKm > 5.5 || (geom?.steepRampCount ?? 0) > 1)
     ) {
       return false;
     }
     return true;
   };
 
-  // Phase 1: Sector exploration (1..3 broadly spaced sectors with early-exit to save BRouter calls)
+  // Phase 1: Sector exploration (1..3 sectors with early-exit & immediate abort on 403/429)
   let winningBearing = bearings[0];
   let waypoints: Waypoint[];
   let route: GeneratedRoute;
@@ -1872,7 +2154,6 @@ export async function generateSmartRoute(
   let firstError: unknown = null;
 
   for (let idx = 0; idx < bearings.length; idx++) {
-    // Only probe 3rd sector if first two did not produce a clean, low-overlap passing route
     if (
       idx >= 2 &&
       successes.some(
@@ -1884,9 +2165,9 @@ export async function generateSmartRoute(
     ) {
       break;
     }
-    if (brouterCallsUsed >= 3) break;
+    if (brouterCallsUsed >= 3 || !canMakeCall()) break;
 
-    const candWps = await buildLoopWaypoints(bearings[idx].theta, bearings[idx].clockwise, radiusKm);
+    const candWps = await buildLoopWaypoints(bearings[idx], radiusKm);
     try {
       const candRoute = await callRoute(candWps);
       const sc = scoreCandidate(candRoute);
@@ -1896,6 +2177,11 @@ export async function generateSmartRoute(
       }
     } catch (err) {
       if (firstError === null) firstError = err;
+      // Fail-fast: never hammer Sector #2/#3 when BRouter returned 403 Forbidden or 429 rate-limit
+      if (isHardStopBrouterError(err)) {
+        if (successes.length === 0) throw err;
+        break;
+      }
     }
   }
 
@@ -1908,7 +2194,7 @@ export async function generateSmartRoute(
   waypoints = successes[0].wps;
   route = successes[0].route;
 
-  // Phase 2: Bounded distance calibration (keeps anchors on pass 1; respects call cap)
+  // Phase 2: Bounded distance calibration (strictly inside hard HTTP budget)
   const relDistErr = (r: GeneratedRoute) =>
     Math.abs(r.distKm - config.targetDistKm) / Math.max(config.targetDistKm, 1);
   let bestRoute = route;
@@ -1926,7 +2212,6 @@ export async function generateSmartRoute(
     const fixesSevereDistMiss =
       bestErr > 0.25 && candErr < bestErr - 0.1 && (cand.quality?.geometry?.overlapPct ?? 0) <= 25;
 
-    // Accept if holistic score improves, fixes a severe (>25%) distance miss cleanly, or improves distance without hurting geometry
     if (
       candScore > bestScore + 1.0 ||
       (fixesSevereDistMiss && candScore >= bestScore - 18) ||
@@ -1942,7 +2227,7 @@ export async function generateSmartRoute(
   const estCleanKm = Math.max(3.0, route.distKm - snap.removedKm);
 
   for (let pass = 0; pass < 2; pass++) {
-    if (brouterCallsUsed >= MAX_SMART_ROUTE_BROUTER_CALLS - 2) break;
+    if (!canMakeCall(2)) break;
     const curKm = pass === 0 ? estCleanKm : Math.max(3.0, route.distKm);
     const ratio = config.targetDistKm / curKm;
     if (ratio >= 0.89 && ratio <= 1.11) break;
@@ -1950,14 +2235,8 @@ export async function generateSmartRoute(
     const clampedScale = Math.max(0.58, Math.min(1.75, Math.pow(ratio, 0.88)));
     radiusKm = Math.max(1.4, radiusKm * clampedScale);
 
-    // Preserve good regional anchors on pass 1; only relax anchors on pass 2 if distance still missed by >20%
     const allowAnchorsOnPass = pass === 0 || Math.abs(ratio - 1) <= 0.2;
-    const resizedWps = await buildLoopWaypoints(
-      winningBearing.theta,
-      winningBearing.clockwise,
-      radiusKm,
-      allowAnchorsOnPass
-    );
+    const resizedWps = await buildLoopWaypoints(winningBearing, radiusKm, allowAnchorsOnPass);
     try {
       const resizedRoute = await callRoute(resizedWps);
       waypoints = resizedWps;
@@ -1973,7 +2252,7 @@ export async function generateSmartRoute(
   waypoints = bestWaypoints;
 
   // Phase 3: Single combined repair pass (misplaced offroad road via-points + dead-end spurs)
-  if (brouterCallsUsed <= MAX_SMART_ROUTE_BROUTER_CALLS - 1) {
+  if (canMakeCall(1)) {
     const roadRepair = repairMisplacedRoadViaPoints(
       waypoints,
       route.coords,
@@ -2006,8 +2285,8 @@ export async function generateSmartRoute(
     }
   }
 
-  // Phase 4: Guarded fallback profile (only if primary failed & budget allows & fallback genuinely improves composite score)
-  if (!route.quality?.passed && brouterCallsUsed < MAX_SMART_ROUTE_BROUTER_CALLS) {
+  // Phase 4: Guarded fallback profile (only if primary failed & budget allows & no active cooldown)
+  if (!route.quality?.passed && canMakeCall(0)) {
     const fallbackProfile = selectFallbackBrouterProfile(config.bikeType);
     if (fallbackProfile) {
       try {

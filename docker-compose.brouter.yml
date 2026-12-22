@@ -1,0 +1,12 @@
+services:
+  brouter:
+    image: ghcr.io/abrensch/brouter:latest
+    container_name: wwayfinder-brouter
+    ports:
+      - "17777:17777"
+    volumes:
+      - ./segments4:/segments4:ro
+    environment:
+      - MAXTHREADS=4
+      - JAVA_OPTS=-Xmx512M -DmaxRunningTime=300
+    restart: unless-stopped

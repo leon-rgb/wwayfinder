@@ -4,9 +4,26 @@ export type StopCategory = 'water' | 'supermarket' | 'bakery';
 
 export interface StopCandidate {
   poi: POI;
+  category: StopCategory;
   detourKm: number;
+  distanceFromRouteM: number;
+  routeKm: number;
   routePct: number;
   insertIndex: number;
+  openingHours?: string;
+  note?: string;
+}
+
+export function isStopInWaypoints(
+  stop: Pick<StopCandidate, 'poi'>,
+  waypoints: Waypoint[],
+  thresholdKm = 0.15
+): boolean {
+  return waypoints.some(
+    (w) =>
+      w.id.includes(`-${stop.poi.id}-`) ||
+      haversineKm(w.lat, w.lon, stop.poi.lat, stop.poi.lon) < thresholdKm
+  );
 }
 
 const OVERPASS_MIRRORS = [
@@ -182,7 +199,10 @@ async function fetchStopsViaNominatim(
         id: it.osm_id || it.place_id,
         lat,
         lon,
-        tags: { name },
+        tags: {
+          name,
+          ...(it.type === 'cafe' ? { amenity: 'cafe' } : {}),
+        },
       };
     })
     .filter(Boolean);
@@ -190,11 +210,33 @@ async function fetchStopsViaNominatim(
   return { ok: anyOk, elements };
 }
 
+function computeBestInsertIndex(
+  existingWaypoints: Waypoint[],
+  lat: number,
+  lon: number
+): number {
+  let bestInsertIdx = Math.max(1, existingWaypoints.length - 1);
+  let minAddedDist = Infinity;
+  for (let i = 0; i < existingWaypoints.length - 1; i++) {
+    const a = existingWaypoints[i];
+    const b = existingWaypoints[i + 1];
+    const orig = haversineKm(a.lat, a.lon, b.lat, b.lon);
+    const via = haversineKm(a.lat, a.lon, lat, lon) + haversineKm(lat, lon, b.lat, b.lon);
+    const added = via - orig;
+    if (added < minAddedDist) {
+      minAddedDist = added;
+      bestInsertIdx = i + 1;
+    }
+  }
+  return bestInsertIdx;
+}
+
 export async function findTopStopsAlongRoute(
   coords: [number, number, number][],
   existingWaypoints: Waypoint[],
   category: StopCategory,
-  limit = 5
+  limit = 5,
+  cumDistKm?: number[]
 ): Promise<StopCandidate[]> {
   if (coords.length < 2) return [];
 
@@ -216,12 +258,11 @@ export async function findTopStopsAlongRoute(
   const cached = stopCache.get(cacheKey);
   if (cached) {
     return cached
-      .filter(
-        (c) =>
-          !existingWaypoints.some(
-            (w) => haversineKm(w.lat, w.lon, c.poi.lat, c.poi.lon) < 0.15
-          )
-      )
+      .filter((c) => !isStopInWaypoints(c, existingWaypoints))
+      .map((c) => ({
+        ...c,
+        insertIndex: computeBestInsertIndex(existingWaypoints, c.poi.lat, c.poi.lon),
+      }))
       .slice(0, limit);
   }
 
@@ -277,13 +318,42 @@ export async function findTopStopsAlongRoute(
   const majorSupermarketRe =
     /\b(rewe|edeka|lidl|aldi|kaufland|penny|netto|norma|tegut|globus|hit|real|e\s?center|nahkauf|dm|rossmann)\b/i;
 
+  // Build cumulative distances if not supplied so every candidate carries accurate km from start
+  let resolvedCumDist: number[];
+  if (cumDistKm && cumDistKm.length === coords.length) {
+    resolvedCumDist = cumDistKm;
+  } else {
+    resolvedCumDist = [0];
+    let acc = 0;
+    for (let i = 1; i < coords.length; i++) {
+      acc += haversineKm(coords[i - 1][1], coords[i - 1][0], coords[i][1], coords[i][0]);
+      resolvedCumDist.push(acc);
+    }
+  }
+  const totalRouteKm = resolvedCumDist[resolvedCumDist.length - 1] || 0;
+
   const sampleStep = Math.max(1, Math.floor(coords.length / 80));
-  const sampled: { lon: number; lat: number; frac: number }[] = [];
+  const sampled: { lon: number; lat: number; frac: number; km: number }[] = [];
   for (let i = 0; i < coords.length; i += sampleStep) {
-    sampled.push({ lon: coords[i][0], lat: coords[i][1], frac: i / (coords.length - 1) });
+    const km = resolvedCumDist[i] ?? 0;
+    sampled.push({
+      lon: coords[i][0],
+      lat: coords[i][1],
+      frac: totalRouteKm > 0 ? km / totalRouteKm : i / (coords.length - 1),
+      km,
+    });
   }
 
-  const candidates: { poi: POI; detourKm: number; routePct: number; score: number }[] = [];
+  const candidates: {
+    poi: POI;
+    detourKm: number;
+    distanceFromRouteM: number;
+    routeKm: number;
+    routePct: number;
+    openingHours?: string;
+    note?: string;
+    score: number;
+  }[] = [];
 
   for (const el of elements) {
     const lat = el.lat ?? el.center?.lat;
@@ -292,11 +362,13 @@ export async function findTopStopsAlongRoute(
 
     let minD = Infinity;
     let bestFrac = 0.5;
+    let bestKm = 0;
     for (const s of sampled) {
       const d = haversineKm(s.lat, s.lon, lat, lon);
       if (d < minD) {
         minD = d;
         bestFrac = s.frac;
+        bestKm = s.km;
       }
     }
 
@@ -308,10 +380,30 @@ export async function findTopStopsAlongRoute(
       category === 'supermarket' && majorSupermarketRe.test(rawName) ? -1.4 : 0.0;
     const score = minD + middlePenalty + majorBonus;
 
+    const poiCategory: POI['category'] =
+      category === 'bakery' && el.tags?.amenity === 'cafe' && el.tags?.shop !== 'bakery'
+        ? 'cafe'
+        : category;
+    const fallbackLabel = poiCategory === 'cafe' ? 'Café' : defaultName;
+
     const addrParts = [el.tags?.['addr:street'], el.tags?.['addr:city']].filter(Boolean);
     const addr = addrParts.join(', ');
     const baseName = el.tags?.name || el.tags?.brand;
-    const name = baseName || (addr ? `${defaultName} · ${addr}` : defaultName);
+    const name = baseName || (addr ? `${fallbackLabel} · ${addr}` : fallbackLabel);
+
+    const openingHours =
+      typeof el.tags?.opening_hours === 'string' && el.tags.opening_hours.trim()
+        ? el.tags.opening_hours.trim().slice(0, 80)
+        : undefined;
+    const rawNote =
+      typeof el.tags?.description === 'string' && el.tags.description.trim()
+        ? el.tags.description.trim()
+        : typeof el.tags?.note === 'string' && el.tags.note.trim()
+          ? el.tags.note.trim()
+          : category === 'water' && el.tags?.fee === 'no'
+            ? 'Free drinking water'
+            : undefined;
+    const note = rawNote ? rawNote.slice(0, 100) : undefined;
 
     candidates.push({
       poi: {
@@ -319,10 +411,14 @@ export async function findTopStopsAlongRoute(
         lat,
         lon,
         name,
-        category,
+        category: poiCategory,
       },
       detourKm: Math.round(minD * 2 * 10) / 10,
+      distanceFromRouteM: Math.round(minD * 1000),
+      routeKm: Math.round(bestKm * 10) / 10,
       routePct: Math.round(bestFrac * 100),
+      ...(openingHours ? { openingHours } : {}),
+      ...(note ? { note } : {}),
       score,
     });
   }
@@ -336,27 +432,16 @@ export async function findTopStopsAlongRoute(
     );
     if (dup) continue;
 
-    let bestInsertIdx = Math.max(1, existingWaypoints.length - 1);
-    let minAddedDist = Infinity;
-    for (let i = 0; i < existingWaypoints.length - 1; i++) {
-      const a = existingWaypoints[i];
-      const b = existingWaypoints[i + 1];
-      const orig = haversineKm(a.lat, a.lon, b.lat, b.lon);
-      const via =
-        haversineKm(a.lat, a.lon, cand.poi.lat, cand.poi.lon) +
-        haversineKm(cand.poi.lat, cand.poi.lon, b.lat, b.lon);
-      const added = via - orig;
-      if (added < minAddedDist) {
-        minAddedDist = added;
-        bestInsertIdx = i + 1;
-      }
-    }
-
     dedupedAll.push({
       poi: cand.poi,
+      category,
       detourKm: cand.detourKm,
+      distanceFromRouteM: cand.distanceFromRouteM,
+      routeKm: cand.routeKm,
       routePct: cand.routePct,
-      insertIndex: bestInsertIdx,
+      insertIndex: computeBestInsertIndex(existingWaypoints, cand.poi.lat, cand.poi.lon),
+      ...(cand.openingHours ? { openingHours: cand.openingHours } : {}),
+      ...(cand.note ? { note: cand.note } : {}),
     });
   }
 
@@ -365,11 +450,6 @@ export async function findTopStopsAlongRoute(
   }
 
   return dedupedAll
-    .filter(
-      (c) =>
-        !existingWaypoints.some(
-          (w) => haversineKm(w.lat, w.lon, c.poi.lat, c.poi.lon) < 0.15
-        )
-    )
+    .filter((c) => !isStopInWaypoints(c, existingWaypoints))
     .slice(0, limit);
 }

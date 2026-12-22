@@ -1,11 +1,15 @@
 import { describe, expect, it } from 'vitest';
 import {
   analyzeRouteCivilization,
+  analyzeRouteGeometry,
   analyzeRouteSmoothness,
   classifySurfaceTag,
+  computeCompositeRouteScore,
   computeSurfaceMetrics,
   evaluateRouteQuality,
+  hasExplicitSurfaceTag,
   ROUTE_QUALITY_CRITERIA,
+  shouldAcceptFallbackRoute,
 } from './routeQuality';
 import type { SurfaceBreakdown } from '../types';
 
@@ -233,5 +237,151 @@ describe('evaluateRouteQuality — strict 4-category criteria', () => {
     expect(smoothRes.smoothnessScore).toBeGreaterThanOrEqual(95);
     expect(zigRes.sharpTurns).toBeGreaterThanOrEqual(15);
     expect(zigRes.smoothnessScore).toBeLessThan(55);
+  });
+
+  it('infers missing surface tags conservatively using smoothness + tracktype + highway', () => {
+    expect(hasExplicitSurfaceTag('highway=secondary surface=asphalt')).toBe(true);
+    expect(hasExplicitSurfaceTag('highway=unclassified smoothness=bad')).toBe(false);
+
+    expect(classifySurfaceTag('highway=secondary surface=chipseal')).toBe('asphalt');
+    expect(classifySurfaceTag('highway=secondary surface=tarmac')).toBe('asphalt');
+    expect(classifySurfaceTag('highway=unclassified smoothness=bad')).toBe('gravel');
+    expect(classifySurfaceTag('highway=track smoothness=excellent')).toBe('paved');
+    expect(classifySurfaceTag('highway=track tracktype=grade1 smoothness=intermediate')).toBe(
+      'gravel'
+    );
+    expect(classifySurfaceTag('highway=service smoothness=horrible')).toBe('unpaved');
+  });
+
+  it('distinguishes clean open loops from out-and-back lollipops and counts steep ramps in analyzeRouteGeometry', () => {
+    // 1. Clean ~12 km square/circle loop (radius ~2 km, 80 points)
+    const circleCoords: [number, number, number][] = [];
+    const circleCum: number[] = [0];
+    const radiusDegLat = 0.018;
+    const radiusDegLon = 0.027;
+    const steps = 80;
+    for (let i = 0; i <= steps; i++) {
+      const a = (i / steps) * 2 * Math.PI;
+      const lat = 48.86 + Math.sin(a) * radiusDegLat;
+      const lon = 9.18 + Math.cos(a) * radiusDegLon;
+      circleCoords.push([lon, lat, 300]);
+      if (i > 0) {
+        const dx = (lon - circleCoords[i - 1][0]) * 73.2;
+        const dy = (lat - circleCoords[i - 1][1]) * 111.3;
+        circleCum.push(circleCum[i - 1] + Math.hypot(dx, dy));
+      }
+    }
+    const cleanGeom = analyzeRouteGeometry(circleCoords, circleCum)!;
+    expect(cleanGeom.overlapPct).toBeLessThan(5);
+    expect(cleanGeom.uTurnCount).toBe(0);
+    expect(cleanGeom.longSpurCount).toBe(0);
+    expect(cleanGeom.circularity).toBeGreaterThan(0.6);
+    expect(cleanGeom.geometryScore).toBeGreaterThanOrEqual(90);
+
+    // 2. Pure 10 km out-and-back (5 km north, 180° U-turn, 5 km back south) with a 10% steep ramp
+    const outBackCoords: [number, number, number][] = [];
+    const outBackCum: number[] = [0];
+    const halfSteps = 50; // 100 m each = 5 km each way
+    for (let i = 0; i <= halfSteps; i++) {
+      const ele = i >= 10 && i <= 15 ? 300 + (i - 10) * 10 : 300; // 10% ramp over 500 m
+      outBackCoords.push([9.18, 48.86 + i * 0.0009, ele]);
+      if (i > 0) outBackCum.push(outBackCum[i - 1] + 0.1);
+    }
+    for (let i = halfSteps - 1; i >= 0; i--) {
+      outBackCoords.push([9.18005, 48.86 + i * 0.0009, 300]);
+      outBackCum.push(outBackCum[outBackCum.length - 1] + 0.1);
+    }
+    const badGeom = analyzeRouteGeometry(outBackCoords, outBackCum)!;
+    expect(badGeom.overlapPct).toBeGreaterThan(75);
+    expect(badGeom.uTurnCount).toBeGreaterThanOrEqual(1);
+    expect(badGeom.longSpurCount).toBeGreaterThanOrEqual(1);
+    expect(badGeom.circularity).toBeLessThan(0.05);
+    expect(badGeom.steepRampCount).toBeGreaterThanOrEqual(1);
+    expect(badGeom.geometryScore).toBeLessThan(20);
+
+    // High overlap fails quality gate even on 100% asphalt
+    const overlapReport = evaluateRouteQuality(
+      makeSurfaces({ asphalt: 100 }),
+      'race',
+      undefined,
+      undefined,
+      badGeom
+    );
+    expect(overlapReport.passed).toBe(false);
+    expect(overlapReport.violations.some((v) => v.includes('overlap'))).toBe(true);
+  });
+
+  it('penalizes high traffic moderately on road profiles and rejects harmful fallback trade-offs', () => {
+    const cleanPaved = makeSurfaces({ asphalt: 98, gravel: 2 });
+    const slightOffroad = makeSurfaces({ asphalt: 96.5, gravel: 3.5 });
+
+    const primaryLowTraffic = evaluateRouteQuality(
+      slightOffroad,
+      'race',
+      {
+        urbanPct: 12,
+        highTrafficPct: 6,
+        scenicRuralPct: 70,
+        trafficSignals: 2,
+        signalsPer10Km: 0.5,
+        scenicScore: 90,
+      },
+      { sharpTurns: 25, turnsPer10Km: 6.2, turnCostPerKm: 50, smoothnessScore: 95 },
+      {
+        overlapPct: 2,
+        uTurnCount: 0,
+        longSpurCount: 0,
+        circularity: 0.45,
+        steepRampCount: 2,
+        geometryScore: 100,
+      }
+    );
+
+    const fallbackHighway = evaluateRouteQuality(
+      cleanPaved,
+      'race',
+      {
+        urbanPct: 28,
+        highTrafficPct: 35,
+        scenicRuralPct: 20,
+        trafficSignals: 16,
+        signalsPer10Km: 4.0,
+        scenicScore: 30,
+      },
+      { sharpTurns: 30, turnsPer10Km: 7.5, turnCostPerKm: 60, smoothnessScore: 92 },
+      {
+        overlapPct: 4,
+        uTurnCount: 0,
+        longSpurCount: 0,
+        circularity: 0.42,
+        steepRampCount: 2,
+        geometryScore: 100,
+      }
+    );
+
+    // 35% high traffic honestly drops below Grade A
+    expect(fallbackHighway.grade).not.toBe('A');
+
+    // Fallback guard rejects trading 1.5% gravel for +29% highway traffic
+    expect(
+      shouldAcceptFallbackRoute({
+        primary: { quality: primaryLowTraffic, distKm: 40, ascentM: 400 },
+        fallback: { quality: fallbackHighway, distKm: 40, ascentM: 400 },
+        targetDistKm: 40,
+        elevationPref: 'hilly',
+        bikeType: 'race',
+      })
+    ).toBe(false);
+
+    // Composite score prefers low-overlap hilly route over heavy-overlap route
+    const lowOvScore = computeCompositeRouteScore({
+      quality: primaryLowTraffic,
+      distKm: 40,
+      targetDistKm: 40,
+      ascentM: 500,
+      elevationPref: 'hilly',
+      bikeType: 'race',
+    });
+    expect(lowOvScore).toBeGreaterThan(100);
   });
 });

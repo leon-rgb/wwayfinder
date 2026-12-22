@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Capacitor } from '@capacitor/core';
 import { Geolocation } from '@capacitor/geolocation';
 import {
+  AlertTriangle,
   ArrowLeftRight,
   Camera,
   Check,
@@ -33,6 +34,7 @@ import {
   ShoppingCart,
   SlidersHorizontal,
   Sparkles,
+  Star,
   Sun,
   Trash2,
   Trees,
@@ -57,6 +59,7 @@ import { fetchWeather } from './services/weather';
 import {
   fetchNearbyPois,
   findTopStopsAlongRoute,
+  isStopInWaypoints,
   type StopCandidate,
   type StopCategory,
 } from './services/poi';
@@ -69,6 +72,18 @@ import {
   saveRouteToHistory,
   type RouteHistoryEntry,
 } from './services/history';
+import {
+  computeRouteFingerprintForGenerated,
+  deleteFavoriteRoute,
+  findMatchingFavorite,
+  loadFavoriteRoutes,
+  MAX_FAVORITE_ROUTES,
+  renameFavoriteRoute,
+  restoreRouteFromFavorite,
+  toggleFavoriteFromHistoryEntry,
+  toggleFavoriteRoute,
+  type FavoriteRouteEntry,
+} from './services/favorites';
 import {
   loadAppSettings,
   resetAppSettings,
@@ -86,6 +101,7 @@ import {
   popUndoSnapshot,
   pushUndoSnapshot,
   type RouteUndoEntry,
+  type RouteUndoOptions,
 } from './utils/routeUndo';
 import {
   findOptimalWaypointInsertIndex,
@@ -98,6 +114,11 @@ import { AddWaypointSearch } from './components/AddWaypointSearch';
 import { ElevationProfile, type SurfaceFilter } from './components/ElevationProfile';
 import { ExportModal } from './components/ExportModal';
 import { ImportSharedRouteModal } from './components/ImportSharedRouteModal';
+import {
+  SavedRoutesPanel,
+  type FavoriteFeedbackNotice,
+  type SavedRoutesSubTab,
+} from './components/SavedRoutesPanel';
 import { SettingsModal } from './components/SettingsModal';
 
 const FALLBACK_CENTER: GeoPoint = {
@@ -105,6 +126,35 @@ const FALLBACK_CENTER: GeoPoint = {
   lon: 10.4515,
   label: '',
 };
+
+const BIKE_TYPE_LABELS: Record<BikeType, string> = {
+  race: 'Race (Fast Asphalt)',
+  asphalt_tour: 'Asphalt (Low Traffic)',
+  gravel: 'Gravel / All-Road',
+  mtb: 'MTB / Trail',
+};
+
+const ELEVATION_LABELS: Record<ElevationPreference, string> = {
+  flat: 'Flat',
+  rolling: 'Rolling',
+  hilly: 'Hilly',
+};
+
+const WEATHER_MODE_LABELS: Record<WeatherMode, string> = {
+  auto: 'Auto',
+  sunny_dry: 'Dry',
+  cold_damp: 'Damp',
+  windy: 'Wind',
+  rainy: 'Rain',
+};
+
+function resolveIsDampOrCold(weatherMode: WeatherMode, weather: WeatherData | null): boolean {
+  return (
+    weatherMode === 'cold_damp' ||
+    weatherMode === 'rainy' ||
+    (weatherMode === 'auto' && Boolean(weather?.isDampOrCold))
+  );
+}
 
 async function getCurrentCoords(
   requestPermission: boolean
@@ -178,11 +228,27 @@ export default function App() {
   const [route, setRoute] = useState<GeneratedRoute | null>(null);
   const [pois, setPois] = useState<POI[]>([]);
   const [loading, setLoading] = useState(false);
+  const [loadingMessage, setLoadingMessage] = useState<string | null>(null);
+  const [generationOptionHint, setGenerationOptionHint] = useState<string | null>(null);
+  const [failedOptionRetry, setFailedOptionRetry] = useState<{
+    options: RouteUndoOptions;
+    actionLabel: string;
+  } | null>(null);
   const [stopLoading, setStopLoading] = useState<StopCategory | null>(null);
   const [stopCandidates, setStopCandidates] = useState<{
     category: StopCategory;
     items: StopCandidate[];
   } | null>(null);
+  const [routeStopsByCategory, setRouteStopsByCategory] = useState<
+    Partial<Record<StopCategory, StopCandidate[]>>
+  >({});
+  const [showMapStops, setShowMapStops] = useState(true);
+  const [visibleStopCategories, setVisibleStopCategories] = useState<StopCategory[]>([
+    'water',
+    'supermarket',
+    'bakery',
+  ]);
+  const [focusedStopId, setFocusedStopId] = useState<string | null>(null);
   const [stopStatus, setStopStatus] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -195,15 +261,27 @@ export default function App() {
   const [dragOverWpIndex, setDragOverWpIndex] = useState<number | null>(null);
   const reorderTimerRef = useRef<number | null>(null);
   const recalcSeqRef = useRef(0);
+  const recalcAbortRef = useRef<AbortController | null>(null);
+  const pendingOptionBaseRef = useRef<{
+    route: GeneratedRoute;
+    routeName: string;
+    isCustomName: boolean;
+    options: RouteUndoOptions;
+  } | null>(null);
 
   // Map & UI state
   const [addMode, setAddMode] = useState(false);
   const [hoverIndex, setHoverIndex] = useState<number | null>(null);
   const [selectedSurface, setSelectedSurface] = useState<SurfaceFilter | null>(null);
   const [showExport, setShowExport] = useState(false);
+  const [exportFavoriteTarget, setExportFavoriteTarget] = useState<{
+    id: string;
+    draftName: string;
+  } | null>(null);
   const [showImportShared, setShowImportShared] = useState(false);
-  const [sidebarTab, setSidebarTab] = useState<'plan' | 'history'>('plan');
-  const [mobileTab, setMobileTab] = useState<'plan' | 'waypoints' | 'map' | 'history'>('plan');
+  const [sidebarTab, setSidebarTab] = useState<'plan' | 'saved'>('plan');
+  const [savedSubTab, setSavedSubTab] = useState<SavedRoutesSubTab>('favorites');
+  const [mobileTab, setMobileTab] = useState<'plan' | 'waypoints' | 'map' | 'saved'>('plan');
 
   // Editable route name state
   const [routeName, setRouteName] = useState('');
@@ -213,6 +291,12 @@ export default function App() {
   // Saved route history state (last 10 routes)
   const [history, setHistory] = useState<RouteHistoryEntry[]>(() => loadRouteHistory());
   const [activeHistoryId, setActiveHistoryId] = useState<string | null>(null);
+
+  // Permanent favorite routes state (up to 20 routes, independent of history)
+  const [favorites, setFavorites] = useState<FavoriteRouteEntry[]>(() => loadFavoriteRoutes());
+  const [activeFavoriteId, setActiveFavoriteId] = useState<string | null>(null);
+  const [favoriteNotice, setFavoriteNotice] = useState<FavoriteFeedbackNotice | null>(null);
+  const favoriteNoticeTimerRef = useRef<number | null>(null);
 
   // Route Undo stack state
   const [undoStack, setUndoStack] = useState<RouteUndoEntry[]>([]);
@@ -243,54 +327,17 @@ export default function App() {
     }
   };
 
-  const applyDefaultsToPlanner = (source: AppSettings) => {
-    setMode(source.defaultMode);
-    setTargetDistKm(source.defaultTargetDistKm);
-    setBikeType(source.defaultBikeType);
-    setElevationPref(source.defaultElevationPref);
-    setWeatherMode(source.defaultWeatherMode);
-    setIncludePois(source.defaultIncludePois);
-    setWindAware(source.defaultWindAware);
-    setAvoidCities(source.defaultAvoidCities);
-  };
-
-  const handleApplyDefaultsFromModal = (source: AppSettings) => {
-    applyDefaultsToPlanner(source);
-    setShowSettings(false);
-    setDefaultsNotice('Applied default routing settings.');
-    window.setTimeout(() => setDefaultsNotice(null), 2500);
-  };
-
-  const handleResetFactoryDefaults = () => {
-    const fresh = resetAppSettings();
-    setAppSettings(fresh);
-    applyDefaultsToPlanner(fresh);
-  };
-
-  const handleSaveCurrentAsDefaults = () => {
-    const saved = saveAppSettings({
-      ...appSettings,
-      defaultMode: mode,
-      defaultTargetDistKm: targetDistKm,
-      defaultBikeType: bikeType,
-      defaultElevationPref: elevationPref,
-      defaultWeatherMode: weatherMode,
-      defaultIncludePois: includePois,
-      defaultWindAware: windAware,
-      defaultAvoidCities: avoidCities,
-    });
-    setAppSettings(saved);
-    setDefaultsNotice('Saved current selections as defaults.');
-    window.setTimeout(() => setDefaultsNotice(null), 2500);
-  };
-
   useEffect(() => {
     return () => {
+      recalcAbortRef.current?.abort();
       if (reorderTimerRef.current !== null) {
         window.clearTimeout(reorderTimerRef.current);
       }
       if (undoToastTimerRef.current !== null) {
         window.clearTimeout(undoToastTimerRef.current);
+      }
+      if (favoriteNoticeTimerRef.current !== null) {
+        window.clearTimeout(favoriteNoticeTimerRef.current);
       }
     };
   }, []);
@@ -415,13 +462,100 @@ export default function App() {
 
   const suggestedRouteName = route ? computeAutoRouteName(route) : '';
 
+  const currentRouteFingerprint = useMemo(
+    () =>
+      route
+        ? computeRouteFingerprintForGenerated({ mode, bikeType, elevationPref, route })
+        : null,
+    [route, mode, bikeType, elevationPref]
+  );
+
+  const matchedActiveFavorite = useMemo(
+    () =>
+      route
+        ? findMatchingFavorite(favorites, {
+            id: activeFavoriteId,
+            fingerprint: currentRouteFingerprint,
+          })
+        : undefined,
+    [route, favorites, activeFavoriteId, currentRouteFingerprint]
+  );
+
+  const showFavoriteFeedback = useCallback(
+    (notice: FavoriteFeedbackNotice, autoDismissMs?: number) => {
+      if (favoriteNoticeTimerRef.current !== null) {
+        window.clearTimeout(favoriteNoticeTimerRef.current);
+        favoriteNoticeTimerRef.current = null;
+      }
+      setFavoriteNotice(notice);
+      if (autoDismissMs && autoDismissMs > 0) {
+        favoriteNoticeTimerRef.current = window.setTimeout(() => {
+          favoriteNoticeTimerRef.current = null;
+          setFavoriteNotice(null);
+        }, autoDismissMs);
+      }
+    },
+    []
+  );
+
+  const dismissFavoriteNotice = useCallback(() => {
+    if (favoriteNoticeTimerRef.current !== null) {
+      window.clearTimeout(favoriteNoticeTimerRef.current);
+      favoriteNoticeTimerRef.current = null;
+    }
+    setFavoriteNotice(null);
+  }, []);
+
+  const openFavoritesPanel = useCallback(() => {
+    setSavedSubTab('favorites');
+    setSidebarTab('saved');
+    setMobileTab('saved');
+  }, []);
+
+  const clearLoadedStops = useCallback(() => {
+    setRouteStopsByCategory({});
+    setStopCandidates(null);
+    setFocusedStopId(null);
+  }, []);
+
+  const allLoadedStopCandidates = useMemo(() => {
+    if (!route) return [];
+    const merged: StopCandidate[] = [];
+    const seen = new Set<string>();
+    for (const cat of ['water', 'supermarket', 'bakery'] as StopCategory[]) {
+      const list = routeStopsByCategory[cat];
+      if (!list) continue;
+      for (const item of list) {
+        if (seen.has(item.poi.id)) continue;
+        seen.add(item.poi.id);
+        merged.push(item);
+      }
+    }
+    return merged;
+  }, [route, routeStopsByCategory]);
+
   const recordUndoPoint = useCallback(
-    (snapshotRoute: GeneratedRoute | null, actionLabel: string, showToast = false) => {
+    (
+      snapshotRoute: GeneratedRoute | null,
+      actionLabel: string,
+      showToast = false,
+      overrideMeta?: {
+        routeName?: string;
+        isCustomName?: boolean;
+        options?: RouteUndoOptions;
+      }
+    ) => {
       if (!snapshotRoute) return;
       setUndoStack((prev) =>
         pushUndoSnapshot(prev, snapshotRoute, actionLabel, undefined, {
-          routeName,
-          isCustomName: isCustomRouteName,
+          routeName: overrideMeta?.routeName ?? routeName,
+          isCustomName: overrideMeta?.isCustomName ?? isCustomRouteName,
+          options: overrideMeta?.options ?? {
+            bikeType,
+            elevationPref,
+            avoidCities,
+            weatherMode,
+          },
         })
       );
       if (showToast) {
@@ -435,7 +569,7 @@ export default function App() {
         }, 6000);
       }
     },
-    [routeName, isCustomRouteName]
+    [routeName, isCustomRouteName, bikeType, elevationPref, avoidCities, weatherMode]
   );
 
   const handleGenerate = async () => {
@@ -447,9 +581,16 @@ export default function App() {
       setError('Please search and select a destination first.');
       return;
     }
+    recalcAbortRef.current?.abort();
+    recalcAbortRef.current = null;
+    recalcSeqRef.current += 1;
+    pendingOptionBaseRef.current = null;
     const prevRoute = route;
     setLoading(true);
+    setLoadingMessage('Generating Route...');
     setError(null);
+    setFailedOptionRetry(null);
+    setGenerationOptionHint(null);
     setStopStatus(null);
     try {
       const searchRadiusM =
@@ -484,6 +625,8 @@ export default function App() {
       setRouteName(autoName);
       setIsCustomRouteName(false);
       setEditingRouteName(false);
+      setActiveFavoriteId(null);
+      clearLoadedStops();
       const saved = saveRouteToHistory({
         name: autoName,
         mode,
@@ -498,64 +641,132 @@ export default function App() {
       setError(e?.message || 'Failed to generate route.');
     } finally {
       setLoading(false);
+      setLoadingMessage(null);
     }
   };
 
   const recalculate = useCallback(
-    async (newWaypoints: Waypoint[]) => {
+    async (
+      newWaypoints: Waypoint[],
+      override?: {
+        options?: Partial<RouteUndoOptions>;
+        actionLabel?: string;
+        loadingLabel?: string;
+        isOptionChange?: boolean;
+      }
+    ) => {
       if (newWaypoints.length < 2) return;
       if (reorderTimerRef.current !== null) {
         window.clearTimeout(reorderTimerRef.current);
         reorderTimerRef.current = null;
       }
       reorderUndoCapturedRef.current = false;
+
+      recalcAbortRef.current?.abort();
+      const controller = new AbortController();
+      recalcAbortRef.current = controller;
+
       const seq = ++recalcSeqRef.current;
+      const effOptions: RouteUndoOptions = {
+        bikeType: override?.options?.bikeType ?? bikeType,
+        elevationPref: override?.options?.elevationPref ?? elevationPref,
+        avoidCities: override?.options?.avoidCities ?? avoidCities,
+        weatherMode: override?.options?.weatherMode ?? weatherMode,
+      };
+      const preservedWaypoints = newWaypoints.map((wp) => ({ ...wp }));
+
       setLoading(true);
+      setLoadingMessage(override?.loadingLabel || 'Recalculating route...');
       setError(null);
+      setFailedOptionRetry(null);
       try {
-        const isDampOrCold =
-          weatherMode === 'cold_damp' ||
-          weatherMode === 'rainy' ||
-          (weatherMode === 'auto' && Boolean(weather?.isDampOrCold));
+        const isDampOrCold = resolveIsDampOrCold(effOptions.weatherMode, weather);
         const updated = await routeFromWaypoints(
-          newWaypoints,
-          bikeType,
+          preservedWaypoints,
+          effOptions.bikeType,
           isDampOrCold,
           pois,
           routeName || 'WWayfinder Ride',
-          elevationPref,
+          effOptions.elevationPref,
           undefined,
-          avoidCities
+          effOptions.avoidCities,
+          controller.signal
         );
-        if (seq === recalcSeqRef.current) {
-          const nextName =
-            isCustomRouteName && routeName.trim()
-              ? routeName.trim()
-              : computeAutoRouteName(updated);
-          if (!isCustomRouteName || !routeName.trim()) {
-            setRouteName(nextName);
-            setIsCustomRouteName(false);
-          }
-          const namedUpdated: GeneratedRoute = { ...updated, name: nextName };
-          setRoute(namedUpdated);
-          const saved = saveRouteToHistory({
-            id: activeHistoryId ?? undefined,
-            name: nextName,
-            mode,
-            bikeType,
-            elevationPref,
-            route: namedUpdated,
-          });
-          setActiveHistoryId(saved.entry.id);
-          setHistory(saved.history);
+        if (seq !== recalcSeqRef.current || controller.signal.aborted) {
+          return;
         }
+
+        const baseSnapshot = pendingOptionBaseRef.current;
+        if (override?.isOptionChange && baseSnapshot) {
+          recordUndoPoint(
+            baseSnapshot.route,
+            override.actionLabel || 'Updated route options',
+            true,
+            {
+              routeName: baseSnapshot.routeName,
+              isCustomName: baseSnapshot.isCustomName,
+              options: baseSnapshot.options,
+            }
+          );
+          pendingOptionBaseRef.current = null;
+        }
+
+        const effectiveIsCustomName = baseSnapshot ? baseSnapshot.isCustomName : isCustomRouteName;
+        const effectiveBaseName = baseSnapshot ? baseSnapshot.routeName : routeName;
+        const nextName =
+          effectiveIsCustomName && effectiveBaseName.trim()
+            ? effectiveBaseName.trim()
+            : computeAutoRouteName(updated, mode, effOptions.bikeType, effOptions.elevationPref);
+        if (!effectiveIsCustomName || !effectiveBaseName.trim()) {
+          setRouteName(nextName);
+          setIsCustomRouteName(false);
+        }
+
+        const namedUpdated: GeneratedRoute = {
+          ...updated,
+          waypoints: preservedWaypoints,
+          name: nextName,
+        };
+        setRoute(namedUpdated);
+        setActiveFavoriteId(null);
+        if (override?.isOptionChange) {
+          clearLoadedStops();
+        }
+        const saved = saveRouteToHistory({
+          id: activeHistoryId ?? undefined,
+          name: nextName,
+          mode,
+          bikeType: effOptions.bikeType,
+          elevationPref: effOptions.elevationPref,
+          route: namedUpdated,
+        });
+        setActiveHistoryId(saved.entry.id);
+        setHistory(saved.history);
       } catch (e: any) {
-        if (seq === recalcSeqRef.current) {
-          setError(e?.message || 'Failed to recalculate route.');
+        if (
+          seq !== recalcSeqRef.current ||
+          controller.signal.aborted ||
+          e?.name === 'AbortError'
+        ) {
+          return;
         }
+        if (override?.isOptionChange && pendingOptionBaseRef.current) {
+          const rollback = pendingOptionBaseRef.current.options;
+          setBikeType(rollback.bikeType);
+          setElevationPref(rollback.elevationPref);
+          setAvoidCities(rollback.avoidCities);
+          setWeatherMode(rollback.weatherMode);
+          pendingOptionBaseRef.current = null;
+          setFailedOptionRetry({
+            options: effOptions,
+            actionLabel: override.actionLabel || 'Updated route options',
+          });
+        }
+        setError(e?.message || 'Failed to recalculate route.');
       } finally {
         if (seq === recalcSeqRef.current) {
           setLoading(false);
+          setLoadingMessage(null);
         }
       }
     },
@@ -571,14 +782,300 @@ export default function App() {
       isCustomRouteName,
       routeName,
       computeAutoRouteName,
+      recordUndoPoint,
+      clearLoadedStops,
     ]
   );
 
+  const applyRoutingOptionChange = useCallback(
+    (partial: Partial<RouteUndoOptions>, actionLabel: string, loadingLabel: string) => {
+      const nextOptions: RouteUndoOptions = {
+        bikeType: partial.bikeType ?? bikeType,
+        elevationPref: partial.elevationPref ?? elevationPref,
+        avoidCities: partial.avoidCities ?? avoidCities,
+        weatherMode: partial.weatherMode ?? weatherMode,
+      };
+
+      if (
+        nextOptions.bikeType === bikeType &&
+        nextOptions.elevationPref === elevationPref &&
+        nextOptions.avoidCities === avoidCities &&
+        nextOptions.weatherMode === weatherMode
+      ) {
+        return;
+      }
+
+      // If user switches back to the original settled options while a re-route is still in flight, just cancel cleanly
+      const pendingBase = pendingOptionBaseRef.current;
+      if (
+        pendingBase &&
+        nextOptions.bikeType === pendingBase.options.bikeType &&
+        nextOptions.elevationPref === pendingBase.options.elevationPref &&
+        nextOptions.avoidCities === pendingBase.options.avoidCities &&
+        nextOptions.weatherMode === pendingBase.options.weatherMode
+      ) {
+        recalcAbortRef.current?.abort();
+        recalcAbortRef.current = null;
+        recalcSeqRef.current += 1;
+        pendingOptionBaseRef.current = null;
+        setBikeType(nextOptions.bikeType);
+        setElevationPref(nextOptions.elevationPref);
+        setAvoidCities(nextOptions.avoidCities);
+        setWeatherMode(nextOptions.weatherMode);
+        setLoading(false);
+        setLoadingMessage(null);
+        setError(null);
+        setFailedOptionRetry(null);
+        return;
+      }
+
+      if (route && route.waypoints.length >= 2 && !pendingOptionBaseRef.current) {
+        pendingOptionBaseRef.current = {
+          route: cloneRouteSnapshot(route),
+          routeName,
+          isCustomName: isCustomRouteName,
+          options: { bikeType, elevationPref, avoidCities, weatherMode },
+        };
+      }
+
+      setBikeType(nextOptions.bikeType);
+      setElevationPref(nextOptions.elevationPref);
+      setAvoidCities(nextOptions.avoidCities);
+      setWeatherMode(nextOptions.weatherMode);
+
+      if (!route || route.waypoints.length < 2) {
+        return;
+      }
+
+      void recalculate(route.waypoints, {
+        options: nextOptions,
+        actionLabel,
+        loadingLabel,
+        isOptionChange: true,
+      });
+    },
+    [
+      bikeType,
+      elevationPref,
+      avoidCities,
+      weatherMode,
+      route,
+      routeName,
+      isCustomRouteName,
+      recalculate,
+    ]
+  );
+
+  const handleSelectBikeType = (nextBike: BikeType) => {
+    applyRoutingOptionChange(
+      { bikeType: nextBike },
+      `Changed bike profile to ${BIKE_TYPE_LABELS[nextBike]}`,
+      `Re-routing (${BIKE_TYPE_LABELS[nextBike]})...`
+    );
+  };
+
+  const handleSelectElevationPref = (nextEle: ElevationPreference) => {
+    applyRoutingOptionChange(
+      { elevationPref: nextEle },
+      `Changed elevation to ${ELEVATION_LABELS[nextEle]}`,
+      `Re-routing (${ELEVATION_LABELS[nextEle]} profile)...`
+    );
+  };
+
+  const handleToggleAvoidCities = (nextAvoid: boolean) => {
+    applyRoutingOptionChange(
+      { avoidCities: nextAvoid },
+      nextAvoid ? 'Enabled Avoid Cities' : 'Disabled Avoid Cities',
+      nextAvoid ? 'Re-routing around cities...' : 'Re-routing direct path...'
+    );
+  };
+
+  const handleSelectWeatherMode = (nextWeather: WeatherMode) => {
+    if (nextWeather === weatherMode) return;
+    if (!route || route.waypoints.length < 2) {
+      setWeatherMode(nextWeather);
+      return;
+    }
+    const prevDamp = resolveIsDampOrCold(weatherMode, weather);
+    const nextDamp = resolveIsDampOrCold(nextWeather, weather);
+    if (nextWeather === 'windy' && prevDamp === nextDamp) {
+      setWeatherMode(nextWeather);
+      setGenerationOptionHint(
+        'Wind direction preference applies on next "Generate Ideal Route" — your current waypoints stay intact.'
+      );
+      return;
+    }
+    applyRoutingOptionChange(
+      { weatherMode: nextWeather },
+      `Changed weather mode to ${WEATHER_MODE_LABELS[nextWeather]}`,
+      `Re-routing (${WEATHER_MODE_LABELS[nextWeather]} conditions)...`
+    );
+  };
+
+  const handleSelectMode = (nextMode: RouteMode) => {
+    if (nextMode === mode) return;
+    setMode(nextMode);
+    if (route) {
+      setGenerationOptionHint(
+        'Route mode applies on next "Generate Ideal Route" — your current waypoints stay intact.'
+      );
+    }
+  };
+
+  const handleChangeTargetDistKm = (nextDist: number) => {
+    if (nextDist === targetDistKm) return;
+    setTargetDistKm(nextDist);
+    if (route) {
+      setGenerationOptionHint(
+        'Target distance applies on next "Generate Ideal Route" — your current waypoints stay intact.'
+      );
+    }
+  };
+
+  const handleToggleIncludePois = (nextVal: boolean) => {
+    if (nextVal === includePois) return;
+    setIncludePois(nextVal);
+    if (route) {
+      setGenerationOptionHint(
+        'POI selection applies on next "Generate Ideal Route" — your current waypoints stay intact.'
+      );
+    }
+  };
+
+  const handleToggleWindAware = (nextVal: boolean) => {
+    if (nextVal === windAware) return;
+    setWindAware(nextVal);
+    if (route) {
+      setGenerationOptionHint(
+        'Wind optimization applies on next "Generate Ideal Route" — your current waypoints stay intact.'
+      );
+    }
+  };
+
+  const handleRetryFailedOptionChange = () => {
+    if (!failedOptionRetry || !route || route.waypoints.length < 2) return;
+    const retryTarget = failedOptionRetry;
+    applyRoutingOptionChange(
+      retryTarget.options,
+      retryTarget.actionLabel,
+      'Retrying re-route with current waypoints...'
+    );
+  };
+
+  const applyDefaultsToPlanner = (source: AppSettings) => {
+    const genChanged =
+      source.defaultMode !== mode ||
+      source.defaultTargetDistKm !== targetDistKm ||
+      source.defaultIncludePois !== includePois ||
+      source.defaultWindAware !== windAware;
+
+    setMode(source.defaultMode);
+    setTargetDistKm(source.defaultTargetDistKm);
+    setIncludePois(source.defaultIncludePois);
+    setWindAware(source.defaultWindAware);
+
+    if (route && genChanged) {
+      setGenerationOptionHint(
+        'Default distance/mode/POI settings apply on next "Generate Ideal Route" — your current waypoints stay intact.'
+      );
+    }
+
+    applyRoutingOptionChange(
+      {
+        bikeType: source.defaultBikeType,
+        elevationPref: source.defaultElevationPref,
+        avoidCities: source.defaultAvoidCities,
+        weatherMode: source.defaultWeatherMode,
+      },
+      'Applied default routing options',
+      'Re-routing with default options...'
+    );
+  };
+
+  const handleApplyDefaultsFromModal = (source: AppSettings) => {
+    applyDefaultsToPlanner(source);
+    setShowSettings(false);
+    setDefaultsNotice('Applied default routing settings.');
+    window.setTimeout(() => setDefaultsNotice(null), 2500);
+  };
+
+  const handleResetFactoryDefaults = () => {
+    const fresh = resetAppSettings();
+    setAppSettings(fresh);
+    applyDefaultsToPlanner(fresh);
+  };
+
+  const handleSaveCurrentAsDefaults = () => {
+    const saved = saveAppSettings({
+      ...appSettings,
+      defaultMode: mode,
+      defaultTargetDistKm: targetDistKm,
+      defaultBikeType: bikeType,
+      defaultElevationPref: elevationPref,
+      defaultWeatherMode: weatherMode,
+      defaultIncludePois: includePois,
+      defaultWindAware: windAware,
+      defaultAvoidCities: avoidCities,
+    });
+    setAppSettings(saved);
+    setDefaultsNotice('Saved current selections as defaults.');
+    window.setTimeout(() => setDefaultsNotice(null), 2500);
+  };
+
   const handleRestoreHistory = (entry: RouteHistoryEntry) => {
+    recalcAbortRef.current?.abort();
+    recalcAbortRef.current = null;
+    recalcSeqRef.current += 1;
+    pendingOptionBaseRef.current = null;
     if (route) {
       recordUndoPoint(route, 'Loaded route from history', false);
     }
     const restored = restoreRouteFromHistory(entry);
+    const autoName = computeAutoRouteName(restored, entry.mode, entry.bikeType, entry.elevationPref);
+    setRoute(restored);
+    setRouteName(entry.name);
+    setIsCustomRouteName(entry.name.trim() !== autoName.trim());
+    setEditingRouteName(false);
+    setPois(entry.poisNearby);
+    setMode(entry.mode);
+    setBikeType(entry.bikeType);
+    setElevationPref(entry.elevationPref);
+    if (entry.waypoints[0]) {
+      const s = entry.waypoints[0];
+      setStartPoint({ lat: s.lat, lon: s.lon, label: s.label });
+      setStartQuery(s.label);
+      setHasStart(true);
+    }
+    if (entry.mode === 'point_to_point' && entry.waypoints.length >= 2) {
+      const e = entry.waypoints[entry.waypoints.length - 1];
+      setEndPoint({ lat: e.lat, lon: e.lon, label: e.label });
+      setEndQuery(e.label);
+    } else {
+      setEndPoint(undefined);
+      setEndQuery('');
+    }
+    setActiveHistoryId(entry.id);
+    setActiveFavoriteId(null);
+    clearLoadedStops();
+    setLoading(false);
+    setLoadingMessage(null);
+    setFailedOptionRetry(null);
+    setGenerationOptionHint(null);
+    setStopStatus(null);
+    setError(null);
+    setSidebarTab('plan');
+    setMobileTab('map');
+  };
+
+  const handleRestoreFavorite = (entry: FavoriteRouteEntry) => {
+    recalcAbortRef.current?.abort();
+    recalcAbortRef.current = null;
+    recalcSeqRef.current += 1;
+    pendingOptionBaseRef.current = null;
+    if (route) {
+      recordUndoPoint(route, 'Loaded favorite route', false);
+    }
+    const restored = restoreRouteFromFavorite(entry);
     setRoute(restored);
     setRouteName(entry.name);
     setIsCustomRouteName(true);
@@ -601,18 +1098,155 @@ export default function App() {
       setEndPoint(undefined);
       setEndQuery('');
     }
-    setActiveHistoryId(entry.id);
+    setActiveFavoriteId(entry.id);
+    setActiveHistoryId(null);
+    clearLoadedStops();
+    setLoading(false);
+    setLoadingMessage(null);
+    setFailedOptionRetry(null);
+    setGenerationOptionHint(null);
     setStopStatus(null);
     setError(null);
     setSidebarTab('plan');
     setMobileTab('map');
   };
 
+  const handleToggleActiveFavorite = () => {
+    if (!route) return;
+    const effectiveName = routeName.trim() || suggestedRouteName || 'WWayfinder Favorite';
+    const res = toggleFavoriteRoute({
+      id: matchedActiveFavorite?.id,
+      name: effectiveName,
+      mode,
+      bikeType,
+      elevationPref,
+      route,
+      sourceHistoryId: activeHistoryId ?? undefined,
+    });
+    if (!res.ok) {
+      showFavoriteFeedback({
+        kind: res.reason === 'limit_reached' ? 'warning' : 'error',
+        message: res.error,
+        showManageAction: true,
+      });
+      return;
+    }
+    setFavorites(res.favorites);
+    if (res.action === 'added') {
+      setActiveFavoriteId(res.entry.id);
+      showFavoriteFeedback(
+        {
+          kind: 'success',
+          message: `Saved to Favorites (${res.favorites.length} / ${MAX_FAVORITE_ROUTES}).`,
+        },
+        3200
+      );
+    } else {
+      setActiveFavoriteId(null);
+      showFavoriteFeedback(
+        {
+          kind: 'success',
+          message: `Removed "${res.entry.name}" from Favorites.`,
+        },
+        2800
+      );
+    }
+  };
+
+  const handleToggleHistoryFavorite = (entry: RouteHistoryEntry) => {
+    const res = toggleFavoriteFromHistoryEntry(entry);
+    if (!res.ok) {
+      showFavoriteFeedback({
+        kind: res.reason === 'limit_reached' ? 'warning' : 'error',
+        message: res.error,
+        showManageAction: true,
+      });
+      return;
+    }
+    setFavorites(res.favorites);
+    if (res.action === 'removed') {
+      if (activeFavoriteId === res.entry.id) {
+        setActiveFavoriteId(null);
+      }
+      showFavoriteFeedback(
+        {
+          kind: 'success',
+          message: `Removed "${res.entry.name}" from Favorites.`,
+        },
+        2800
+      );
+    } else {
+      if (currentRouteFingerprint && res.entry.fingerprint === currentRouteFingerprint) {
+        setActiveFavoriteId(res.entry.id);
+      }
+      showFavoriteFeedback(
+        {
+          kind: 'success',
+          message: `Added "${res.entry.name}" to Favorites (${res.favorites.length} / ${MAX_FAVORITE_ROUTES}).`,
+        },
+        3200
+      );
+    }
+  };
+
+  const handleRenameFavorite = useCallback(
+    (id: string, nextName: string) => {
+      const res = renameFavoriteRoute(id, nextName);
+      if (!res.ok) {
+        showFavoriteFeedback({
+          kind: 'error',
+          message: res.error,
+        });
+        return;
+      }
+      setFavorites(res.favorites);
+      if (res.entry && (activeFavoriteId === id || matchedActiveFavorite?.id === id)) {
+        setRouteName(res.entry.name);
+        setIsCustomRouteName(true);
+        setRoute((prev) => (prev ? { ...prev, name: res.entry!.name } : prev));
+      }
+    },
+    [activeFavoriteId, matchedActiveFavorite, showFavoriteFeedback]
+  );
+
+  const handleDeleteFavorite = (id: string) => {
+    const res = deleteFavoriteRoute(id);
+    if (!res.ok) {
+      showFavoriteFeedback({
+        kind: 'error',
+        message: res.error,
+      });
+      return;
+    }
+    setFavorites(res.favorites);
+    if (activeFavoriteId === id) {
+      setActiveFavoriteId(null);
+    }
+    if (exportFavoriteTarget?.id === id) {
+      setExportFavoriteTarget(null);
+    }
+    if (favoriteNotice?.kind === 'warning') {
+      dismissFavoriteNotice();
+    }
+  };
+
+  const handleOpenExportFavorite = (entry: FavoriteRouteEntry) => {
+    setShowExport(false);
+    setExportFavoriteTarget({ id: entry.id, draftName: entry.name });
+  };
+
   const handleLoadSharedRoute = useCallback(
     async (payload: SharedRoutePayload) => {
+      recalcAbortRef.current?.abort();
+      recalcAbortRef.current = null;
+      recalcSeqRef.current += 1;
+      pendingOptionBaseRef.current = null;
       setShowImportShared(false);
       setLoading(true);
+      setLoadingMessage('Loading shared route...');
       setError(null);
+      setFailedOptionRetry(null);
+      setGenerationOptionHint(null);
       setStopStatus(null);
       setStopCandidates(null);
       setPendingWaypoint(null);
@@ -652,6 +1286,8 @@ export default function App() {
         const named: GeneratedRoute = { ...rebuilt, name: payload.name };
         setRoute(named);
         setPois([]);
+        setActiveFavoriteId(null);
+        clearLoadedStops();
 
         const saved = saveRouteToHistory({
           name: payload.name,
@@ -669,9 +1305,10 @@ export default function App() {
         setError(e?.message || 'Failed to load shared route.');
       } finally {
         setLoading(false);
+        setLoadingMessage(null);
       }
     },
-    []
+    [clearLoadedStops]
   );
 
   useEffect(() => {
@@ -705,6 +1342,9 @@ export default function App() {
       reorderTimerRef.current = null;
     }
     reorderUndoCapturedRef.current = false;
+    recalcAbortRef.current?.abort();
+    recalcAbortRef.current = null;
+    pendingOptionBaseRef.current = null;
     recalcSeqRef.current += 1;
     if (undoToastTimerRef.current !== null) {
       window.clearTimeout(undoToastTimerRef.current);
@@ -712,51 +1352,83 @@ export default function App() {
     }
     setUndoToast(null);
     setLoading(false);
+    setLoadingMessage(null);
+    setFailedOptionRetry(null);
     setError(null);
     setUndoStack(nextStack);
 
+    const restoredOptions = entry.options;
+    const restoredBike = restoredOptions?.bikeType ?? bikeType;
+    const restoredEle = restoredOptions?.elevationPref ?? elevationPref;
+    if (restoredOptions) {
+      setBikeType(restoredOptions.bikeType);
+      setElevationPref(restoredOptions.elevationPref);
+      setAvoidCities(restoredOptions.avoidCities);
+      setWeatherMode(restoredOptions.weatherMode);
+    }
+
     const restored = cloneRouteSnapshot(entry.route);
     const restoredName =
-      entry.routeName || restored.name || computeAutoRouteName(restored);
+      entry.routeName ||
+      restored.name ||
+      computeAutoRouteName(restored, mode, restoredBike, restoredEle);
     const restoredCustom = entry.isCustomName ?? false;
     setRoute(restored);
     setRouteName(restoredName);
     setIsCustomRouteName(restoredCustom);
     setEditingRouteName(false);
+    clearLoadedStops();
 
     if (activeHistoryId) {
       const saved = saveRouteToHistory({
         id: activeHistoryId,
         name: restoredName,
         mode,
-        bikeType,
-        elevationPref,
+        bikeType: restoredBike,
+        elevationPref: restoredEle,
         route: restored,
       });
       setActiveHistoryId(saved.entry.id);
       setHistory(saved.history);
     }
     setStopStatus(`Undid: ${entry.actionLabel}`);
-  }, [undoStack, activeHistoryId, mode, bikeType, elevationPref, computeAutoRouteName]);
+  }, [
+    undoStack,
+    activeHistoryId,
+    mode,
+    bikeType,
+    elevationPref,
+    computeAutoRouteName,
+    clearLoadedStops,
+  ]);
 
   const handleChangeRouteName = useCallback(
     (nextName: string) => {
       setRouteName(nextName);
       setIsCustomRouteName(true);
       const trimmed = nextName.trim();
-      if (route && activeHistoryId && trimmed) {
-        const saved = saveRouteToHistory({
-          id: activeHistoryId,
-          name: trimmed,
-          mode,
-          bikeType,
-          elevationPref,
-          route,
-        });
-        setHistory(saved.history);
+      if (route && trimmed) {
+        setRoute((prev) => (prev ? { ...prev, name: trimmed } : prev));
+        if (activeHistoryId) {
+          const saved = saveRouteToHistory({
+            id: activeHistoryId,
+            name: trimmed,
+            mode,
+            bikeType,
+            elevationPref,
+            route,
+          });
+          setHistory(saved.history);
+        }
+        if (matchedActiveFavorite) {
+          const renamed = renameFavoriteRoute(matchedActiveFavorite.id, trimmed);
+          if (renamed.ok) {
+            setFavorites(renamed.favorites);
+          }
+        }
       }
     },
-    [route, activeHistoryId, mode, bikeType, elevationPref]
+    [route, activeHistoryId, matchedActiveFavorite, mode, bikeType, elevationPref]
   );
 
   const handleResetRouteName = useCallback(() => {
@@ -764,6 +1436,7 @@ export default function App() {
     const autoName = computeAutoRouteName(route);
     setRouteName(autoName);
     setIsCustomRouteName(false);
+    setRoute((prev) => (prev ? { ...prev, name: autoName } : prev));
     if (activeHistoryId) {
       const saved = saveRouteToHistory({
         id: activeHistoryId,
@@ -775,7 +1448,13 @@ export default function App() {
       });
       setHistory(saved.history);
     }
-  }, [route, computeAutoRouteName, activeHistoryId, mode, bikeType, elevationPref]);
+    if (matchedActiveFavorite) {
+      const renamed = renameFavoriteRoute(matchedActiveFavorite.id, autoName);
+      if (renamed.ok) {
+        setFavorites(renamed.favorites);
+      }
+    }
+  }, [route, computeAutoRouteName, activeHistoryId, matchedActiveFavorite, mode, bikeType, elevationPref]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -963,11 +1642,28 @@ export default function App() {
 
   const handleAddStopAlongRoute = async (category: StopCategory) => {
     if (!route || stopLoading) return;
-    setStopLoading(category);
     setStopStatus(null);
     setError(null);
+
+    // Reuse already-fetched stops for this route & category (zero duplicate API calls)
+    const cachedForRoute = routeStopsByCategory[category];
+    if (cachedForRoute && cachedForRoute.length > 0) {
+      setShowMapStops(true);
+      setVisibleStopCategories((prev) => (prev.includes(category) ? prev : [...prev, category]));
+      setStopCandidates({ category, items: cachedForRoute });
+      return;
+    }
+
+    setStopLoading(category);
     try {
-      const items = await findTopStopsAlongRoute(route.coords, route.waypoints, category, 5);
+      const stopLimit = Math.min(12, Math.max(6, Math.round(route.distKm / 8)));
+      const items = await findTopStopsAlongRoute(
+        route.coords,
+        route.waypoints,
+        category,
+        stopLimit,
+        route.cumDistKm
+      );
       if (items.length === 0) {
         const label =
           category === 'water'
@@ -978,6 +1674,9 @@ export default function App() {
         setStopStatus(`No ${label} found within 2.5 km of this route.`);
         return;
       }
+      setRouteStopsByCategory((prev) => ({ ...prev, [category]: items }));
+      setShowMapStops(true);
+      setVisibleStopCategories((prev) => (prev.includes(category) ? prev : [...prev, category]));
       setStopCandidates({ category, items });
     } catch (e: any) {
       setError(e?.message || 'Failed to find stops along route.');
@@ -986,24 +1685,80 @@ export default function App() {
     }
   };
 
-  const handleConfirmStop = async (cand: StopCandidate) => {
-    if (!route) return;
-    recordUndoPoint(route, `Added ${cand.poi.name}`, true);
-    setStopCandidates(null);
-    const wps = [...route.waypoints];
-    wps.splice(cand.insertIndex, 0, {
-      id: `wp-stop-${cand.poi.id}-${Date.now()}`,
-      lat: cand.poi.lat,
-      lon: cand.poi.lon,
-      label: cand.poi.name,
-      isPoi: true,
-    });
-    setPois((prev) =>
-      prev.some((p) => p.id === cand.poi.id) ? prev : [...prev, cand.poi]
+  const handleConfirmStop = useCallback(
+    async (cand: StopCandidate) => {
+      if (!route) return;
+      if (isStopInWaypoints(cand, route.waypoints)) {
+        setStopCandidates(null);
+        setStopStatus(`${cand.poi.name} is already part of your route.`);
+        return;
+      }
+      recordUndoPoint(route, `Added ${cand.poi.name}`, true);
+      setStopCandidates(null);
+      setFocusedStopId(null);
+      const insertIdx = findOptimalWaypointInsertIndex(
+        route.waypoints,
+        cand.poi.lat,
+        cand.poi.lon
+      );
+      const wps = [...route.waypoints];
+      wps.splice(insertIdx, 0, {
+        id: `wp-stop-${cand.poi.id}-${Date.now()}`,
+        lat: cand.poi.lat,
+        lon: cand.poi.lon,
+        label: cand.poi.name,
+        isPoi: true,
+      });
+      setPois((prev) =>
+        prev.some((p) => p.id === cand.poi.id) ? prev : [...prev, cand.poi]
+      );
+      await recalculate(wps);
+      setStopStatus(`Added: ${cand.poi.name} (~${cand.detourKm} km detour)`);
+    },
+    [route, recordUndoPoint, recalculate]
+  );
+
+  const handleFocusStopOnMap = (cand: StopCandidate) => {
+    setShowMapStops(true);
+    setVisibleStopCategories((prev) =>
+      prev.includes(cand.category) ? prev : [...prev, cand.category]
     );
-    await recalculate(wps);
-    setStopStatus(`Added: ${cand.poi.name} (~${cand.detourKm} km detour)`);
+    setFocusedStopId(cand.poi.id);
+    setStopCandidates(null);
+    setMobileTab('map');
   };
+
+  const handleToggleStopCategory = useCallback((cat: StopCategory) => {
+    setVisibleStopCategories((prev) =>
+      prev.includes(cat) ? prev.filter((c) => c !== cat) : [...prev, cat]
+    );
+  }, []);
+
+  const exportFavoriteModalData = useMemo(() => {
+    if (!exportFavoriteTarget) return null;
+    const fav = favorites.find((item) => item.id === exportFavoriteTarget.id);
+    if (!fav) return null;
+    const restored = restoreRouteFromFavorite(fav);
+    const suggestedName = generateRouteName({
+      mode: fav.mode,
+      waypoints: fav.waypoints,
+      poisNearby: fav.poisNearby,
+      coords: fav.coords,
+      distKm: fav.distKm,
+      ascentM: fav.ascentM,
+      bikeType: fav.bikeType,
+      elevationPref: fav.elevationPref,
+      fallbackStartLabel: fav.waypoints[0]?.label,
+    });
+    return {
+      fav,
+      route: restored,
+      draftName: exportFavoriteTarget.draftName,
+      suggestedName,
+    };
+  }, [exportFavoriteTarget, favorites]);
+
+  const isCurrentRouteFavorited = Boolean(matchedActiveFavorite);
 
   return (
     <div className="h-full w-full flex flex-col bg-slate-950 text-slate-100 overflow-hidden">
@@ -1094,8 +1849,43 @@ export default function App() {
             <span className="hidden sm:inline">Undo</span>
           </button>
           <button
+            type="button"
             disabled={!route}
-            onClick={() => setShowExport(true)}
+            onClick={handleToggleActiveFavorite}
+            aria-pressed={isCurrentRouteFavorited}
+            aria-label={
+              isCurrentRouteFavorited
+                ? 'Remove current route from favorites'
+                : 'Save current route to favorites'
+            }
+            title={
+              !route
+                ? 'Generate or load a route to save as favorite'
+                : isCurrentRouteFavorited
+                  ? `Saved in Favorites (${favorites.length} / ${MAX_FAVORITE_ROUTES}) — click to remove`
+                  : `Save to Favorites (${favorites.length} / ${MAX_FAVORITE_ROUTES})`
+            }
+            className={`flex items-center gap-1.5 px-2 py-1.5 sm:px-3 sm:py-2 rounded-xl border text-xs sm:text-sm font-medium transition shrink-0 disabled:opacity-35 disabled:pointer-events-none ${
+              isCurrentRouteFavorited
+                ? 'bg-amber-500/15 hover:bg-amber-500/25 text-amber-200 border-amber-400/50'
+                : 'bg-slate-800 hover:bg-slate-700 text-slate-200 border-slate-700'
+            }`}
+          >
+            <Star
+              className={`w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0 ${
+                isCurrentRouteFavorited ? 'fill-amber-400 text-amber-400' : ''
+              }`}
+            />
+            <span className="hidden md:inline">
+              {isCurrentRouteFavorited ? 'Favorited' : 'Favorite'}
+            </span>
+          </button>
+          <button
+            disabled={!route}
+            onClick={() => {
+              setExportFavoriteTarget(null);
+              setShowExport(true);
+            }}
             className="flex items-center gap-1.5 sm:gap-2 px-2.5 py-1.5 sm:px-4 sm:py-2 rounded-xl bg-sky-500 hover:bg-sky-400 disabled:opacity-40 disabled:pointer-events-none text-slate-950 font-bold text-xs sm:text-sm whitespace-nowrap shrink-0 shadow-lg shadow-sky-500/20 transition"
           >
             <Download className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0" />
@@ -1137,6 +1927,46 @@ export default function App() {
         </div>
       )}
 
+      {/* Global Favorites Notice Banner (visible when Saved Routes panel is not open) */}
+      {favoriteNotice && (
+        <div
+          role="alert"
+          className={`shrink-0 border-b px-3 sm:px-4 py-2 text-xs flex items-center justify-between gap-2 ${
+            mobileTab === 'saved' ? 'hidden' : 'flex'
+          } ${sidebarTab === 'saved' ? 'lg:hidden' : 'lg:flex'} ${
+            favoriteNotice.kind === 'error'
+              ? 'bg-rose-500/15 border-rose-500/40 text-rose-200'
+              : favoriteNotice.kind === 'warning'
+                ? 'bg-amber-500/15 border-amber-400/50 text-amber-200'
+                : 'bg-emerald-500/15 border-emerald-500/40 text-emerald-200'
+          }`}
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+            <span className="truncate sm:whitespace-normal">{favoriteNotice.message}</span>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            {favoriteNotice.showManageAction && (
+              <button
+                type="button"
+                onClick={openFavoritesPanel}
+                className="px-2.5 py-1 rounded-lg bg-amber-400/20 hover:bg-amber-400/30 border border-amber-400/40 text-amber-100 font-semibold text-[11px] whitespace-nowrap transition"
+              >
+                Manage Favorites ({favorites.length} / {MAX_FAVORITE_ROUTES})
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={dismissFavoriteNotice}
+              aria-label="Dismiss favorites notice"
+              className="p-1 text-current opacity-75 hover:opacity-100"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Main Content */}
       <div className="flex-1 flex flex-col lg:flex-row min-h-0 relative">
         {/* Left Sidebar (Desktop) / Tab Panel (Mobile) */}
@@ -1146,29 +1976,53 @@ export default function App() {
           }`}
         >
           {/* Desktop Sidebar Sub-tabs */}
-          <div className="hidden lg:grid grid-cols-2 border-b border-slate-800 bg-slate-900/95 shrink-0 text-xs font-medium">
+          <div className="hidden lg:grid grid-cols-3 border-b border-slate-800 bg-slate-900/95 shrink-0 text-xs font-medium">
             <button
               type="button"
               onClick={() => setSidebarTab('plan')}
-              className={`py-2.5 flex items-center justify-center gap-1.5 border-b-2 transition ${
+              className={`py-2.5 px-1.5 flex items-center justify-center gap-1 border-b-2 transition ${
                 sidebarTab === 'plan'
                   ? 'border-sky-400 text-sky-400 bg-slate-800/40'
                   : 'border-transparent text-slate-400 hover:text-slate-200'
               }`}
             >
-              <RouteIcon className="w-3.5 h-3.5" />
-              <span>Route Plan</span>
+              <RouteIcon className="w-3.5 h-3.5 shrink-0" />
+              <span>Plan</span>
             </button>
             <button
               type="button"
-              onClick={() => setSidebarTab('history')}
-              className={`py-2.5 flex items-center justify-center gap-1.5 border-b-2 transition ${
-                sidebarTab === 'history'
+              onClick={() => {
+                setSidebarTab('saved');
+                setSavedSubTab('favorites');
+              }}
+              className={`py-2.5 px-1.5 flex items-center justify-center gap-1 border-b-2 transition ${
+                sidebarTab === 'saved' && savedSubTab === 'favorites'
+                  ? 'border-amber-400 text-amber-300 bg-slate-800/40'
+                  : 'border-transparent text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              <Star
+                className={`w-3.5 h-3.5 shrink-0 ${
+                  favorites.length > 0 ? 'fill-amber-400 text-amber-400' : ''
+                }`}
+              />
+              <span>
+                Favorites ({favorites.length}/{MAX_FAVORITE_ROUTES})
+              </span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setSidebarTab('saved');
+                setSavedSubTab('history');
+              }}
+              className={`py-2.5 px-1.5 flex items-center justify-center gap-1 border-b-2 transition ${
+                sidebarTab === 'saved' && savedSubTab === 'history'
                   ? 'border-sky-400 text-sky-400 bg-slate-800/40'
                   : 'border-transparent text-slate-400 hover:text-slate-200'
               }`}
             >
-              <History className="w-3.5 h-3.5" />
+              <History className="w-3.5 h-3.5 shrink-0" />
               <span>History ({history.length})</span>
             </button>
           </div>
@@ -1176,7 +2030,7 @@ export default function App() {
             {/* PLAN SECTION */}
             <div
               className={
-                sidebarTab === 'history'
+                sidebarTab === 'saved'
                   ? mobileTab === 'plan'
                     ? 'space-y-4 lg:hidden'
                     : 'hidden'
@@ -1188,7 +2042,7 @@ export default function App() {
               {/* Mode Toggle */}
               <div className="grid grid-cols-2 gap-1.5 p-1 bg-slate-950 rounded-xl border border-slate-800">
                 <button
-                  onClick={() => setMode('roundtrip')}
+                  onClick={() => handleSelectMode('roundtrip')}
                   className={`py-1.5 rounded-lg text-xs font-medium transition ${
                     mode === 'roundtrip'
                       ? 'bg-sky-500 text-slate-950 font-semibold'
@@ -1198,7 +2052,7 @@ export default function App() {
                   Round-Trip Loop
                 </button>
                 <button
-                  onClick={() => setMode('point_to_point')}
+                  onClick={() => handleSelectMode('point_to_point')}
                   className={`py-1.5 rounded-lg text-xs font-medium transition ${
                     mode === 'point_to_point'
                       ? 'bg-sky-500 text-slate-950 font-semibold'
@@ -1307,7 +2161,7 @@ export default function App() {
                     max={120}
                     step={5}
                     value={targetDistKm}
-                    onChange={(e) => setTargetDistKm(Number(e.target.value))}
+                    onChange={(e) => handleChangeTargetDistKm(Number(e.target.value))}
                     className="w-full accent-sky-500"
                   />
                 </div>
@@ -1327,7 +2181,8 @@ export default function App() {
                   ).map((b) => (
                     <button
                       key={b.id}
-                      onClick={() => setBikeType(b.id)}
+                      onClick={() => handleSelectBikeType(b.id)}
+                      aria-pressed={bikeType === b.id}
                       className={`py-2 px-2.5 rounded-lg text-xs border text-left transition ${
                         bikeType === b.id
                           ? 'bg-sky-500/15 border-sky-400 text-sky-300 font-semibold'
@@ -1350,7 +2205,8 @@ export default function App() {
                   {(['flat', 'rolling', 'hilly'] as ElevationPreference[]).map((ev) => (
                     <button
                       key={ev}
-                      onClick={() => setElevationPref(ev)}
+                      onClick={() => handleSelectElevationPref(ev)}
+                      aria-pressed={elevationPref === ev}
                       className={`py-1.5 rounded-lg text-xs capitalize border transition ${
                         elevationPref === ev
                           ? 'bg-sky-500/15 border-sky-400 text-sky-300 font-semibold'
@@ -1379,7 +2235,7 @@ export default function App() {
                 <input
                   type="checkbox"
                   checked={avoidCities}
-                  onChange={(e) => setAvoidCities(e.target.checked)}
+                  onChange={(e) => handleToggleAvoidCities(e.target.checked)}
                   className="accent-sky-500 w-4 h-4 mt-0.5 shrink-0"
                 />
               </label>
@@ -1433,7 +2289,8 @@ export default function App() {
                             <button
                               key={w.id}
                               type="button"
-                              onClick={() => setWeatherMode(w.id)}
+                              onClick={() => handleSelectWeatherMode(w.id)}
+                              aria-pressed={weatherMode === w.id}
                               className={`py-1.5 px-1 rounded-lg text-[11px] border flex flex-col items-center gap-0.5 transition ${
                                 weatherMode === w.id
                                   ? 'bg-sky-500/15 border-sky-400 text-sky-300 font-semibold'
@@ -1466,7 +2323,7 @@ export default function App() {
                       <input
                         type="checkbox"
                         checked={includePois}
-                        onChange={(e) => setIncludePois(e.target.checked)}
+                        onChange={(e) => handleToggleIncludePois(e.target.checked)}
                         className="accent-sky-500 w-4 h-4"
                       />
                     </label>
@@ -1492,7 +2349,7 @@ export default function App() {
                         <input
                           type="checkbox"
                           checked={windAware}
-                          onChange={(e) => setWindAware(e.target.checked)}
+                          onChange={(e) => handleToggleWindAware(e.target.checked)}
                           className="accent-sky-500 w-4 h-4 mt-0.5 shrink-0"
                         />
                       </label>
@@ -1535,6 +2392,24 @@ export default function App() {
                 )}
               </div>
 
+              {/* Subtle hint when generation-only options are adjusted on an existing route */}
+              {route && generationOptionHint && (
+                <div
+                  role="status"
+                  className="p-2.5 rounded-xl bg-sky-500/10 border border-sky-500/30 text-[11px] text-sky-200 flex items-start justify-between gap-2"
+                >
+                  <span className="leading-snug">{generationOptionHint}</span>
+                  <button
+                    type="button"
+                    onClick={() => setGenerationOptionHint(null)}
+                    aria-label="Dismiss hint"
+                    className="text-sky-300/80 hover:text-sky-100 shrink-0"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              )}
+
               {/* Generate Button */}
               <button
                 onClick={handleGenerate}
@@ -1544,7 +2419,7 @@ export default function App() {
                 {loading ? (
                   <>
                     <Loader2 className="w-4 h-4 animate-spin" />
-                    Generating Route...
+                    {loadingMessage || 'Generating Route...'}
                   </>
                 ) : (
                   <>
@@ -1555,8 +2430,20 @@ export default function App() {
               </button>
 
               {error && (
-                <div className="p-2.5 rounded-xl bg-rose-500/15 border border-rose-500/40 text-xs text-rose-300">
-                  {error}
+                <div
+                  role="alert"
+                  className="p-2.5 rounded-xl bg-rose-500/15 border border-rose-500/40 text-xs text-rose-300 flex items-center justify-between gap-2"
+                >
+                  <span className="leading-snug">{error}</span>
+                  {failedOptionRetry && route && (
+                    <button
+                      type="button"
+                      onClick={handleRetryFailedOptionChange}
+                      className="px-2.5 py-1 rounded-lg bg-rose-500/25 hover:bg-rose-500/35 border border-rose-400/40 text-rose-100 font-semibold text-[11px] shrink-0 transition"
+                    >
+                      Retry
+                    </button>
+                  )}
                 </div>
               )}
             </div>
@@ -1565,7 +2452,7 @@ export default function App() {
             {route && (
               <div
                 className={`pt-3 border-t border-slate-800 space-y-2.5 ${
-                  sidebarTab === 'history'
+                  sidebarTab === 'saved'
                     ? mobileTab === 'waypoints'
                       ? 'block lg:hidden'
                       : 'hidden'
@@ -1581,6 +2468,28 @@ export default function App() {
                       Route Name
                     </span>
                     <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={handleToggleActiveFavorite}
+                        aria-pressed={isCurrentRouteFavorited}
+                        className={`text-[11px] flex items-center gap-1 transition ${
+                          isCurrentRouteFavorited
+                            ? 'text-amber-300 hover:text-amber-200 font-medium'
+                            : 'text-slate-300 hover:text-amber-300'
+                        }`}
+                        title={
+                          isCurrentRouteFavorited
+                            ? 'Remove route from favorites'
+                            : 'Save route to favorites'
+                        }
+                      >
+                        <Star
+                          className={`w-3 h-3 ${
+                            isCurrentRouteFavorited ? 'fill-amber-400 text-amber-400' : ''
+                          }`}
+                        />
+                        <span>{isCurrentRouteFavorited ? 'Saved' : 'Favorite'}</span>
+                      </button>
                       {suggestedRouteName &&
                         (routeName || suggestedRouteName).trim() !== suggestedRouteName.trim() && (
                           <button
@@ -1814,96 +2723,30 @@ export default function App() {
               </div>
             )}
 
-            {/* HISTORY SECTION */}
+            {/* SAVED ROUTES (FAVORITES & HISTORY) SECTION */}
             <div
-              className={`space-y-3 ${mobileTab === 'history' ? 'block' : 'hidden'} ${
-                sidebarTab === 'history' ? 'lg:block' : 'lg:hidden'
+              className={`${mobileTab === 'saved' ? 'block' : 'hidden'} ${
+                sidebarTab === 'saved' ? 'lg:block' : 'lg:hidden'
               }`}
             >
-              <div className="flex items-center justify-between gap-2">
-                <div>
-                  <h2 className="text-sm font-semibold text-slate-100 flex items-center gap-1.5">
-                    <History className="w-4 h-4 text-sky-400" />
-                    Saved Routes (Last 10)
-                  </h2>
-                  <p className="text-[11px] text-slate-400 mt-0.5">
-                    Automatically saved locally after generation or editing.
-                  </p>
-                </div>
-                {history.length > 0 && (
-                  <button
-                    type="button"
-                    onClick={handleClearHistory}
-                    className="px-2.5 py-1 text-[11px] font-medium rounded-lg border border-slate-700 text-slate-300 hover:text-rose-300 hover:border-rose-500/40 hover:bg-rose-500/10 transition shrink-0"
-                  >
-                    Clear All
-                  </button>
-                )}
-              </div>
-
-              {history.length === 0 ? (
-                <div className="rounded-xl border border-dashed border-slate-700/80 bg-slate-950/50 p-5 text-center space-y-1.5">
-                  <History className="w-6 h-6 text-slate-500 mx-auto" />
-                  <p className="text-xs font-medium text-slate-300">No saved routes yet</p>
-                  <p className="text-[11px] text-slate-500">
-                    Generate a route to save it here automatically. Up to 10 recent routes are kept.
-                  </p>
-                </div>
-              ) : (
-                <div className="space-y-2">
-                  {history.map((entry) => {
-                    const isActive = activeHistoryId === entry.id;
-                    return (
-                      <div
-                        key={entry.id}
-                        className={`rounded-xl border transition flex items-stretch overflow-hidden ${
-                          isActive
-                            ? 'bg-sky-500/10 border-sky-500/60 shadow-sm shadow-sky-950/40'
-                            : 'bg-slate-950/60 border-slate-800 hover:border-slate-700'
-                        }`}
-                      >
-                        <button
-                          type="button"
-                          onClick={() => handleRestoreHistory(entry)}
-                          className="flex-1 min-w-0 p-3 text-left hover:bg-slate-800/30 transition space-y-1.5"
-                        >
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="text-xs font-semibold text-slate-100 truncate">
-                              {entry.name}
-                            </span>
-                            {isActive && (
-                              <span className="text-[10px] font-semibold uppercase tracking-wide px-1.5 py-0.5 rounded bg-sky-500/20 text-sky-300 border border-sky-500/30 shrink-0">
-                                Loaded
-                              </span>
-                            )}
-                          </div>
-                          <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[11px] text-slate-300">
-                            <span className="font-semibold text-sky-300">
-                              {entry.distKm.toFixed(1)} km
-                            </span>
-                            <span className="text-emerald-300">↑ {entry.ascentM} m</span>
-                            <span className="capitalize text-slate-400">{entry.bikeType}</span>
-                            <span className="capitalize text-slate-400">{entry.elevationPref}</span>
-                            <span className="text-slate-400">{entry.waypoints.length} pts</span>
-                          </div>
-                          <div className="text-[10px] text-slate-500">
-                            {new Date(entry.createdAt).toLocaleString()}
-                          </div>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => handleDeleteHistoryEntry(entry.id)}
-                          aria-label={`Delete ${entry.name}`}
-                          title="Delete saved route"
-                          className="px-3 flex items-center justify-center border-l border-slate-800/80 text-slate-400 hover:text-rose-300 hover:bg-rose-500/10 transition text-xs shrink-0"
-                        >
-                          ✕
-                        </button>
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
+              <SavedRoutesPanel
+                activeSubTab={savedSubTab}
+                onChangeSubTab={setSavedSubTab}
+                favorites={favorites}
+                history={history}
+                activeFavoriteId={matchedActiveFavorite?.id ?? activeFavoriteId}
+                activeHistoryId={activeHistoryId}
+                notice={favoriteNotice}
+                onDismissNotice={dismissFavoriteNotice}
+                onLoadFavorite={handleRestoreFavorite}
+                onExportFavorite={handleOpenExportFavorite}
+                onRenameFavorite={handleRenameFavorite}
+                onDeleteFavorite={handleDeleteFavorite}
+                onLoadHistory={handleRestoreHistory}
+                onToggleHistoryFavorite={handleToggleHistoryFavorite}
+                onDeleteHistory={handleDeleteHistoryEntry}
+                onClearHistory={handleClearHistory}
+              />
             </div>
           </div>
         </aside>
@@ -1933,6 +2776,14 @@ export default function App() {
                   : [])
               }
               pois={pois}
+              stopCandidates={allLoadedStopCandidates}
+              showStops={showMapStops}
+              onToggleShowStops={() => setShowMapStops((v) => !v)}
+              visibleStopCategories={visibleStopCategories}
+              onToggleStopCategory={handleToggleStopCategory}
+              focusedStopId={focusedStopId}
+              onSelectStopCandidate={(cand) => setFocusedStopId(cand.poi.id)}
+              onAddStopCandidate={handleConfirmStop}
               photos={routePhotos}
               showPhotos={showPhotos && appSettings.photosEnabled}
               onSelectPhoto={(photo) => {
@@ -1951,6 +2802,18 @@ export default function App() {
               onUndo={handleUndo}
               isVisible={mobileTab === 'map'}
             />
+
+            {/* Non-destructive Re-Routing Loading Pill on Map (keeps map & waypoints visible) */}
+            {loading && route && (
+              <div
+                role="status"
+                aria-live="polite"
+                className="absolute top-3 left-1/2 -translate-x-1/2 z-[430] flex items-center gap-2 px-3 py-1.5 rounded-full bg-slate-900/95 border border-sky-400/50 text-xs font-medium text-sky-200 shadow-2xl whitespace-nowrap max-w-[90vw]"
+              >
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-sky-400 shrink-0" />
+                <span className="truncate">{loadingMessage || 'Recalculating route...'}</span>
+              </div>
+            )}
 
             {/* Floating Map Add-Waypoint Overlay (Tap map OR search by address/spot) */}
             {addMode && (
@@ -2116,20 +2979,26 @@ export default function App() {
           <span>Waypoints {route ? `(${route.waypoints.length})` : ''}</span>
         </button>
         <button
-          onClick={() => setMobileTab('history')}
+          onClick={() => setMobileTab('saved')}
           className={`flex flex-col items-center justify-center gap-0.5 ${
-            mobileTab === 'history' ? 'text-sky-400 font-semibold' : 'text-slate-400'
+            mobileTab === 'saved' ? 'text-amber-300 font-semibold' : 'text-slate-400'
           }`}
         >
-          <History className="w-4 h-4" />
-          <span>History {history.length > 0 ? `(${history.length})` : ''}</span>
+          <Star
+            className={`w-4 h-4 ${
+              mobileTab === 'saved' || favorites.length > 0 ? 'fill-amber-400 text-amber-400' : ''
+            }`}
+          />
+          <span>
+            Saved {favorites.length > 0 ? `(${favorites.length}/${MAX_FAVORITE_ROUTES})` : history.length > 0 ? `(${history.length})` : ''}
+          </span>
         </button>
       </nav>
 
       {stopCandidates && (
         <div className="fixed inset-0 z-[1000] bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="bg-slate-900 border border-slate-700 rounded-2xl max-w-md w-full p-5 shadow-2xl space-y-3">
-            <div className="flex items-center justify-between">
+          <div className="bg-slate-900 border border-slate-700 rounded-2xl max-w-md w-full max-h-[85vh] overflow-y-auto p-5 shadow-2xl space-y-3">
+            <div className="flex items-center justify-between gap-2">
               <h3 className="text-base font-semibold text-slate-100">
                 {stopCandidates.category === 'water'
                   ? 'Select Water Refill Stop'
@@ -2138,35 +3007,87 @@ export default function App() {
                     : 'Select Bakery / Café Stop'}
               </h3>
               <button
+                type="button"
                 onClick={() => setStopCandidates(null)}
+                aria-label="Close stop selection"
                 className="p-1.5 rounded-lg text-slate-400 hover:text-slate-100 hover:bg-slate-800"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
             <p className="text-xs text-slate-400">
-              Top {stopCandidates.items.length} options along your route:
+              {stopCandidates.items.length} options along your route (also shown on the map):
             </p>
             <div className="space-y-2">
-              {stopCandidates.items.map((cand) => (
-                <button
-                  key={cand.poi.id}
-                  onClick={() => handleConfirmStop(cand)}
-                  className="w-full text-left flex items-center justify-between gap-3 p-3 rounded-xl bg-slate-950 hover:bg-slate-800 border border-slate-800 hover:border-sky-500/50 transition"
-                >
-                  <div className="min-w-0">
-                    <div className="text-sm font-semibold text-slate-100 truncate">
-                      {cand.poi.name}
+              {stopCandidates.items.map((cand) => {
+                const alreadyInRoute = route
+                  ? isStopInWaypoints(cand, route.waypoints)
+                  : false;
+                return (
+                  <div
+                    key={cand.poi.id}
+                    className={`flex items-center justify-between gap-2 p-3 rounded-xl border transition ${
+                      focusedStopId === cand.poi.id
+                        ? 'bg-sky-500/10 border-sky-400/60'
+                        : 'bg-slate-950 border-slate-800 hover:border-slate-700'
+                    }`}
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="text-sm font-semibold text-slate-100 truncate">
+                        {cand.poi.name}
+                      </div>
+                      <div className="text-xs text-slate-400 mt-0.5">
+                        km {cand.routeKm.toFixed(1)} (~{cand.routePct}%) ·{' '}
+                        {cand.distanceFromRouteM <= 30
+                          ? 'on route'
+                          : `+${cand.detourKm} km detour`}
+                      </div>
+                      {cand.openingHours && (
+                        <div className="text-[11px] text-slate-500 truncate mt-0.5">
+                          Hours: {cand.openingHours}
+                        </div>
+                      )}
                     </div>
-                    <div className="text-xs text-slate-400 mt-0.5">
-                      ~{cand.routePct}% into ride · +{cand.detourKm} km detour
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => handleFocusStopOnMap(cand)}
+                        aria-label={`Show ${cand.poi.name} on map`}
+                        title="Center & highlight on map"
+                        className="p-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 transition"
+                      >
+                        <MapPin className="w-3.5 h-3.5 text-sky-400" />
+                      </button>
+                      {alreadyInRoute ? (
+                        <span className="text-xs font-semibold px-2.5 py-1.5 rounded-lg bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+                          ✓ In Route
+                        </span>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => handleConfirmStop(cand)}
+                          className="text-xs font-semibold px-2.5 py-1.5 rounded-lg bg-sky-500/15 hover:bg-sky-500/25 text-sky-300 border border-sky-500/30 transition"
+                        >
+                          Add
+                        </button>
+                      )}
                     </div>
                   </div>
-                  <span className="shrink-0 text-xs font-semibold px-2.5 py-1 rounded-lg bg-sky-500/15 text-sky-300 border border-sky-500/30">
-                    Add
-                  </span>
-                </button>
-              ))}
+                );
+              })}
+            </div>
+            <div className="pt-1 border-t border-slate-800 flex items-center justify-between gap-2 text-[11px] text-slate-400">
+              <span>Markers stay visible on the map until toggled off.</span>
+              <button
+                type="button"
+                onClick={() => {
+                  setStopCandidates(null);
+                  setMobileTab('map');
+                }}
+                className="text-sky-400 hover:text-sky-300 font-medium shrink-0"
+              >
+                View on Map
+              </button>
             </div>
           </div>
         </div>
@@ -2384,6 +3305,34 @@ export default function App() {
           onChangeRouteName={handleChangeRouteName}
           onResetRouteName={handleResetRouteName}
           onClose={() => setShowExport(false)}
+        />
+      )}
+
+      {exportFavoriteModalData && (
+        <ExportModal
+          route={exportFavoriteModalData.route}
+          routeName={exportFavoriteModalData.draftName}
+          suggestedName={exportFavoriteModalData.suggestedName}
+          mode={exportFavoriteModalData.fav.mode}
+          bikeType={exportFavoriteModalData.fav.bikeType}
+          elevationPref={exportFavoriteModalData.fav.elevationPref}
+          onChangeRouteName={(nextName) => {
+            setExportFavoriteTarget({ id: exportFavoriteModalData.fav.id, draftName: nextName });
+            if (nextName.trim()) {
+              handleRenameFavorite(exportFavoriteModalData.fav.id, nextName);
+            }
+          }}
+          onResetRouteName={() => {
+            setExportFavoriteTarget({
+              id: exportFavoriteModalData.fav.id,
+              draftName: exportFavoriteModalData.suggestedName,
+            });
+            handleRenameFavorite(
+              exportFavoriteModalData.fav.id,
+              exportFavoriteModalData.suggestedName
+            );
+          }}
+          onClose={() => setExportFavoriteTarget(null)}
         />
       )}
 

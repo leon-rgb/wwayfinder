@@ -1,11 +1,14 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { RouteRequestConfig, Waypoint, WeatherData } from '../types';
 import {
+  buildBrouterSafetyParams,
   buildBrouterTerrainParams,
   buildGpx,
   buildTcx,
   buildUrbanSoftNogos,
   generateSmartRoute,
+  MAX_SMART_ROUTE_BROUTER_CALLS,
+  repairMisplacedRoadViaPoints,
   routeFromWaypoints,
   selectBrouterProfile,
   selectFallbackBrouterProfile,
@@ -716,5 +719,191 @@ describe('routeFromWaypoints and generateSmartRoute', () => {
 
     expect(route.distKm).toBeGreaterThanOrEqual(26);
     expect(route.distKm).toBeLessThanOrEqual(34);
+  });
+
+  it('aborts routeFromWaypoints immediately when AbortSignal is aborted without retrying', async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+
+    const preAborted = new AbortController();
+    preAborted.abort();
+
+    const wps: Waypoint[] = [
+      { id: 'wp-start', lat: 48.86, lon: 9.18, label: 'Start' },
+      { id: 'wp-end', lat: 48.9, lon: 9.22, label: 'End' },
+    ];
+
+    await expect(
+      routeFromWaypoints(wps, 'gravel', false, [], 'Ride', 'rolling', undefined, false, preAborted.signal)
+    ).rejects.toMatchObject({ name: 'AbortError' });
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    const inFlightController = new AbortController();
+    fetchMock.mockImplementationOnce((_url: string, init?: RequestInit) => {
+      return new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => {
+          reject(new DOMException('Aborted', 'AbortError'));
+        });
+        inFlightController.abort();
+      });
+    });
+
+    const promise = routeFromWaypoints(
+      wps,
+      'mtb',
+      false,
+      [],
+      'Ride',
+      'hilly',
+      undefined,
+      false,
+      inFlightController.signal
+    );
+
+    await expect(promise).rejects.toMatchObject({ name: 'AbortError' });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('builds verified BRouter safety params conservatively for supported profiles only', () => {
+    expect(buildBrouterSafetyParams('race', 'fastbike-lowtraffic', false, true)).toBe(
+      '&profile:avoid_unsafe=1'
+    );
+    expect(buildBrouterSafetyParams('race', 'fastbike-lowtraffic', true, false)).toBe(
+      '&profile:avoid_unsafe=1'
+    );
+    expect(buildBrouterSafetyParams('asphalt_tour', 'fastbike-verylowtraffic', false, false)).toBe(
+      '&profile:avoid_unsafe=1'
+    );
+    expect(buildBrouterSafetyParams('race', 'fastbike-lowtraffic', false, false)).toBe('');
+    expect(buildBrouterSafetyParams('race', 'fastbike', true, true)).toBe('');
+    expect(buildBrouterSafetyParams('mtb', 'mtb', true, true)).toBe('');
+  });
+
+  it('never deletes or modifies manual waypoints and never collapses a loop below 5 total waypoints in snapWaypointsOutOfSpurs', () => {
+    // Track with TWO separate side-bulges — one on a manual waypoint, one on a geometric waypoint
+    const coords: [number, number, number][] = [];
+    const cumDistKm: number[] = [];
+    let acc = 0;
+    const pushPt = (lon: number, lat: number) => {
+      if (coords.length > 0) {
+        const prev = coords[coords.length - 1];
+        acc += Math.hypot((lon - prev[0]) * 73.2, (lat - prev[1]) * 111.3);
+      }
+      coords.push([lon, lat, 280]);
+      cumDistKm.push(acc);
+    };
+
+    for (let i = 0; i <= 25; i++) pushPt(9.25, 48.86 + i * 0.001);
+    // Bulge 1 around wp-custom-1
+    for (let i = 1; i <= 6; i++) pushPt(9.25 + i * 0.0015, 48.885);
+    for (let i = 1; i <= 2; i++) pushPt(9.259, 48.885 + i * 0.001);
+    for (let i = 1; i <= 6; i++) pushPt(9.259 - i * 0.0015, 48.887);
+    for (let i = 1; i <= 20; i++) pushPt(9.25, 48.887 + i * 0.001);
+    // Bulge 2 around geometric wp-2
+    for (let i = 1; i <= 6; i++) pushPt(9.25 + i * 0.0015, 48.907);
+    for (let i = 1; i <= 2; i++) pushPt(9.259, 48.907 + i * 0.001);
+    for (let i = 1; i <= 6; i++) pushPt(9.259 - i * 0.0015, 48.909);
+    for (let i = 1; i <= 25; i++) pushPt(9.25, 48.909 + i * 0.001);
+
+    const wps: Waypoint[] = [
+      { id: 'wp-start', lat: 48.86, lon: 9.25, label: 'Start' },
+      { id: 'wp-custom-1', lat: 48.886, lon: 9.259, label: 'Manual Pin' },
+      { id: 'wp-2', lat: 48.908, lon: 9.259, label: 'Via Point 2' },
+      { id: 'wp-3', lat: 48.934, lon: 9.25, label: 'Via Point 3' },
+      { id: 'wp-end', lat: 48.86, lon: 9.25, label: 'Finish' },
+    ];
+
+    const res = snapWaypointsOutOfSpurs(wps, coords, cumDistKm);
+    // Manual pin is 100% preserved untouched
+    const manual = res.waypoints.find((w) => w.id === 'wp-custom-1');
+    expect(manual).toEqual(wps[1]);
+    // Loop NEVER collapses below 5 total waypoints
+    expect(res.waypoints.length).toBeGreaterThanOrEqual(5);
+  });
+
+  it('repairs misplaced offroad auto-generated via points for race bikes while protecting manual waypoints', () => {
+    const coords: [number, number, number][] = [];
+    const surfaces: ('asphalt' | 'gravel')[] = [];
+    const cumDistKm: number[] = [];
+    for (let i = 0; i <= 40; i++) {
+      coords.push([9.18 + i * 0.0015, 48.86 + Math.sin(i / 10) * 0.015, 300]);
+      cumDistKm.push(i * 0.15);
+      // Local gravel patch around indices 18..22 (auto via-point landed on dirt)
+      surfaces.push(i >= 18 && i <= 22 ? 'gravel' : 'asphalt');
+    }
+
+    const autoWps: Waypoint[] = [
+      { id: 'wp-start', lat: coords[0][1], lon: coords[0][0], label: 'Start' },
+      { id: 'wp-1', lat: coords[20][1], lon: coords[20][0], label: 'Via Point 1' },
+      { id: 'wp-2', lat: coords[32][1], lon: coords[32][0], label: 'Via Point 2' },
+      { id: 'wp-end', lat: coords[40][1], lon: coords[40][0], label: 'Finish' },
+    ];
+
+    const repaired = repairMisplacedRoadViaPoints(autoWps, coords, surfaces, cumDistKm, 'race');
+    expect(repaired.changed).toBe(true);
+    expect(repaired.waypoints[1].lat).not.toBe(autoWps[1].lat);
+
+    // Does NOT modify manual waypoints
+    const manualWps = autoWps.map((w) =>
+      w.id === 'wp-1' ? { ...w, id: 'wp-custom-user-dirt' } : w
+    );
+    const untouchedManual = repairMisplacedRoadViaPoints(
+      manualWps,
+      coords,
+      surfaces,
+      cumDistKm,
+      'race'
+    );
+    expect(untouchedManual.changed).toBe(false);
+
+    // Does NOT alter gravel bike routes
+    const untouchedGravel = repairMisplacedRoadViaPoints(
+      autoWps,
+      coords,
+      surfaces,
+      cumDistKm,
+      'gravel'
+    );
+    expect(untouchedGravel.changed).toBe(false);
+  });
+
+  it('uses a 5-via-point Hexagon (7 waypoints) for >= 70 km routes, respects disableRegionalAnchors, and enforces hard BRouter call cap', async () => {
+    let brouterCalls = 0;
+    const fetchMock = vi.fn().mockImplementation((url: string) => {
+      if (url.includes('api.open-meteo.com/v1/elevation')) {
+        const count = (new URL(url).searchParams.get('latitude') || '').split(',').length;
+        return Promise.resolve(
+          new Response(JSON.stringify({ elevation: new Array(count).fill(300) }), { status: 200 })
+        );
+      }
+      brouterCalls++;
+      // Deliberately return off-target, failing gravel route to stress-test the hard call cap
+      return Promise.resolve(makeMockBrouterResponse(52000, 12000));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const route = await generateSmartRoute(
+      {
+        mode: 'roundtrip',
+        start: { lat: 48.8612, lon: 9.1855, label: 'Kornwestheim' },
+        targetDistKm: 80,
+        elevationPref: 'hilly',
+        bikeType: 'race',
+        weatherMode: 'sunny_dry',
+        includePois: true,
+        windAware: false,
+        avoidCities: true,
+        disableRegionalAnchors: true,
+      },
+      null,
+      []
+    );
+
+    // 5 via points + Start + End = 7 waypoints
+    expect(route.waypoints).toHaveLength(7);
+    // No DE regional anchors used when disableRegionalAnchors is true
+    expect(route.waypoints.some((w) => w.id.includes('anchor-'))).toBe(false);
+    // Hard BRouter call cap strictly enforced
+    expect(brouterCalls).toBeLessThanOrEqual(MAX_SMART_ROUTE_BROUTER_CALLS);
   });
 });

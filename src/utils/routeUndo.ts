@@ -1,12 +1,25 @@
-import type { GeneratedRoute } from '../types';
+import type {
+  BikeType,
+  ElevationPreference,
+  GeneratedRoute,
+  WeatherMode,
+} from '../types';
 
 export const MAX_UNDO_STEPS = 20;
+
+export interface RouteUndoOptions {
+  bikeType: BikeType;
+  elevationPref: ElevationPreference;
+  avoidCities: boolean;
+  weatherMode: WeatherMode;
+}
 
 export interface RouteUndoEntry {
   route: GeneratedRoute;
   actionLabel: string;
   routeName?: string;
   isCustomName?: boolean;
+  options?: RouteUndoOptions;
 }
 
 export function cloneRouteSnapshot(route: GeneratedRoute): GeneratedRoute {
@@ -22,7 +35,11 @@ export function pushUndoSnapshot(
   route: GeneratedRoute,
   actionLabel: string,
   maxSteps = MAX_UNDO_STEPS,
-  nameMeta?: { routeName?: string; isCustomName?: boolean }
+  meta?: {
+    routeName?: string;
+    isCustomName?: boolean;
+    options?: RouteUndoOptions;
+  }
 ): RouteUndoEntry[] {
   if (maxSteps <= 0) return [];
   const next = [
@@ -30,8 +47,9 @@ export function pushUndoSnapshot(
     {
       route: cloneRouteSnapshot(route),
       actionLabel,
-      ...(nameMeta?.routeName !== undefined ? { routeName: nameMeta.routeName } : {}),
-      ...(nameMeta?.isCustomName !== undefined ? { isCustomName: nameMeta.isCustomName } : {}),
+      ...(meta?.routeName !== undefined ? { routeName: meta.routeName } : {}),
+      ...(meta?.isCustomName !== undefined ? { isCustomName: meta.isCustomName } : {}),
+      ...(meta?.options ? { options: { ...meta.options } } : {}),
     },
   ];
   return next.length > maxSteps ? next.slice(next.length - maxSteps) : next;

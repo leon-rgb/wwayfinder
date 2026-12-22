@@ -1,4 +1,4 @@
-import type { BikeType, SurfaceBreakdown, SurfaceCategory } from '../types';
+import type { BikeType, ElevationPreference, SurfaceBreakdown, SurfaceCategory } from '../types';
 
 export interface CategoryQualityCriteria {
   bikeType: BikeType;
@@ -33,6 +33,23 @@ export interface RouteSurfaceMetrics {
   offroadPct: number;
   cobblesPct: number;
   otherPct: number;
+  /** % of route distance where OSM omitted an explicit `surface=` tag */
+  unknownSurfacePct?: number;
+}
+
+export interface RouteGeometryMetrics {
+  /** % of route length within 40 m of another segment >= 0.35 km away along track */
+  overlapPct: number;
+  /** Number of sharp >= 150 deg U-turns outside 200 m of start/finish */
+  uTurnCount: number;
+  /** Number of out-and-back dead-end spurs >= 1.5 km one-way */
+  longSpurCount: number;
+  /** Isoperimetric circularity 4*pi*Area/Perimeter^2 (1.0 = circle, <0.12 = lollipop/out-and-back) */
+  circularity: number;
+  /** Number of steep >= 8% ramps over 100 m windows */
+  steepRampCount: number;
+  /** 0..100 score where higher means a clean, open loop with minimal overlap/U-turns */
+  geometryScore: number;
 }
 
 export interface RouteCivilizationMetrics {
@@ -72,6 +89,7 @@ export interface RouteQualityReport {
   metrics: RouteSurfaceMetrics;
   civilization?: RouteCivilizationMetrics;
   smoothness?: RouteSmoothnessMetrics;
+  geometry?: RouteGeometryMetrics;
   summary: string;
 }
 
@@ -119,23 +137,30 @@ export const ROUTE_QUALITY_CRITERIA: Record<BikeType, CategoryQualityCriteria> =
   },
 };
 
+export function hasExplicitSurfaceTag(tagStr: string): boolean {
+  return /(?:^|\s)surface=[^\s]+/.test(tagStr);
+}
+
 /**
  * Classifies an OSM/BRouter WayTags string into a SurfaceCategory.
- * Uses explicit `surface=` first, and infers from `tracktype=` and `highway=`
- * when `surface=` is omitted so forest/farm gravel tracks aren't hidden in `other`.
+ * Uses explicit `surface=` first; when omitted (common outside Germany), combines
+ * `smoothness=`, `tracktype=`, and `highway=` conservatively without Germany-only assumptions.
  */
 export function classifySurfaceTag(tagStr: string): SurfaceCategory {
   const surfaceMatch = tagStr.match(/(?:^|\s)surface=([^\s]+)/);
   const s = surfaceMatch ? surfaceMatch[1].toLowerCase() : '';
 
-  if (s === 'asphalt') return 'asphalt';
+  if (s === 'asphalt' || s === 'tarmac' || s === 'chipseal' || s.startsWith('asphalt:')) {
+    return 'asphalt';
+  }
   if (
     s === 'paved' ||
     s === 'concrete' ||
     s === 'concrete:plates' ||
     s === 'concrete:lanes' ||
     s === 'paving_stones' ||
-    s === 'metal'
+    s === 'metal' ||
+    s.startsWith('paved:')
   ) {
     return 'paved';
   }
@@ -144,7 +169,8 @@ export function classifySurfaceTag(tagStr: string): SurfaceCategory {
     s === 'fine_gravel' ||
     s === 'compacted' ||
     s === 'pebblestone' ||
-    s === 'crushed_limestone'
+    s === 'crushed_limestone' ||
+    s === 'rock'
   ) {
     return 'gravel';
   }
@@ -156,7 +182,8 @@ export function classifySurfaceTag(tagStr: string): SurfaceCategory {
     s === 'mud' ||
     s === 'sand' ||
     s === 'woodchips' ||
-    s === 'unpaved'
+    s === 'unpaved' ||
+    s === 'clay'
   ) {
     return 'unpaved';
   }
@@ -164,15 +191,38 @@ export function classifySurfaceTag(tagStr: string): SurfaceCategory {
     return 'cobbles';
   }
 
-  // Fallback inference when OSM surface tag is omitted
+  // Fallback inference when OSM surface tag is omitted: check smoothness + tracktype + highway
+  const smoothnessMatch = tagStr.match(/(?:^|\s)smoothness=([^\s]+)/);
+  const sm = smoothnessMatch ? smoothnessMatch[1].toLowerCase() : '';
   const tracktypeMatch = tagStr.match(/(?:^|\s)tracktype=([^\s]+)/);
   const tt = tracktypeMatch ? tracktypeMatch[1].toLowerCase() : '';
-  if (tt === 'grade1') return 'paved';
+  const highwayMatch = tagStr.match(/(?:^|\s)highway=([^\s]+)/);
+  const hw = highwayMatch ? highwayMatch[1].toLowerCase() : '';
+
+  if (sm === 'horrible' || sm === 'very_horrible' || sm === 'impassable') {
+    return 'unpaved';
+  }
+  if (sm === 'bad' || sm === 'very_bad') {
+    if (hw === 'path' || hw === 'bridleway' || tt === 'grade3' || tt === 'grade4' || tt === 'grade5') {
+      return 'unpaved';
+    }
+    if (hw === 'track' || hw === 'service' || hw === 'unclassified' || hw === 'cycleway') {
+      return 'gravel';
+    }
+  }
+  if (sm === 'excellent' || sm === 'good') {
+    if (hw === 'track' || hw === 'cycleway' || hw === 'path' || hw === 'service') {
+      return 'paved';
+    }
+  }
+
+  if (tt === 'grade1') {
+    // Do not assume grade1 is pristine asphalt globally; treat as generic paved (or gravel if intermediate/rough)
+    return sm === 'intermediate' ? 'gravel' : 'paved';
+  }
   if (tt === 'grade2') return 'gravel';
   if (tt === 'grade3' || tt === 'grade4' || tt === 'grade5') return 'unpaved';
 
-  const highwayMatch = tagStr.match(/(?:^|\s)highway=([^\s]+)/);
-  const hw = highwayMatch ? highwayMatch[1].toLowerCase() : '';
   if (
     hw === 'motorway' ||
     hw === 'trunk' ||
@@ -197,7 +247,10 @@ export function classifySurfaceTag(tagStr: string): SurfaceCategory {
   return 'other';
 }
 
-export function computeSurfaceMetrics(surfaces: SurfaceBreakdown): RouteSurfaceMetrics {
+export function computeSurfaceMetrics(
+  surfaces: SurfaceBreakdown,
+  unknownSurfacePct?: number
+): RouteSurfaceMetrics {
   const totalM =
     surfaces.asphalt +
     surfaces.paved +
@@ -227,6 +280,7 @@ export function computeSurfaceMetrics(surfaces: SurfaceBreakdown): RouteSurfaceM
     offroadPct,
     cobblesPct,
     otherPct,
+    ...(unknownSurfacePct !== undefined ? { unknownSurfacePct } : {}),
   };
 }
 
@@ -382,14 +436,214 @@ export function analyzeRouteSmoothness(
   };
 }
 
+/**
+ * Analyzes loop geometry quality in O(N) using spatial hashing:
+ * out-and-back overlap %, U-turns, long dead-end spurs (>= 1.5 km one-way),
+ * isoperimetric circularity, and steep ramp count (>= 8% over 100 m).
+ */
+export function analyzeRouteGeometry(
+  coords: [number, number, number][],
+  cumDistKm: number[]
+): RouteGeometryMetrics | undefined {
+  const totalKm = cumDistKm[cumDistKm.length - 1] || 0;
+  if (coords.length < 8 || totalKm < 0.5) return undefined;
+
+  const stepKm = 0.05; // 50 m uniform resample
+  const pts: { lat: number; lon: number; ele: number; km: number }[] = [
+    { lat: coords[0][1], lon: coords[0][0], ele: coords[0][2], km: 0 },
+  ];
+  let srcIdx = 0;
+  for (let target = stepKm; target < totalKm; target += stepKm) {
+    while (srcIdx < cumDistKm.length - 2 && cumDistKm[srcIdx + 1] < target) srcIdx++;
+    const k0 = cumDistKm[srcIdx];
+    const k1 = cumDistKm[srcIdx + 1];
+    const t = k1 > k0 ? Math.max(0, Math.min(1, (target - k0) / (k1 - k0))) : 0;
+    pts.push({
+      lat: coords[srcIdx][1] + t * (coords[srcIdx + 1][1] - coords[srcIdx][1]),
+      lon: coords[srcIdx][0] + t * (coords[srcIdx + 1][0] - coords[srcIdx][0]),
+      ele: coords[srcIdx][2] + t * (coords[srcIdx + 1][2] - coords[srcIdx][2]),
+      km: target,
+    });
+  }
+  const last = coords[coords.length - 1];
+  pts.push({ lat: last[1], lon: last[0], ele: last[2], km: totalKm });
+
+  const n = pts.length;
+  if (n < 6) return undefined;
+
+  const refLat = pts[0].lat;
+  const kmPerDegLat = 111.32;
+  const kmPerDegLon = 111.32 * Math.cos((refLat * Math.PI) / 180);
+  const xy = pts.map((p) => ({
+    x: (p.lon - pts[0].lon) * kmPerDegLon,
+    y: (p.lat - pts[0].lat) * kmPerDegLat,
+  }));
+
+  // Spatial grid hash (cell = 50 m) for fast O(N) overlap & spur detection
+  const cellSize = 0.05;
+  const grid = new Map<string, number[]>();
+  for (let i = 0; i < n; i++) {
+    const gx = Math.floor(xy[i].x / cellSize);
+    const gy = Math.floor(xy[i].y / cellSize);
+    const key = `${gx},${gy}`;
+    let bucket = grid.get(key);
+    if (!bucket) {
+      bucket = [];
+      grid.set(key, bucket);
+    }
+    bucket.push(i);
+  }
+
+  const corridorKm2 = 0.04 * 0.04;
+  const minTrackSepIdx = Math.ceil(0.35 / stepKm);
+  const isOverlapping = new Array<boolean>(n).fill(false);
+  let overlapCount = 0;
+
+  for (let i = 0; i < n; i++) {
+    const gx = Math.floor(xy[i].x / cellSize);
+    const gy = Math.floor(xy[i].y / cellSize);
+    let found = false;
+    for (let dx = -1; dx <= 1 && !found; dx++) {
+      for (let dy = -1; dy <= 1 && !found; dy++) {
+        const bucket = grid.get(`${gx + dx},${gy + dy}`);
+        if (!bucket) continue;
+        for (const j of bucket) {
+          if (Math.abs(i - j) < minTrackSepIdx) continue;
+          if (
+            (pts[i].km < 0.15 && totalKm - pts[j].km < 0.15) ||
+            (pts[j].km < 0.15 && totalKm - pts[i].km < 0.15)
+          ) {
+            continue;
+          }
+          const ddx = xy[i].x - xy[j].x;
+          const ddy = xy[i].y - xy[j].y;
+          if (ddx * ddx + ddy * ddy <= corridorKm2) {
+            found = true;
+            break;
+          }
+        }
+      }
+    }
+    if (found) {
+      isOverlapping[i] = true;
+      overlapCount++;
+    }
+  }
+  const overlapPct = Math.round((overlapCount / n) * 1000) / 10;
+
+  // Sharp U-turns (>= 150 deg over 100 m window, outside 200 m of start/end)
+  let uTurnCount = 0;
+  let lastUTurnKm = -1;
+  for (let i = 2; i < n - 2; i++) {
+    if (pts[i].km < 0.2 || totalKm - pts[i].km < 0.2) continue;
+    const inBrng = segmentBearingDeg(pts[i - 2].lat, pts[i - 2].lon, pts[i].lat, pts[i].lon);
+    const outBrng = segmentBearingDeg(pts[i].lat, pts[i].lon, pts[i + 2].lat, pts[i + 2].lon);
+    const rawDiff = Math.abs(inBrng - outBrng) % 360;
+    const diff = rawDiff > 180 ? 360 - rawDiff : rawDiff;
+    if (diff >= 150 && pts[i].km - lastUTurnKm >= 0.15) {
+      uTurnCount++;
+      lastUTurnKm = pts[i].km;
+    }
+  }
+
+  // Long dead-end spurs (>= 1.5 km one-way, >= 3.0 km total span with >= 55% overlap)
+  let longSpurCount = 0;
+  const minLongSpanIdx = Math.ceil(3.0 / stepKm);
+  const maxSpurSpanIdx = Math.ceil(16.0 / stepKm);
+  let i = 3;
+  while (i < n - minLongSpanIdx) {
+    if (pts[i].km < 0.25 || totalKm - pts[i].km < 0.25) {
+      i++;
+      continue;
+    }
+    const gx = Math.floor(xy[i].x / cellSize);
+    const gy = Math.floor(xy[i].y / cellSize);
+    let bestJ = -1;
+    for (let dx = -1; dx <= 1; dx++) {
+      for (let dy = -1; dy <= 1; dy++) {
+        const bucket = grid.get(`${gx + dx},${gy + dy}`);
+        if (!bucket) continue;
+        for (const j of bucket) {
+          if (j < i + minLongSpanIdx || j > Math.min(n - 3, i + maxSpurSpanIdx)) continue;
+          const ddx = xy[i].x - xy[j].x;
+          const ddy = xy[i].y - xy[j].y;
+          if (ddx * ddx + ddy * ddy <= 0.05 * 0.05 && j > bestJ) {
+            bestJ = j;
+          }
+        }
+      }
+    }
+    if (bestJ !== -1) {
+      let ov = 0;
+      const count = bestJ - i + 1;
+      for (let k = i; k <= bestJ; k++) {
+        if (isOverlapping[k]) ov++;
+      }
+      if (ov / count >= 0.55) {
+        longSpurCount++;
+        i = bestJ + 2;
+        continue;
+      }
+    }
+    i++;
+  }
+
+  // Isoperimetric circularity (meaningful for closed/nearly-closed loops)
+  let shoelace = 0;
+  for (let k = 0; k < n - 1; k++) {
+    shoelace += xy[k].x * xy[k + 1].y - xy[k + 1].x * xy[k].y;
+  }
+  shoelace += xy[n - 1].x * xy[0].y - xy[0].x * xy[n - 1].y;
+  const areaKm2 = Math.abs(shoelace) / 2;
+  const circularity = Math.round(((4 * Math.PI * areaKm2) / (totalKm * totalKm)) * 1000) / 1000;
+
+  // Steep ramps (>= 8% over 100 m window)
+  let steepRampCount = 0;
+  let inSteepRamp = false;
+  for (let k = 2; k < n; k++) {
+    const dKm = pts[k].km - pts[k - 2].km;
+    if (dKm <= 0.05) continue;
+    const gradePct = ((pts[k].ele - pts[k - 2].ele) / (dKm * 1000)) * 100;
+    if (gradePct >= 8.0) {
+      if (!inSteepRamp) {
+        steepRampCount++;
+        inSteepRamp = true;
+      }
+    } else if (gradePct < 5.0) {
+      inSteepRamp = false;
+    }
+  }
+
+  const isLoop = Math.hypot(xy[0].x - xy[n - 1].x, xy[0].y - xy[n - 1].y) <= Math.max(1.5, totalKm * 0.15);
+  const overlapPen = Math.max(0, overlapPct - 8) * 1.35;
+  const uTurnPen = Math.max(0, uTurnCount - 1) * 5.0;
+  const spurPen = longSpurCount * 15;
+  const circPen = isLoop && circularity < 0.14 ? (0.14 - circularity) * 110 : 0;
+  const geometryScore = Math.max(
+    0,
+    Math.min(100, Math.round(100 - overlapPen - uTurnPen - spurPen - circPen))
+  );
+
+  return {
+    overlapPct,
+    uTurnCount,
+    longSpurCount,
+    circularity,
+    steepRampCount,
+    geometryScore,
+  };
+}
+
 export function evaluateRouteQuality(
   surfaces: SurfaceBreakdown,
   bikeType: BikeType,
   civilization?: RouteCivilizationMetrics,
-  smoothness?: RouteSmoothnessMetrics
+  smoothness?: RouteSmoothnessMetrics,
+  geometry?: RouteGeometryMetrics,
+  unknownSurfacePct?: number
 ): RouteQualityReport {
   const criteria = ROUTE_QUALITY_CRITERIA[bikeType];
-  const metrics = computeSurfaceMetrics(surfaces);
+  const metrics = computeSurfaceMetrics(surfaces, unknownSurfacePct);
   const violations: string[] = [];
 
   if (metrics.totalM <= 0) {
@@ -402,6 +656,7 @@ export function evaluateRouteQuality(
       metrics,
       civilization,
       smoothness,
+      geometry,
       summary: `${criteria.label} · surface metadata unavailable`,
     };
   }
@@ -472,7 +727,7 @@ export function evaluateRouteQuality(
     penalty += excess * 1.8;
   }
 
-  // Fine-grained bonus/adjustment within passing routes
+  // Fine-grained surface adjustment within passing routes
   if (bikeType === 'race') {
     penalty += metrics.gravelPct * 2.5 + metrics.unpavedPct * 6 + metrics.cobblesPct * 1.5;
   } else if (bikeType === 'asphalt_tour') {
@@ -480,6 +735,42 @@ export function evaluateRouteQuality(
   } else if (criteria.targetOffroadPct !== undefined) {
     const distFromTarget = Math.abs(metrics.offroadPct - criteria.targetOffroadPct);
     penalty += distFromTarget * 0.25;
+  }
+
+  // Loop geometry checks (out-and-back overlap, long spurs, U-turns)
+  if (geometry) {
+    if (geometry.overlapPct > 30) {
+      violations.push(
+        `Out-and-back overlap ${geometry.overlapPct.toFixed(1)}% exceeds 30% limit`
+      );
+      penalty += (geometry.overlapPct - 20) * 1.1;
+    } else if (geometry.overlapPct > 12) {
+      penalty += (geometry.overlapPct - 12) * 0.65;
+    }
+    if (geometry.longSpurCount >= 2) {
+      violations.push(`${geometry.longSpurCount} long dead-end spurs (≥1.5 km)`);
+      penalty += geometry.longSpurCount * 10;
+    } else if (geometry.longSpurCount === 1) {
+      penalty += 7;
+    }
+    if (geometry.uTurnCount >= 3) {
+      penalty += Math.min(18, (geometry.uTurnCount - 2) * 3.5);
+    }
+  }
+
+  // Moderate traffic penalty for road profiles (calibrated so mountain arterials aren't forced onto dirt,
+  // while >30% high-traffic routes honestly drop below Grade A)
+  if (civilization) {
+    if (bikeType === 'race' && civilization.highTrafficPct > 18) {
+      penalty += Math.min(20, (civilization.highTrafficPct - 18) * 0.95);
+    } else if (bikeType === 'asphalt_tour' && civilization.highTrafficPct > 12) {
+      penalty += Math.min(24, (civilization.highTrafficPct - 12) * 1.0);
+    }
+  }
+
+  // Mild zig-zag turn density penalty
+  if (smoothness && smoothness.turnsPer10Km > 18) {
+    penalty += Math.min(10, (smoothness.turnsPer10Km - 18) * 1.1);
   }
 
   const score = Math.max(0, Math.min(100, Math.round(100 - penalty)));
@@ -497,6 +788,9 @@ export function evaluateRouteQuality(
       : `${criteria.label} ${grade} · ${metrics.offroadPct.toFixed(0)}% gravel/trail, ${metrics.asphaltPct.toFixed(0)}% asphalt`;
 
   const extras: string[] = [];
+  if (geometry && geometry.overlapPct > 5) {
+    extras.push(`Overlap ${geometry.overlapPct.toFixed(0)}%`);
+  }
   if (civilization) {
     extras.push(
       `Scenic ${civilization.scenicScore}/100 (${civilization.urbanPct.toFixed(0)}% urban, ${civilization.trafficSignals} signals)`
@@ -516,6 +810,125 @@ export function evaluateRouteQuality(
     metrics,
     civilization,
     smoothness,
+    geometry,
     summary,
   };
+}
+
+/**
+ * Holistic composite candidate ranking score used during loop candidate selection
+ * and fallback-acceptance gating. Balances surface suitability, loop geometry,
+ * traffic/scenic flow, elevation fidelity, and distance accuracy.
+ */
+export function computeCompositeRouteScore(params: {
+  quality?: RouteQualityReport;
+  distKm: number;
+  targetDistKm: number;
+  ascentM: number;
+  elevationPref: ElevationPreference;
+  bikeType: BikeType;
+}): number {
+  const { quality, distKm, targetDistKm, ascentM, elevationPref, bikeType } = params;
+  const qScore = quality?.score ?? 70;
+  const passedBonus = quality?.passed ? 18 : 0;
+
+  const geom = quality?.geometry;
+  const geomScore = geom?.geometryScore ?? 75;
+  const overlapPen = geom ? Math.max(0, geom.overlapPct - 8) * 1.15 : 0;
+  const uTurnPen = geom ? Math.max(0, geom.uTurnCount - 1) * 3.5 : 0;
+  const spurPen = geom ? geom.longSpurCount * 12 : 0;
+
+  const civ = quality?.civilization;
+  const scenicScore = civ?.scenicScore ?? 70;
+  const highTrafficPen =
+    civ && (bikeType === 'race' || bikeType === 'asphalt_tour')
+      ? Math.min(24, civ.highTrafficPct * (bikeType === 'asphalt_tour' ? 0.55 : 0.35))
+      : 0;
+
+  const flowScore = quality?.smoothness?.smoothnessScore ?? 75;
+
+  const distErr = Math.abs(distKm - targetDistKm) / Math.max(targetDistKm, 1);
+  const distPen =
+    Math.max(0, distErr - 0.08) * 85 + Math.max(0, distErr - 0.22) * 120;
+
+  const ascentPerKm = ascentM / Math.max(distKm, 1);
+  let elevAdj = 0;
+  if (elevationPref === 'hilly') {
+    elevAdj = Math.min(28, ascentPerKm * 1.25);
+  } else if (elevationPref === 'flat') {
+    const rampPen = (geom?.steepRampCount ?? 0) * 2.5;
+    elevAdj = -Math.min(35, ascentPerKm * 2.4 + rampPen);
+  }
+
+  return (
+    qScore * 1.1 +
+    passedBonus +
+    geomScore * 0.45 +
+    scenicScore * 0.25 +
+    flowScore * 0.12 -
+    overlapPen -
+    uTurnPen -
+    spurPen -
+    highTrafficPen -
+    distPen +
+    elevAdj
+  );
+}
+
+/**
+ * Guard deciding whether a fallback BRouter profile (e.g. fastbike-lowtraffic -> fastbike,
+ * or gravel -> mtb) is genuinely better than the primary route.
+ * Prevents trading tiny off-road savings for massive highway traffic or heavy overlap.
+ */
+export function shouldAcceptFallbackRoute(params: {
+  primary: { quality?: RouteQualityReport; distKm: number; ascentM: number };
+  fallback: { quality?: RouteQualityReport; distKm: number; ascentM: number };
+  targetDistKm: number;
+  elevationPref: ElevationPreference;
+  bikeType: BikeType;
+}): boolean {
+  const { primary, fallback, targetDistKm, elevationPref, bikeType } = params;
+  const pQ = primary.quality;
+  const fQ = fallback.quality;
+
+  const pTraffic = pQ?.civilization?.highTrafficPct ?? 0;
+  const fTraffic = fQ?.civilization?.highTrafficPct ?? 0;
+  const pOffroad = pQ?.metrics.offroadPct ?? 0;
+  const fOffroad = fQ?.metrics.offroadPct ?? 0;
+  const pOverlap = pQ?.geometry?.overlapPct ?? 0;
+  const fOverlap = fQ?.geometry?.overlapPct ?? 0;
+
+  // Reject road fallback if it dumps the route onto heavy highways (+12% highTraffic) for minimal off-road gain (<2.5%)
+  if (
+    (bikeType === 'race' || bikeType === 'asphalt_tour') &&
+    fTraffic - pTraffic >= 12 &&
+    pOffroad - fOffroad < 2.5
+  ) {
+    return false;
+  }
+
+  // Reject fallback if it dramatically worsens loop overlap (+12% overlap)
+  if (fOverlap - pOverlap >= 12 && !fQ?.passed) {
+    return false;
+  }
+
+  const pComposite = computeCompositeRouteScore({
+    quality: pQ,
+    distKm: primary.distKm,
+    targetDistKm,
+    ascentM: primary.ascentM,
+    elevationPref,
+    bikeType,
+  });
+  const fComposite = computeCompositeRouteScore({
+    quality: fQ,
+    distKm: fallback.distKm,
+    targetDistKm,
+    ascentM: fallback.ascentM,
+    elevationPref,
+    bikeType,
+  });
+
+  // Require real improvement in holistic composite score (not just surface score alone)
+  return fComposite > pComposite + 2.0;
 }

@@ -38,9 +38,11 @@ export interface RouteSurfaceMetrics {
 }
 
 export interface RouteGeometryMetrics {
-  /** % of route length within 40 m of another segment >= 0.35 km away along track */
+  /** % of route length overlapping itself: core (<=22 m) + 0.5x sustained parallel counter-flow (22..42 m >=1.5 km) */
   overlapPct: number;
-  /** Number of sharp >= 150 deg U-turns outside 200 m of start/finish */
+  /** % of route length in sustained (>=1.5 km) parallel 22..42 m counter-flow corridors */
+  parallelCorridorPct?: number;
+  /** Number of avoidable sharp >= 150 deg U-turns outside 200 m of start/finish (excluding monotonic hill switchbacks) */
   uTurnCount: number;
   /** Number of out-and-back dead-end spurs >= 1.5 km one-way */
   longSpurCount: number;
@@ -63,6 +65,8 @@ export interface RouteCivilizationMetrics {
   trafficSignals: number;
   /** Average traffic lights per 10 km */
   signalsPer10Km: number;
+  /** Average traffic lights per 10 km outside the first/last 1.5 km exit/return zone (when dist >= 12 km) */
+  outerSignalsPer10Km?: number;
   /** 0..100 score where higher means less city/commuter traffic and more scenic open cycling roads */
   scenicScore: number;
 }
@@ -299,6 +303,7 @@ export function analyzeRouteCivilization(messages: unknown[]): RouteCivilization
   let highTrafficM = 0;
   let scenicRuralM = 0;
   let trafficSignals = 0;
+  const signalPositionsKm: number[] = [];
 
   for (let i = 1; i < messages.length; i++) {
     const row = messages[i];
@@ -307,6 +312,7 @@ export function analyzeRouteCivilization(messages: unknown[]): RouteCivilization
     const wt = String(row[idxWayTags] || '');
     const nt = idxNodeTags !== -1 ? String(row[idxNodeTags] || '') : '';
 
+    const segEndKm = (totalM + dist) / 1000;
     totalM += dist;
 
     const isRuralTrackOrPath = /(?:^|\s)highway=(track|cycleway|path)(?:\s|$)/.test(wt);
@@ -329,6 +335,7 @@ export function analyzeRouteCivilization(messages: unknown[]): RouteCivilization
 
     if (/traffic_signals/.test(nt)) {
       trafficSignals += 1;
+      signalPositionsKm.push(segEndKm);
     }
   }
 
@@ -340,6 +347,17 @@ export function analyzeRouteCivilization(messages: unknown[]): RouteCivilization
   const scenicRuralPct = pct(scenicRuralM);
   const distKm = Math.max(totalM / 1000, 0.5);
   const signalsPer10Km = Math.round((trafficSignals / distKm) * 100) / 10;
+
+  // Measure traffic lights outside the initial/final 1.5 km urban exit zone on routes >= 12 km
+  let outerSignalsPer10Km = signalsPer10Km;
+  if (distKm >= 12) {
+    const exitZoneKm = 1.5;
+    const outerKm = Math.max(1, distKm - 2 * exitZoneKm);
+    const outerSignals = signalPositionsKm.filter(
+      (km) => km >= exitZoneKm && km <= distKm - exitZoneKm
+    ).length;
+    outerSignalsPer10Km = Math.round((outerSignals / outerKm) * 100) / 10;
+  }
 
   // Scenic countryside score (0..100): penalize residential/commuter streets, heavy traffic, and traffic lights
   const urbanPenalty = Math.max(0, urbanPct - 10) * 0.9;
@@ -357,6 +375,7 @@ export function analyzeRouteCivilization(messages: unknown[]): RouteCivilization
     scenicRuralPct,
     trafficSignals,
     signalsPer10Km,
+    outerSignalsPer10Km,
     scenicScore,
   };
 }
@@ -494,17 +513,24 @@ export function analyzeRouteGeometry(
     bucket.push(i);
   }
 
-  const corridorKm2 = 0.04 * 0.04;
+  // Two-band overlap detection:
+  // - Core overlap (<= 22 m): identical road out-and-back (weight 1.0)
+  // - Sustained parallel counter-flow (22..42 m in contiguous runs >= 1.5 km): wide road / twin path out-and-back (weight 0.5)
+  // Short opposite-riverbank or bridge crossings in 22..42 m (< 1.5 km) are NOT falsely penalized as overlap.
+  const coreKm = 0.022;
+  const parallelKm = 0.042;
   const minTrackSepIdx = Math.ceil(0.35 / stepKm);
+  const isCoreOverlap = new Array<boolean>(n).fill(false);
+  const isParallelBand = new Array<boolean>(n).fill(false);
   const isOverlapping = new Array<boolean>(n).fill(false);
-  let overlapCount = 0;
+  let coreOverlapCount = 0;
 
   for (let i = 0; i < n; i++) {
     const gx = Math.floor(xy[i].x / cellSize);
     const gy = Math.floor(xy[i].y / cellSize);
-    let found = false;
-    for (let dx = -1; dx <= 1 && !found; dx++) {
-      for (let dy = -1; dy <= 1 && !found; dy++) {
+    let minD = Infinity;
+    for (let dx = -1; dx <= 1; dx++) {
+      for (let dy = -1; dy <= 1; dy++) {
         const bucket = grid.get(`${gx + dx},${gy + dy}`);
         if (!bucket) continue;
         for (const j of bucket) {
@@ -517,21 +543,58 @@ export function analyzeRouteGeometry(
           }
           const ddx = xy[i].x - xy[j].x;
           const ddy = xy[i].y - xy[j].y;
-          if (ddx * ddx + ddy * ddy <= corridorKm2) {
-            found = true;
-            break;
-          }
+          const d = Math.hypot(ddx, ddy);
+          if (d < minD) minD = d;
         }
       }
     }
-    if (found) {
+    if (minD <= coreKm) {
+      isCoreOverlap[i] = true;
       isOverlapping[i] = true;
-      overlapCount++;
+      coreOverlapCount++;
+    } else if (minD <= parallelKm) {
+      isParallelBand[i] = true;
+      isOverlapping[i] = true;
     }
   }
-  const overlapPct = Math.round((overlapCount / n) * 1000) / 10;
 
-  // Sharp U-turns (>= 150 deg over 100 m window, outside 200 m of start/end)
+  // Count parallel 22..42 m points only inside sustained >= 1.5 km contiguous runs (30 * 50 m samples)
+  let sustainedParallelCount = 0;
+  let runStart = -1;
+  let gapCount = 0;
+  const minSustainedPts = Math.ceil(1.5 / stepKm);
+  for (let idx = 0; idx < n; idx++) {
+    if (isOverlapping[idx]) {
+      if (runStart === -1) runStart = idx;
+      gapCount = 0;
+    } else if (runStart !== -1) {
+      gapCount++;
+      if (gapCount > 2) {
+        const runEnd = idx - gapCount;
+        if (runEnd - runStart + 1 >= minSustainedPts) {
+          for (let k = runStart; k <= runEnd; k++) {
+            if (isParallelBand[k]) sustainedParallelCount++;
+          }
+        }
+        runStart = -1;
+        gapCount = 0;
+      }
+    }
+  }
+  if (runStart !== -1 && n - runStart >= minSustainedPts) {
+    for (let k = runStart; k < n; k++) {
+      if (isParallelBand[k]) sustainedParallelCount++;
+    }
+  }
+
+  const parallelCorridorPct = Math.round((sustainedParallelCount / n) * 1000) / 10;
+  const overlapPct =
+    Math.round(((coreOverlapCount + sustainedParallelCount * 0.5) / n) * 1000) / 10;
+
+  // Sharp U-turns (>= 150 deg over 100 m window, outside 200 m of start/end).
+  // Genuine monotonic mountain switchbacks/hairpins (eleBefore -> eleTurn -> eleAfter all ascending
+  // or all descending with |net delta| >= 10 m over 200 m) are excluded; uphill dead-end spurs
+  // (up to an anchor then back down, net delta ~ 0) are STILL strictly counted as U-turns!
   let uTurnCount = 0;
   let lastUTurnKm = -1;
   for (let i = 2; i < n - 2; i++) {
@@ -541,8 +604,18 @@ export function analyzeRouteGeometry(
     const rawDiff = Math.abs(inBrng - outBrng) % 360;
     const diff = rawDiff > 180 ? 360 - rawDiff : rawDiff;
     if (diff >= 150 && pts[i].km - lastUTurnKm >= 0.15) {
-      uTurnCount++;
-      lastUTurnKm = pts[i].km;
+      const dBefore = pts[i].ele - pts[i - 2].ele;
+      const dAfter = pts[i + 2].ele - pts[i].ele;
+      const netDelta = pts[i + 2].ele - pts[i - 2].ele;
+      const isMonotonicSwitchback =
+        Math.abs(netDelta) >= 10 &&
+        dBefore * dAfter > 0 &&
+        Math.abs(dBefore) >= 2.5 &&
+        Math.abs(dAfter) >= 2.5;
+      if (!isMonotonicSwitchback) {
+        uTurnCount++;
+        lastUTurnKm = pts[i].km;
+      }
     }
   }
 
@@ -616,9 +689,9 @@ export function analyzeRouteGeometry(
 
   const isLoop = Math.hypot(xy[0].x - xy[n - 1].x, xy[0].y - xy[n - 1].y) <= Math.max(1.5, totalKm * 0.15);
   const overlapPen = Math.max(0, overlapPct - 8) * 1.35;
-  const uTurnPen = Math.max(0, uTurnCount - 1) * 5.0;
+  const uTurnPen = uTurnCount * 7.5;
   const spurPen = longSpurCount * 15;
-  const circPen = isLoop && circularity < 0.14 ? (0.14 - circularity) * 110 : 0;
+  const circPen = isLoop && circularity < 0.12 ? (0.12 - circularity) * 110 : 0;
   const geometryScore = Math.max(
     0,
     Math.min(100, Math.round(100 - overlapPen - uTurnPen - spurPen - circPen))
@@ -626,6 +699,7 @@ export function analyzeRouteGeometry(
 
   return {
     overlapPct,
+    parallelCorridorPct,
     uTurnCount,
     longSpurCount,
     circularity,
@@ -753,8 +827,10 @@ export function evaluateRouteQuality(
     } else if (geometry.longSpurCount === 1) {
       penalty += 7;
     }
-    if (geometry.uTurnCount >= 3) {
-      penalty += Math.min(18, (geometry.uTurnCount - 2) * 3.5);
+    if (geometry.uTurnCount >= 2) {
+      penalty += Math.min(20, (geometry.uTurnCount - 1) * 5.0);
+    } else if (geometry.uTurnCount === 1) {
+      penalty += 2.0;
     }
   }
 
@@ -830,13 +906,30 @@ export function computeCompositeRouteScore(params: {
 }): number {
   const { quality, distKm, targetDistKm, ascentM, elevationPref, bikeType } = params;
   const qScore = quality?.score ?? 70;
-  const passedBonus = quality?.passed ? 18 : 0;
+
+  const distErr = Math.abs(distKm - targetDistKm) / Math.max(targetDistKm, 1);
+  // Lose passedBonus on severe distance misses (> 25%) so a +60% outlier never beats an on-target route
+  const passedBonus = quality?.passed && distErr <= 0.25 ? 18 : 0;
 
   const geom = quality?.geometry;
   const geomScore = geom?.geometryScore ?? 75;
-  const overlapPen = geom ? Math.max(0, geom.overlapPct - 8) * 1.15 : 0;
-  const uTurnPen = geom ? Math.max(0, geom.uTurnCount - 1) * 3.5 : 0;
+  // Allow moderate corridor overlap (<= 13%) on flat river-valley loops before penalizing
+  const overlapGrace = elevationPref === 'flat' ? 13 : 8;
+  const overlapPen = geom
+    ? Math.max(0, geom.overlapPct - overlapGrace) * (elevationPref === 'flat' ? 1.05 : 1.15)
+    : 0;
+  // Prioritize uTurnCount === 0 clearly from the very first avoidable U-turn
+  const uTurnPen = geom ? geom.uTurnCount * 9.0 : 0;
   const spurPen = geom ? geom.longSpurCount * 12 : 0;
+  // Mild grace for elongated but clean flat valley loops (0.08 <= circularity < 0.12)
+  const flatCorridorGrace =
+    elevationPref === 'flat' &&
+    geom &&
+    geom.overlapPct <= 18 &&
+    geom.circularity >= 0.08 &&
+    geom.circularity < 0.12
+      ? 4.0
+      : 0;
 
   const civ = quality?.civilization;
   const scenicScore = civ?.scenicScore ?? 70;
@@ -845,11 +938,24 @@ export function computeCompositeRouteScore(params: {
       ? Math.min(24, civ.highTrafficPct * (bikeType === 'asphalt_tour' ? 0.55 : 0.35))
       : 0;
 
-  const flowScore = quality?.smoothness?.smoothnessScore ?? 75;
+  // Golden-route inspired flow & traffic-signal scoring (moderate, capped, damped on short rides)
+  const shortDistDamp = Math.min(1, Math.max(0.45, distKm / 24));
+  const effSignalsPer10Km = civ ? (civ.outerSignalsPer10Km ?? civ.signalsPer10Km) : 0;
+  const signalDensityPen = civ
+    ? Math.min(18, Math.max(0, effSignalsPer10Km - 3.5) * 1.45 * shortDistDamp)
+    : 0;
 
-  const distErr = Math.abs(distKm - targetDistKm) / Math.max(targetDistKm, 1);
+  const smooth = quality?.smoothness;
+  const flowScore = smooth?.smoothnessScore ?? 75;
+  const turnDensityPen = smooth
+    ? Math.min(14, Math.max(0, smooth.turnsPer10Km - 8.5) * 1.4)
+    : 0;
+
+  // Tiered distance priority: gentle <= 15%, clear edge > 15%, hard barrier > 22%
   const distPen =
-    Math.max(0, distErr - 0.08) * 85 + Math.max(0, distErr - 0.22) * 120;
+    Math.max(0, distErr - 0.08) * 85 +
+    Math.max(0, distErr - 0.15) * 180 +
+    Math.max(0, distErr - 0.22) * 380;
 
   const ascentPerKm = ascentM / Math.max(distKm, 1);
   let elevAdj = 0;
@@ -870,11 +976,14 @@ export function computeCompositeRouteScore(params: {
     passedBonus +
     geomScore * 0.45 +
     scenicScore * 0.25 +
-    flowScore * 0.12 -
+    flowScore * 0.12 +
+    flatCorridorGrace -
     overlapPen -
     uTurnPen -
     spurPen -
     highTrafficPen -
+    signalDensityPen -
+    turnDensityPen -
     distPen +
     elevAdj
   );

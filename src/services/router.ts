@@ -306,8 +306,12 @@ export function buildBrouterTerrainParams(
  * around nearby city/town centers so routes bypass urban cores, commuter streets,
  * and traffic lights while still allowing clean exits if start/end sits inside a city.
  */
-export function buildUrbanSoftNogos(waypoints: Waypoint[], avoidCities = false): string {
-  if (!avoidCities || waypoints.length < 2) return '';
+export function buildUrbanSoftNogos(
+  waypoints: Waypoint[],
+  avoidCities = false,
+  maxZones = 6
+): string {
+  if (!avoidCities || waypoints.length < 2 || maxZones <= 0) return '';
 
   let minLat = Infinity;
   let maxLat = -Infinity;
@@ -342,7 +346,7 @@ export function buildUrbanSoftNogos(waypoints: Waypoint[], avoidCities = false):
       return !nearUserStop;
     })
     .sort((a, b) => a.distKm - b.distKm)
-    .slice(0, 6);
+    .slice(0, maxZones);
 
   if (relevant.length === 0) return '';
 
@@ -561,19 +565,18 @@ export function trimResidualBacktracks(
     return { coords, coordSurfaces, cumDistKm, descentM, trimmed: false };
   }
 
-  const protectedWps = waypoints.slice(1, -1).filter(
-    (wp) => wp.isPoi || wp.id.startsWith('wp-custom-') || wp.id.startsWith('wp-stop-')
-  );
+  // Protect ONLY genuine user-placed/manual waypoints — never auto-snapped anchors or auto-POIs
+  const protectedWps = waypoints.slice(1, -1).filter((wp) => isManualOrProtectedWaypoint(wp));
 
   const removeRanges: [number, number][] = [];
   let i = 8;
   while (i < coords.length - 9) {
     let bestJ = -1;
-    for (let j = Math.min(coords.length - 8, i + 100); j >= i + 3; j--) {
+    for (let j = Math.min(coords.length - 8, i + 100); j >= i + 2; j--) {
       const span = cumDistKm[j] - cumDistKm[i];
-      if (span < 0.06 || span > 2.5) continue;
+      if (span < 0.025 || span > 2.5) continue;
       const d = haversineKm(coords[i][1], coords[i][0], coords[j][1], coords[j][0]);
-      if (d < 0.022) {
+      if (d < 0.024) {
         bestJ = j;
         break;
       }
@@ -683,7 +686,7 @@ export const MAX_SMART_ROUTE_HTTP_REQUESTS = 10;
 export const BROUTER_FORBIDDEN_COOLDOWN_MS = 60_000;
 export const BROUTER_RATE_LIMIT_COOLDOWN_MS = 20_000;
 
-export type BrouterErrorKind = 'forbidden' | 'rate_limit' | 'busy' | 'network' | 'http';
+export type BrouterErrorKind = 'forbidden' | 'rate_limit' | 'watchdog' | 'busy' | 'network' | 'http';
 
 export class BrouterError extends Error {
   readonly kind: BrouterErrorKind;
@@ -772,10 +775,13 @@ function getRetryDelayMs(attempt: number): number {
   return base + Math.round(Math.random() * 350);
 }
 
+function isWatchdogErrorText(errText: string): boolean {
+  return errText.toLowerCase().includes('watchdog');
+}
+
 function isLoadLimitErrorText(errText: string): boolean {
   const lower = errText.toLowerCase();
   return (
-    lower.includes('watchdog') ||
     lower.includes('retry later') ||
     lower.includes('rate limit') ||
     lower.includes('load limit') ||
@@ -792,8 +798,14 @@ function classifyBrouterFailure(
     // Fail-fast: 0 retries on HTTP 403 Forbidden + local circuit-breaker cooldown
     return { kind: 'forbidden', maxRetries: 0, cooldownMs: BROUTER_FORBIDDEN_COOLDOWN_MS };
   }
+  if (status === 400 && isWatchdogErrorText(errText)) {
+    // Per-query BRouter CPU watchdog (often caused by complex soft-nogo polygons):
+    // allow at most 1 retry with simplified/reduced nogos, without triggering a 20s global cooldown
+    // that would abort distance calibration & U-turn repair passes.
+    return { kind: 'watchdog', maxRetries: 1, cooldownMs: 0 };
+  }
   if (status === 429 || (status > 0 && isLoadLimitErrorText(errText))) {
-    // At most 1 retry (with nogo-free fallback if available), then fail-fast + cooldown
+    // At most 1 retry (with simplified/nogo-free fallback if available), then fail-fast + cooldown
     return { kind: 'rate_limit', maxRetries: 1, cooldownMs: BROUTER_RATE_LIMIT_COOLDOWN_MS };
   }
   if (status === 502 || status === 503 || status === 504) {
@@ -817,6 +829,13 @@ function buildBrouterError(
       'Routing server temporarily rejected requests from this connection/client (HTTP 403). Please try again later or configure a local BRouter endpoint (VITE_BROUTER_URL).',
       403,
       cooldownUntilMs
+    );
+  }
+  if (kind === 'watchdog') {
+    return new BrouterError(
+      'watchdog',
+      'Routing server timed out on this complex query (BRouter watchdog). Please try again or adjust waypoints.',
+      status || 400
     );
   }
   if (kind === 'rate_limit') {
@@ -968,15 +987,21 @@ export async function routeFromWaypoints(
   const profile = profileOverride || selectBrouterProfile(bikeType, isDampOrCold);
   const terrainParams = buildBrouterTerrainParams(bikeType, elevationPref, profile);
   const safetyParams = buildBrouterSafetyParams(bikeType, profile, isDampOrCold, avoidCities);
-  const nogoParams = buildUrbanSoftNogos(waypoints, avoidCities);
+  const nogoParams = buildUrbanSoftNogos(waypoints, avoidCities, 6);
+  const simplifiedNogoParams = nogoParams ? buildUrbanSoftNogos(waypoints, avoidCities, 2) : '';
   const lonlats = waypoints.map((w) => `${w.lon.toFixed(6)},${w.lat.toFixed(6)}`).join('|');
   const url = `${baseUrl}?lonlats=${lonlats}&profile=${profile}${terrainParams}${safetyParams}${nogoParams}&alternativeidx=0&format=geojson`;
-  const noNogoUrl = nogoParams
-    ? `${baseUrl}?lonlats=${lonlats}&profile=${profile}${terrainParams}${safetyParams}&alternativeidx=0&format=geojson`
-    : undefined;
+  // Prefer simplified 2-zone nogos on watchdog retry before dropping nogos completely,
+  // so major nearby city cores remain avoided whenever possible.
+  const retryFallbackUrl =
+    simplifiedNogoParams && simplifiedNogoParams !== nogoParams
+      ? `${baseUrl}?lonlats=${lonlats}&profile=${profile}${terrainParams}${safetyParams}${simplifiedNogoParams}&alternativeidx=0&format=geojson`
+      : nogoParams
+        ? `${baseUrl}?lonlats=${lonlats}&profile=${profile}${terrainParams}${safetyParams}&alternativeidx=0&format=geojson`
+        : undefined;
 
   const data = await enqueueBrouterTask(
-    () => fetchBrouterWithRetry(url, noNogoUrl, signal, httpBudget),
+    () => fetchBrouterWithRetry(url, retryFallbackUrl, signal, httpBudget),
     signal
   );
   const feature = data.features?.[0];
@@ -1114,13 +1139,41 @@ function chooseLoopBearing(
 }
 
 /**
+ * Computes maximum straight-line reach from start for auto-generated loop vertices/anchors,
+ * tightly coupled to the current `radiusKm` so calibration shrinks genuinely pull loops inward
+ * instead of remaining pinned to distant urban bypasses or regional anchors.
+ */
+export function computeMaxStartReachKm(
+  targetDistKm: number,
+  radiusKm: number,
+  elevationPref: ElevationPreference
+): number {
+  const targetCap = targetDistKm * (elevationPref === 'flat' ? 0.34 : 0.31);
+  const radCap = radiusKm * (elevationPref === 'flat' ? 2.35 : 2.15);
+  return Math.max(2.8, Math.round(Math.min(targetCap, radCap) * 100) / 100);
+}
+
+/**
  * Computes DEM-damped lateral `sideOffset` factor (as multiple of `rad`) for `flat` loops.
  * - Open flat plains (<= 45 m lateral relief): wide 0.80 factor for low-overlap circular loops.
  * - Moderate valley flanks (45..140 m): smoothly damped 0.80 -> 0.48.
- * - Steep alpine/basin walls (> 140 m, e.g. Kyoto/Annecy/Boulder): damped down to 0.34
- *   so lateral vertices stay on the flat valley floor instead of climbing surrounding mountains.
+ * - Steep alpine/basin walls (> 140 m, e.g. Kyoto/Annecy/Boulder): damped down to 0.34.
+ * - True narrow valley-floor corridor below a plateau start (`isValleyFloorCorridor = true`):
+ *   gently narrowed to 0.22..0.38 so lateral vertices stay along the flat valley floor instead
+ *   of climbing across both valley rims, while remaining wide enough to avoid out-and-back collapse.
  */
-export function computeFlatSideOffsetFactor(lateralReliefM: number): number {
+export function computeFlatSideOffsetFactor(
+  lateralReliefM: number,
+  isValleyFloorCorridor = false
+): number {
+  if (isValleyFloorCorridor) {
+    if (!Number.isFinite(lateralReliefM) || lateralReliefM <= 55) return 0.38;
+    if (lateralReliefM <= 140) {
+      return Math.round((0.38 - ((lateralReliefM - 55) / 85) * 0.1) * 100) / 100;
+    }
+    const clamped = Math.min(260, lateralReliefM);
+    return Math.round((0.28 - ((clamped - 140) / 120) * 0.06) * 100) / 100;
+  }
   if (!Number.isFinite(lateralReliefM) || lateralReliefM <= 45) return 0.8;
   if (lateralReliefM <= 140) {
     return Math.round((0.8 - ((lateralReliefM - 45) / 95) * 0.32) * 100) / 100;
@@ -1132,10 +1185,12 @@ export function computeFlatSideOffsetFactor(lateralReliefM: number): number {
 interface TerrainBearingCandidate {
   theta: number;
   clockwise: boolean;
-  /** DEM-damped lateral sideOffset multiplier for `flat` loops (0.34..0.80) */
+  /** DEM-damped lateral sideOffset multiplier for `flat` loops (0.22..0.80) */
   flatSideFactor?: number;
   /** Optional asymmetry (-1 = flatter on CCW side, +1 = flatter on CW side) */
   flatSideBias?: number;
+  /** True when outer corridor lies on a flat valley floor below a higher plateau start */
+  isValleyCorridor?: boolean;
 }
 
 async function selectTerrainBearings(
@@ -1190,7 +1245,10 @@ async function selectTerrainBearings(
   const elevations = await fetchElevations(samplePts);
   let startEle: number | null = null;
   let rankedBearings: number[];
-  const flatMetaByBearing = new Map<number, { sideFactor: number; sideBias: number }>();
+  const flatMetaByBearing = new Map<
+    number,
+    { sideFactor: number; sideBias: number; isValleyCorridor: boolean }
+  >();
 
   if (elevations) {
     startEle = elevations[0];
@@ -1239,14 +1297,40 @@ async function selectTerrainBearings(
       const leftWall = Math.max(ccw30, ccw60 * 0.75);
       const rightWall = Math.max(cw30, cw60 * 0.75);
       const lateralReliefM = Math.max(leftWall, rightWall);
-      const sideFactor = computeFlatSideOffsetFactor(lateralReliefM);
+
+      // Evaluate outer corridor flatness (e2..e4) separately from a one-time descent off a start plateau
+      // so river/valley floors worldwide are recognized as genuine flat corridors.
+      const outerMin = Math.min(e2, e3, e4);
+      const outerMax = Math.max(e2, e3, e4);
+      const outerSpread = outerMax - outerMin;
+      const outerAvg = (e2 + e3 + e4) / 3;
+      const outerClimb =
+        Math.max(0, e2 - e1) + Math.max(0, e3 - e2) + Math.max(0, e4 - e3);
+      const climbAboveStart =
+        Math.max(0, e1 - startEle!) + Math.max(0, maxEle - startEle!);
+      const oneTimeDropBelowStart = Math.max(0, startEle! - outerAvg);
+
+      const isValleyCorridor =
+        oneTimeDropBelowStart >= 25 &&
+        outerSpread <= 28 &&
+        outerClimb <= 25 &&
+        lateralReliefM >= 55;
+
+      const sideFactor = computeFlatSideOffsetFactor(lateralReliefM, isValleyCorridor);
       const sideBias =
         rightWall + 50 < leftWall ? 0.3 : leftWall + 50 < rightWall ? -0.3 : 0;
-      flatMetaByBearing.set(b, { sideFactor, sideBias });
+      flatMetaByBearing.set(b, { sideFactor, sideBias, isValleyCorridor });
 
-      const valleySpread = maxEle - minEle;
-      const lateralPenalty = Math.max(0, lateralReliefM - 60) * 0.45;
-      const flatCost = climbSum + valleySpread * 1.1 + lateralPenalty;
+      const dropCost = Math.min(25, oneTimeDropBelowStart * 0.25);
+      const lateralPenalty = isValleyCorridor
+        ? Math.max(0, lateralReliefM - 90) * 0.15
+        : Math.max(0, lateralReliefM - 60) * 0.45;
+      const flatCost =
+        outerClimb * 1.4 +
+        outerSpread * 1.35 +
+        climbAboveStart * 1.15 +
+        dropCost +
+        lateralPenalty;
       const centerPenalty =
         nearStuttgartSuburbs && angularDiff(b, bearingToStuttgart) < 35 ? 120 : 0;
       return { bearing: b, score: -(flatCost + centerPenalty) };
@@ -1311,7 +1395,11 @@ async function selectTerrainBearings(
         theta,
         clockwise: pickCw(theta, slot % 2 === 0 ? baseCw : !baseCw),
         ...(flatMeta
-          ? { flatSideFactor: flatMeta.sideFactor, flatSideBias: flatMeta.sideBias }
+          ? {
+              flatSideFactor: flatMeta.sideFactor,
+              flatSideBias: flatMeta.sideBias,
+              isValleyCorridor: flatMeta.isValleyCorridor,
+            }
           : {}),
       };
     }),
@@ -1347,11 +1435,8 @@ function pickBestAnchorOrPoi(
           : Math.min(2.2, radKm * 0.5);
   const maxAnchorDist = Math.min(rawMaxAnchorDist, distBoundSnap);
 
-  // Max straight-line reach from start for a loop of targetDistKm (~37% allows smooth road factor without overshoot)
-  const maxStartDist = Math.min(
-    targetDistKm * (elevationPref === 'flat' ? 0.39 : 0.36),
-    radKm * (elevationPref === 'flat' || elevationPref === 'hilly' ? 2.65 : 2.45)
-  );
+  // Max straight-line reach from start coupled tightly to current radiusKm so short/shrunk loops stay on target
+  const maxStartDist = computeMaxStartReachKm(targetDistKm, radKm, elevationPref);
   const minStartDist = Math.min(2.2, Math.max(1.2, targetDistKm * 0.05));
 
   const vertexSectorBrng = loopCenter
@@ -1466,7 +1551,8 @@ async function nudgeVerticesForTerrain(
   waypoints: Waypoint[],
   elevationPref: ElevationPreference,
   startEle: number | null,
-  radiusKm: number
+  radiusKm: number,
+  isValleyCorridor = false
 ): Promise<Waypoint[]> {
   if (elevationPref === 'rolling') return waypoints;
 
@@ -1528,19 +1614,25 @@ async function nudgeVerticesForTerrain(
       contourPrevEle = elevations[base + contourOff];
     });
 
+    const valleyFloorEle = Math.min(...elevations);
     const estimateLoopClimb = (offsets: number[]) => {
-      let climb = 0;
+      let internalClimb = 0;
       let ridgePenalty = 0;
-      let prev = refEle;
+      const firstEle = elevations[offsets[0]];
+      const startClimb = Math.max(0, firstEle - refEle);
+      let prev = firstEle;
       offsets.forEach((off, slot) => {
         const e = elevations[slot * stencilPerIdx + off];
-        if (e > prev) climb += e - prev;
-        // Discourage nudging flat loop vertices onto hillsides >25m above start valley floor
-        if (e > refEle + 25) ridgePenalty += (e - (refEle + 25)) * 2.2;
+        if (slot > 0 && e > prev) internalClimb += e - prev;
+        // On valley corridors, keep all via-points down on the flat valley floor instead of climbing valley rims
+        const ridgeCeiling = isValleyCorridor
+          ? Math.min(refEle, valleyFloorEle + 28)
+          : refEle + 25;
+        if (e > ridgeCeiling) ridgePenalty += (e - ridgeCeiling) * 2.2;
         prev = e;
       });
-      if (refEle > prev) climb += refEle - prev;
-      return climb + ridgePenalty;
+      const returnClimb = isValleyCorridor ? Math.max(0, refEle - prev) * 0.25 : Math.max(0, refEle - prev);
+      return startClimb + internalClimb * 1.5 + returnClimb + ridgePenalty;
     };
 
     const candidates = [seqMinOffsets, seqContourOffsets, seqOrigOffsets];
@@ -1775,15 +1867,14 @@ export function snapWaypointsOutOfSpurs(
           inBrng !== null && outBrng !== null ? angularDiff(inBrng, outBrng) : 0;
         const isTurnaroundApex = headingChange > 135;
 
-        // 1. Tight dead-end spur (out-and-back along a side street, not a valley turnaround apex)
+        // 1. Tight dead-end spur (out-and-back along a side street >= 30 m, not a valley turnaround apex)
         const isDeadEndSpur =
           !isTurnaroundApex &&
           span <= maxSpurSpanKm &&
-          ((d < 0.032 && span > 0.08) || (d < 0.075 && span > Math.max(0.22, d * 10.0)));
+          ((d < 0.032 && span >= 0.03) || (d < 0.075 && span > Math.max(0.22, d * 10.0)));
 
         // 2. River-bridge / parallel-bank zig-zag bulge: track continues forward (< 75 deg) after detouring sideways
         const isBridgeOrZigZagBulge =
-          !wp.isPoi &&
           headingChange < 75 &&
           span >= 0.35 &&
           span <= maxBulgeSpanKm &&
@@ -1799,8 +1890,38 @@ export function snapWaypointsOutOfSpurs(
       }
     }
 
-    if (bestNeck) {
-      // Never collapse a loop below 5 total waypoints (min 3 via points) and prune at most 1 redundant bulge per pass
+    // 3. Explicit auto-via-point U-turn detector (±80 m window around non-manual via-point):
+    // Catches short 10-80 m dead-end stabs onto off-corridor auto-anchors while preserving
+    // true monotonic mountain switchbacks (eleBefore -> eleTurn -> eleAfter in same direction).
+    let hasLocalAutoUTurn = false;
+    let uTurnExitIdx = -1;
+    {
+      let kIn = p;
+      while (kIn > prevBound && cumDistKm[p] - cumDistKm[kIn] < 0.055) kIn--;
+      let kOut = p;
+      while (kOut < nextBound && cumDistKm[kOut] - cumDistKm[p] < 0.055) kOut++;
+      if (kIn < p && kOut > p && cumDistKm[kOut] - cumDistKm[kIn] <= 0.25) {
+        const inBrng = bearingDeg(coords[kIn][1], coords[kIn][0], coords[p][1], coords[p][0]);
+        const outBrng = bearingDeg(coords[p][1], coords[p][0], coords[kOut][1], coords[kOut][0]);
+        if (angularDiff(inBrng, outBrng) >= 140) {
+          const dBefore = coords[p][2] - coords[kIn][2];
+          const dAfter = coords[kOut][2] - coords[p][2];
+          const netDelta = coords[kOut][2] - coords[kIn][2];
+          const isMonotonicSwitchback =
+            Math.abs(netDelta) >= 10 &&
+            dBefore * dAfter > 0 &&
+            Math.abs(dBefore) >= 2.5 &&
+            Math.abs(dAfter) >= 2.5;
+          if (!isMonotonicSwitchback) {
+            hasLocalAutoUTurn = true;
+            uTurnExitIdx = Math.min(nextBound, kOut + 2);
+          }
+        }
+      }
+    }
+
+    if (bestNeck || hasLocalAutoUTurn) {
+      // Never collapse a loop below 5 total waypoints (min 3 via points)
       const remainingAfterPrune = newWps.length - removeIndices.size - 1;
       const neighborChordKm = haversineKm(
         newWps[idx - 1].lat,
@@ -1809,7 +1930,7 @@ export function snapWaypointsOutOfSpurs(
         newWps[idx + 1].lon
       );
       if (
-        bestNeck.isBulge &&
+        bestNeck?.isBulge &&
         removeIndices.size === 0 &&
         remainingAfterPrune >= 5 &&
         neighborChordKm <= totalTrackKm * 0.42
@@ -1820,7 +1941,11 @@ export function snapWaypointsOutOfSpurs(
         continue;
       }
 
-      const pick = Math.min(nextBound, bestNeck.j + 1);
+      const pick = bestNeck
+        ? Math.min(nextBound, bestNeck.j + 1)
+        : uTurnExitIdx !== -1
+          ? uTurnExitIdx
+          : Math.min(nextBound, p + 2);
       const candLat = coords[pick][1];
       const candLon = coords[pick][0];
 
@@ -1844,6 +1969,13 @@ export function snapWaypointsOutOfSpurs(
         0.35
       );
 
+      // If an auto-anchor itself causes a local U-turn and can't cleanly snap forward, drop this single auto-anchor
+      const canDropOffendingAnchor =
+        hasLocalAutoUTurn &&
+        wp.isPoi &&
+        remainingAfterPrune >= 5 &&
+        neighborChordKm <= totalTrackKm * 0.45;
+
       if (
         distToStart >= 0.7 &&
         distToEnd >= 0.7 &&
@@ -1855,9 +1987,14 @@ export function snapWaypointsOutOfSpurs(
           ...wp,
           lat: candLat,
           lon: candLon,
+          isPoi: false,
         };
         changed = true;
-        removedKm += Math.max(0, bestNeck.span - bestNeck.d);
+        if (bestNeck) removedKm += Math.max(0, bestNeck.span - bestNeck.d);
+      } else if (canDropOffendingAnchor) {
+        removeIndices.add(idx);
+        changed = true;
+        if (bestNeck) removedKm += Math.max(0, bestNeck.span - bestNeck.d);
       }
     }
   }
@@ -1969,11 +2106,6 @@ export async function generateSmartRoute(
   let radiusKm = Math.max(1.5, config.targetDistKm / (perimeterFactor * roadTortuosity));
   const { bearings, startEle } = await selectTerrainBearings(config, weather, radiusKm);
 
-  const maxStartReachKm = Math.max(
-    3.5,
-    config.targetDistKm * (config.elevationPref === 'flat' ? 0.38 : 0.36)
-  );
-
   const buildLoopWaypoints = async (
     bearing: TerrainBearingCandidate,
     rad: number,
@@ -2034,7 +2166,7 @@ export async function generateSmartRoute(
         avoidCities,
         config.start.lat,
         config.start.lon,
-        maxStartReachKm
+        computeMaxStartReachKm(config.targetDistKm, rad, config.elevationPref)
       )
     );
 
@@ -2079,7 +2211,13 @@ export async function generateSmartRoute(
       },
     ];
 
-    return nudgeVerticesForTerrain(rawWps, config.elevationPref, startEle, rad);
+    return nudgeVerticesForTerrain(
+      rawWps,
+      config.elevationPref,
+      startEle,
+      rad,
+      Boolean(bearing.isValleyCorridor)
+    );
   };
 
   const routeName = `WWayfinder ${config.targetDistKm}km Loop`;
@@ -2125,11 +2263,11 @@ export async function generateSmartRoute(
   const isStrongEarlyExit = (r: GeneratedRoute): boolean => {
     if (!r.quality?.passed) return false;
     const geom = r.quality.geometry;
-    if (geom && (geom.overlapPct > 10 || geom.uTurnCount > 1 || geom.longSpurCount > 0)) {
+    if (geom && (geom.overlapPct > 10 || geom.uTurnCount > 0 || geom.longSpurCount > 0)) {
       return false;
     }
     const distErr = Math.abs(r.distKm - config.targetDistKm) / Math.max(config.targetDistKm, 1);
-    if (distErr > 0.16) return false;
+    if (distErr > 0.14) return false;
     const civ = r.quality.civilization;
     if (avoidCities && civ && (civ.urbanPct >= 25 || civ.highTrafficPct > 18)) {
       return false;
@@ -2206,15 +2344,28 @@ export async function generateSmartRoute(
     const candScore = scoreCandidate(cand);
     const candErr = relDistErr(cand);
     const bestErr = relDistErr(bestRoute);
+    const candOverlap = cand.quality?.geometry?.overlapPct ?? 0;
+    const bestOverlap = bestRoute.quality?.geometry?.overlapPct ?? 0;
+
+    // Hard distance-band guard: never replace an in-band route (<=15%) with a >22% distance outlier
+    if (bestErr <= 0.15 && candErr > 0.22) return;
+
+    // Conversely, an in-band route (<=16%) decisively beats a severe >22% distance outlier
+    if (bestErr > 0.22 && candErr <= 0.16 && candOverlap <= 35) {
+      bestRoute = cand;
+      bestWaypoints = candWps;
+      bestScore = candScore;
+      return;
+    }
+
     const closerDist = candErr < bestErr - 0.03;
-    const overlapJump =
-      (cand.quality?.geometry?.overlapPct ?? 0) - (bestRoute.quality?.geometry?.overlapPct ?? 0);
+    const overlapJump = candOverlap - bestOverlap;
     const fixesSevereDistMiss =
-      bestErr > 0.25 && candErr < bestErr - 0.1 && (cand.quality?.geometry?.overlapPct ?? 0) <= 25;
+      bestErr > 0.22 && candErr < bestErr - 0.08 && candOverlap <= 30;
 
     if (
       candScore > bestScore + 1.0 ||
-      (fixesSevereDistMiss && candScore >= bestScore - 18) ||
+      (fixesSevereDistMiss && candScore >= bestScore - 25) ||
       (closerDist && overlapJump <= 12 && candScore >= bestScore - 8)
     ) {
       bestRoute = cand;
@@ -2232,10 +2383,11 @@ export async function generateSmartRoute(
     const ratio = config.targetDistKm / curKm;
     if (ratio >= 0.89 && ratio <= 1.11) break;
 
-    const clampedScale = Math.max(0.58, Math.min(1.75, Math.pow(ratio, 0.88)));
+    const clampedScale = Math.max(0.55, Math.min(1.75, Math.pow(ratio, 0.88)));
     radiusKm = Math.max(1.4, radiusKm * clampedScale);
 
-    const allowAnchorsOnPass = pass === 0 || Math.abs(ratio - 1) <= 0.2;
+    // Disable auto-anchors when shrinking strongly (ratio < 0.82) or on pass 2 so calibration converges cleanly
+    const allowAnchorsOnPass = pass === 0 && ratio >= 0.82;
     const resizedWps = await buildLoopWaypoints(winningBearing, radiusKm, allowAnchorsOnPass);
     try {
       const resizedRoute = await callRoute(resizedWps);
@@ -2251,7 +2403,7 @@ export async function generateSmartRoute(
   route = bestRoute;
   waypoints = bestWaypoints;
 
-  // Phase 3: Single combined repair pass (misplaced offroad road via-points + dead-end spurs)
+  // Phase 3: Single combined repair pass (misplaced offroad road via-points + dead-end spurs / auto-anchor U-turns)
   if (canMakeCall(1)) {
     const roadRepair = repairMisplacedRoadViaPoints(
       waypoints,
@@ -2271,9 +2423,12 @@ export async function generateSmartRoute(
         const cleanedRoute = await callRoute(spurRepair.waypoints);
         const cleanedScore = scoreCandidate(cleanedRoute);
         const preScore = scoreCandidate(route);
+        const preUTurns = route.quality?.geometry?.uTurnCount ?? 0;
+        const cleanedUTurns = cleanedRoute.quality?.geometry?.uTurnCount ?? 0;
         if (
           cleanedRoute.distKm >= config.targetDistKm * 0.72 &&
           (cleanedScore >= preScore - 2.0 ||
+            (cleanedUTurns < preUTurns && cleanedScore >= preScore - 8.0) ||
             (cleanedRoute.quality?.passed && !route.quality?.passed))
         ) {
           waypoints = spurRepair.waypoints;

@@ -26,3 +26,7 @@ segments4
 *.njsproj
 *.sln
 *.sw?
+
+# Private Golden-Route-Beispiele
+real_route_references/*.gpx
+real_route_references/*.tcx

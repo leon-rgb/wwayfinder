@@ -80,6 +80,8 @@ export interface RouteRequestConfig {
   includePois: boolean;
   windAware: boolean;
   avoidCities?: boolean;
+  /** Internal/benchmark hook to evaluate purely generic global routing without DE regional anchors */
+  disableRegionalAnchors?: boolean;
 }
 
 export interface RoutePhoto {

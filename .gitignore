@@ -12,6 +12,9 @@ dist
 dist-ssr
 coverage
 *.local
+benchmark-output
+.benchmark-cache
+segments4
 
 # Editor directories and files
 .vscode/*
@@ -23,3 +26,7 @@ coverage
 *.njsproj
 *.sln
 *.sw?
+
+# Private Golden-Route-Beispiele
+real_route_references/*.gpx
+real_route_references/*.tcx

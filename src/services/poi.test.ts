@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Waypoint } from '../types';
-import { clearStopCache, findTopStopsAlongRoute } from './poi';
+import { clearStopCache, findTopStopsAlongRoute, isStopInWaypoints } from './poi';
 
 const ROUTE_COORDS: [number, number, number][] = Array.from({ length: 12 }, (_, i) => [
   9.18 + i * 0.005,
@@ -136,5 +136,60 @@ describe('findTopStopsAlongRoute', () => {
     const stops = await findTopStopsAlongRoute(ROUTE_COORDS, WAYPOINTS, 'water', 5);
     expect(stops).toHaveLength(1);
     expect(stops[0].poi.name).toBe('Mid Tap A');
+  });
+
+  it('populates routeKm, distanceFromRouteM, openingHours, cafe subcategory, and detects existing waypoints', async () => {
+    const cumDistKm = ROUTE_COORDS.map((_, i) => i * 2.0);
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(
+        new Response(
+          JSON.stringify({
+            elements: [
+              {
+                id: 501,
+                lat: 48.875,
+                lon: 9.205,
+                tags: {
+                  name: 'Café Sonnenschein',
+                  amenity: 'cafe',
+                  opening_hours: 'Mo-Su 08:00-18:00',
+                },
+              },
+              {
+                id: 502,
+                lat: 48.884,
+                lon: 9.22,
+                tags: {
+                  name: 'Holzofenbäckerei',
+                  shop: 'bakery',
+                },
+              },
+            ],
+          }),
+          { status: 200 }
+        )
+      )
+    );
+
+    const stops = await findTopStopsAlongRoute(ROUTE_COORDS, WAYPOINTS, 'bakery', 5, cumDistKm);
+    expect(stops).toHaveLength(2);
+
+    const cafe = stops.find((s) => s.poi.id === '501')!;
+    const bakery = stops.find((s) => s.poi.id === '502')!;
+    expect(cafe.category).toBe('bakery');
+    expect(cafe.poi.category).toBe('cafe');
+    expect(cafe.openingHours).toBe('Mo-Su 08:00-18:00');
+    expect(cafe.routeKm).toBeGreaterThan(0);
+    expect(cafe.distanceFromRouteM).toBeGreaterThanOrEqual(0);
+
+    expect(bakery.poi.category).toBe('bakery');
+    expect(isStopInWaypoints(cafe, WAYPOINTS)).toBe(false);
+    expect(
+      isStopInWaypoints(cafe, [
+        ...WAYPOINTS,
+        { id: 'wp-stop-501-123', lat: cafe.poi.lat, lon: cafe.poi.lon, label: cafe.poi.name },
+      ])
+    ).toBe(true);
   });
 });

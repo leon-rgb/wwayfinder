@@ -34,7 +34,16 @@ function makeRoute(label: string, distKm = 35): GeneratedRoute {
 describe('routeUndo utilities', () => {
   it('clones snapshots cleanly so mutating route arrays does not corrupt stored entries', () => {
     const route = makeRoute('Original');
-    const stack = pushUndoSnapshot([], route, 'Moved waypoint');
+    const stack = pushUndoSnapshot([], route, 'Moved waypoint', undefined, {
+      routeName: 'Original Name',
+      isCustomName: true,
+      options: {
+        bikeType: 'race',
+        elevationPref: 'rolling',
+        avoidCities: true,
+        weatherMode: 'auto',
+      },
+    });
 
     route.waypoints[0].label = 'Mutated Live';
     route.waypoints.push({ id: 'extra', lat: 48.9, lon: 9.2, label: 'Extra' });
@@ -46,6 +55,12 @@ describe('routeUndo utilities', () => {
     expect(entry?.route.waypoints).toHaveLength(2);
     expect(entry?.route.waypoints[0].label).toBe('Original Start');
     expect(entry?.route.poisNearby[0].name).toBe('Fountain');
+    expect(entry?.options).toEqual({
+      bikeType: 'race',
+      elevationPref: 'rolling',
+      avoidCities: true,
+      weatherMode: 'auto',
+    });
 
     const isolated = cloneRouteSnapshot(entry!.route);
     isolated.waypoints[0].label = 'Changed Clone';

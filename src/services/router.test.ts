@@ -1,17 +1,31 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { RouteRequestConfig, Waypoint, WeatherData } from '../types';
 import {
+  buildBrouterSafetyParams,
   buildBrouterTerrainParams,
   buildGpx,
   buildTcx,
   buildUrbanSoftNogos,
+  computeFlatSideOffsetFactor,
+  computeMaxStartReachKm,
+  DEFAULT_BROUTER_URL,
+  fetchBrouterWithRetry,
   generateSmartRoute,
+  getBrouterBaseUrl,
+  getBrouterCooldownStatus,
+  isBrouterError,
+  MAX_SMART_ROUTE_BROUTER_CALLS,
+  MAX_SMART_ROUTE_HTTP_REQUESTS,
+  repairMisplacedRoadViaPoints,
+  resetBrouterCooldown,
   routeFromWaypoints,
   selectBrouterProfile,
   selectFallbackBrouterProfile,
+  setBrouterBaseUrlOverride,
   snapWaypointsOutOfSpurs,
   trimResidualBacktracks,
 } from './router';
+import { resolveBrouterUrl } from '../../scripts/benchmark-routes';
 
 describe('selectBrouterProfile & buildBrouterTerrainParams', () => {
   it('maps each bike type to the expected BRouter profile and fallback profile', () => {
@@ -106,21 +120,41 @@ describe('trimResidualBacktracks', () => {
     expect(res.coords.length).toBeLessThan(coords.length);
   });
 
-  it('preserves a spur when a user-selected stop sits inside it', () => {
+  it('trims a dead-end spur caused by an auto-snapped anchor (isPoi: true) while preserving user-placed stops', () => {
     const { coords, surfaces, cumDistKm, spurTip } = buildTrackWithSpur();
-    const wps: Waypoint[] = [
+    const autoAnchorWps: Waypoint[] = [
+      { id: 'wp-start', lat: 48.86, lon: 9.18, label: 'Start' },
+      { id: 'wp-poi-anchor-sample', lat: spurTip.lat, lon: spurTip.lon, label: 'Auto Anchor', isPoi: true },
+      { id: 'wp-end', lat: 48.86, lon: 9.207, label: 'End' },
+    ];
+    const autoTrimmed = trimResidualBacktracks(coords, surfaces, cumDistKm, autoAnchorWps);
+    expect(autoTrimmed.trimmed).toBe(true);
+    expect(autoTrimmed.coords.length).toBeLessThan(coords.length);
+
+    const userStopWps: Waypoint[] = [
       { id: 'wp-start', lat: 48.86, lon: 9.18, label: 'Start' },
       { id: 'wp-stop-water-1', lat: spurTip.lat, lon: spurTip.lon, label: 'Water Tap', isPoi: true },
       { id: 'wp-end', lat: 48.86, lon: 9.207, label: 'End' },
     ];
-
-    const res = trimResidualBacktracks(coords, surfaces, cumDistKm, wps);
-    expect(res.trimmed).toBe(false);
-    expect(res.coords.length).toBe(coords.length);
+    const userPreserved = trimResidualBacktracks(coords, surfaces, cumDistKm, userStopWps);
+    expect(userPreserved.trimmed).toBe(false);
+    expect(userPreserved.coords.length).toBe(coords.length);
   });
 });
 
 describe('routeFromWaypoints and generateSmartRoute', () => {
+  beforeEach(() => {
+    resetBrouterCooldown();
+    setBrouterBaseUrlOverride(null);
+  });
+
+  afterEach(() => {
+    resetBrouterCooldown();
+    setBrouterBaseUrlOverride(null);
+    vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
+  });
+
   function makeMockBrouterResponse(lengthMeters = 35000, gravelMeters = 15000) {
     const asphaltMeters = Math.max(0, lengthMeters - gravelMeters);
     const rows = [
@@ -541,19 +575,21 @@ describe('routeFromWaypoints and generateSmartRoute', () => {
     expect(route.quality?.civilization?.scenicScore).toBeGreaterThanOrEqual(90);
   });
 
-  it('retries automatically on thread-priority-watchdog and falls back to nogo-free URL on final attempt', async () => {
+  it('retries once on thread-priority-watchdog using simplified nogos without activating a global cooldown', async () => {
     let attempt = 0;
     const fetchMock = vi.fn().mockImplementation((url: string) => {
       attempt++;
-      // Fail first 3 attempts with exact brouter.de watchdog error, succeed on 4th (nogo-free fallback)
-      if (attempt < 4) {
+      if (attempt < 2) {
         return Promise.resolve(
           new Response('operation killed by thread-priority-watchdog after 0 seconds', {
             status: 400,
           })
         );
       }
-      expect(url).not.toContain('&nogos=');
+      // Retry keeps simplified nogos (<= 2 zones) rather than blindly dropping all nogos
+      const nogoParam = new URL(url).searchParams.get('nogos') || '';
+      const zoneCount = nogoParam ? nogoParam.split('|').length : 0;
+      expect(zoneCount).toBeLessThanOrEqual(2);
       return Promise.resolve(makeMockBrouterResponse(35000, 0));
     });
     vi.stubGlobal('fetch', fetchMock);
@@ -563,9 +599,12 @@ describe('routeFromWaypoints and generateSmartRoute', () => {
       { id: 'wp-end', lat: 48.9425, lon: 9.2485, label: 'Marbach' },
     ];
     const route = await routeFromWaypoints(wps, 'race', false, [], 'Test', 'rolling', undefined, true);
-    expect(fetchMock).toHaveBeenCalledTimes(4);
-    expect(String(fetchMock.mock.calls[0][0])).toContain('&nogos=');
-    expect(String(fetchMock.mock.calls[3][0])).not.toContain('&nogos=');
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    const firstZones = (new URL(String(fetchMock.mock.calls[0][0])).searchParams.get('nogos') || '').split('|').length;
+    const retryZones = (new URL(String(fetchMock.mock.calls[1][0])).searchParams.get('nogos') || '').split('|').length;
+    expect(firstZones).toBeGreaterThan(2);
+    expect(retryZones).toBe(2);
+    expect(getBrouterCooldownStatus().active).toBe(false);
     expect(route.distKm).toBe(35);
   });
 
@@ -597,7 +636,7 @@ describe('routeFromWaypoints and generateSmartRoute', () => {
     expect(maxInFlight).toBe(1);
   });
 
-  it('returns a clear user-friendly error when brouter.de stays overloaded across all retries', async () => {
+  it('limits thread-priority-watchdog to 1 retry without triggering a 20s global cooldown', async () => {
     const fetchMock = vi.fn().mockImplementation(() =>
       Promise.resolve(
         new Response('operation killed by thread-priority-watchdog after 0 seconds', {
@@ -612,10 +651,284 @@ describe('routeFromWaypoints and generateSmartRoute', () => {
       { id: 'wp-end', lat: 48.9425, lon: 9.2485, label: 'Marbach' },
     ];
 
-    await expect(routeFromWaypoints(wps, 'race', false)).rejects.toThrow(
-      /temporarily busy \(BRouter load limit\)/i
+    await expect(routeFromWaypoints(wps, 'race', false)).rejects.toThrow(/BRouter watchdog/i);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    // Watchdog on one query must NOT activate a global cooldown that aborts Phase 2/3 passes
+    expect(getBrouterCooldownStatus().active).toBe(false);
+  });
+
+  it('aborts immediately with 0 retries + 60s cooldown on HTTP 403 and stops subsequent sectors', async () => {
+    const fetchMock = vi.fn().mockImplementation((url: string) => {
+      if (url.includes('api.open-meteo.com/v1/elevation')) {
+        const count = (new URL(url).searchParams.get('latitude') || '').split(',').length;
+        return Promise.resolve(
+          new Response(JSON.stringify({ elevation: new Array(count).fill(300) }), { status: 200 })
+        );
+      }
+      return Promise.resolve(new Response('Forbidden - retry later', { status: 403 }));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    let caught: unknown = null;
+    try {
+      await generateSmartRoute(
+        {
+          mode: 'roundtrip',
+          start: { lat: 48.8612, lon: 9.1855, label: 'Kornwestheim' },
+          targetDistKm: 40,
+          elevationPref: 'hilly',
+          bikeType: 'race',
+          weatherMode: 'sunny_dry',
+          includePois: false,
+          windAware: false,
+          avoidCities: true,
+        },
+        null,
+        []
+      );
+    } catch (err) {
+      caught = err;
+    }
+
+    expect(isBrouterError(caught)).toBe(true);
+    if (isBrouterError(caught)) {
+      expect(caught.kind).toBe('forbidden');
+      expect(caught.status).toBe(403);
+      expect(caught.message).toMatch(/HTTP 403/i);
+      expect(caught.message).not.toMatch(/in a few seconds/i);
+    }
+
+    // Exactly 1 BRouter HTTP request (0 retries, no Sector #2/#3 hammering)
+    const brouterReqs = fetchMock.mock.calls.filter(([u]) => String(u).includes('brouter'));
+    expect(brouterReqs).toHaveLength(1);
+    expect(getBrouterCooldownStatus().active).toBe(true);
+    expect(getBrouterCooldownStatus().kind).toBe('forbidden');
+
+    // Immediate subsequent call is blocked locally without hitting fetch
+    await expect(
+      fetchBrouterWithRetry('https://brouter.de/brouter?lonlats=9.1,48.8|9.2,48.9')
+    ).rejects.toThrow(/cooldown after HTTP 403/i);
+    expect(
+      fetchMock.mock.calls.filter(([u]) => String(u).includes('brouter'))
+    ).toHaveLength(1);
+  });
+
+  it('limits HTTP 429 to max 1 retry + cooldown, HTTP 503 to max 2 retries, and network errors to max 1 retry', async () => {
+    const mock429 = vi
+      .fn()
+      .mockImplementation(() => Promise.resolve(new Response('Too Many Requests', { status: 429 })));
+    vi.stubGlobal('fetch', mock429);
+    await expect(fetchBrouterWithRetry('https://brouter.de/brouter?test=429')).rejects.toThrow(
+      /rate limit/i
     );
-    expect(fetchMock).toHaveBeenCalledTimes(4);
+    expect(mock429).toHaveBeenCalledTimes(2);
+    expect(getBrouterCooldownStatus().kind).toBe('rate_limit');
+
+    resetBrouterCooldown();
+    const mock503 = vi
+      .fn()
+      .mockImplementation(() => Promise.resolve(new Response('Service Unavailable', { status: 503 })));
+    vi.stubGlobal('fetch', mock503);
+    await expect(fetchBrouterWithRetry('https://brouter.de/brouter?test=503')).rejects.toThrow(
+      /temporarily unavailable \(HTTP 503\)/i
+    );
+    expect(mock503).toHaveBeenCalledTimes(3);
+
+    resetBrouterCooldown();
+    const mockNet = vi.fn().mockRejectedValue(new TypeError('Failed to fetch'));
+    vi.stubGlobal('fetch', mockNet);
+    await expect(fetchBrouterWithRetry('https://brouter.de/brouter?test=net')).rejects.toThrow(
+      /Network error or timeout/i
+    );
+    expect(mockNet).toHaveBeenCalledTimes(2);
+  });
+
+  it('enforces hard total HTTP request budget (<= 10 requests including retries) in generateSmartRoute', async () => {
+    let brouterHttpCount = 0;
+    const fetchMock = vi.fn().mockImplementation((url: string) => {
+      if (url.includes('api.open-meteo.com/v1/elevation')) {
+        const count = (new URL(url).searchParams.get('latitude') || '').split(',').length;
+        return Promise.resolve(
+          new Response(JSON.stringify({ elevation: new Array(count).fill(300) }), { status: 200 })
+        );
+      }
+      brouterHttpCount++;
+      return Promise.resolve(new Response('Service Unavailable', { status: 503 }));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    await expect(
+      generateSmartRoute(
+        {
+          mode: 'roundtrip',
+          start: { lat: 48.8612, lon: 9.1855, label: 'Kornwestheim' },
+          targetDistKm: 40,
+          elevationPref: 'hilly',
+          bikeType: 'race',
+          weatherMode: 'sunny_dry',
+          includePois: false,
+          windAware: false,
+          avoidCities: true,
+        },
+        null,
+        []
+      )
+    ).rejects.toThrow(/HTTP 503/i);
+
+    expect(brouterHttpCount).toBeLessThanOrEqual(MAX_SMART_ROUTE_HTTP_REQUESTS);
+    expect(brouterHttpCount).toBeGreaterThan(0);
+  });
+
+  it('supports configurable BRouter endpoint via VITE_BROUTER_URL and runtime override', async () => {
+    expect(getBrouterBaseUrl()).toBe(DEFAULT_BROUTER_URL);
+
+    vi.stubEnv('VITE_BROUTER_URL', 'http://localhost:17777/brouter/');
+    expect(getBrouterBaseUrl()).toBe('http://localhost:17777/brouter');
+
+    const fetchMock = vi.fn().mockResolvedValue(makeMockBrouterResponse(20000, 0));
+    vi.stubGlobal('fetch', fetchMock);
+    const wps: Waypoint[] = [
+      { id: 'wp-start', lat: 48.86, lon: 9.18, label: 'Start' },
+      { id: 'wp-end', lat: 48.89, lon: 9.21, label: 'End' },
+    ];
+    await routeFromWaypoints(wps, 'race', false);
+    expect(String(fetchMock.mock.calls[0][0])).toMatch(
+      /^http:\/\/localhost:17777\/brouter\?lonlats=/
+    );
+
+    // Explicit runtime override takes precedence over env var
+    setBrouterBaseUrlOverride('http://127.0.0.1:17777/brouter/');
+    expect(getBrouterBaseUrl()).toBe('http://127.0.0.1:17777/brouter');
+  });
+
+  it('damps flat loop sideOffset proportionally to lateral DEM relief and narrows gently for valley-floor corridors', () => {
+    expect(computeFlatSideOffsetFactor(0)).toBe(0.8);
+    expect(computeFlatSideOffsetFactor(45)).toBe(0.8);
+    expect(computeFlatSideOffsetFactor(100)).toBe(0.61);
+    expect(computeFlatSideOffsetFactor(140)).toBe(0.48);
+    expect(computeFlatSideOffsetFactor(200)).toBe(0.41);
+    expect(computeFlatSideOffsetFactor(260)).toBe(0.34);
+    expect(computeFlatSideOffsetFactor(500)).toBe(0.34);
+
+    // Narrow valley-floor corridor stays inside 0.22..0.38 band (never collapses to 0 out-and-back)
+    expect(computeFlatSideOffsetFactor(50, true)).toBe(0.38);
+    expect(computeFlatSideOffsetFactor(100, true)).toBe(0.33);
+    expect(computeFlatSideOffsetFactor(140, true)).toBe(0.28);
+    expect(computeFlatSideOffsetFactor(260, true)).toBe(0.22);
+    expect(computeFlatSideOffsetFactor(500, true)).toBe(0.22);
+  });
+
+  it('couples maxStartReachKm tightly to current radiusKm so calibration shrinks pull loops inward', () => {
+    const initial35Hilly = computeMaxStartReachKm(35, 4.72, 'hilly');
+    const shrunk35Hilly = computeMaxStartReachKm(35, 3.0, 'hilly');
+    expect(initial35Hilly).toBeLessThanOrEqual(10.85);
+    expect(shrunk35Hilly).toBeCloseTo(6.45, 2);
+    expect(shrunk35Hilly).toBeLessThan(initial35Hilly - 3.0);
+  });
+
+  it('recognizes a flat river-valley corridor below a plateau start instead of routing over rolling plateau hills', async () => {
+    let seenEastSector = false;
+    const fetchMock = vi.fn().mockImplementation((url: string) => {
+      if (url.includes('api.open-meteo.com/v1/elevation')) {
+        const lats = (new URL(url).searchParams.get('latitude') || '').split(',').map(Number);
+        const lons = (new URL(url).searchParams.get('longitude') || '').split(',').map(Number);
+        // Synthetic DEM around (47.0, 8.0) at 300 m plateau:
+        // East (lon > 8.03, |lat-47| < 0.03) drops onto a dead-flat 200 m river valley floor;
+        // everywhere else is rolling 315-355 m hills!
+        const eles = lats.map((lat, i) => {
+          const lon = lons[i];
+          if (i === 0) return 300;
+          if (lon > 8.02 && Math.abs(lat - 47.0) < 0.035) return 200;
+          return 320 + Math.round(Math.abs(lon - 8.0) * 400 + Math.abs(lat - 47.0) * 500);
+        });
+        return Promise.resolve(new Response(JSON.stringify({ elevation: eles }), { status: 200 }));
+      }
+      const lonlats = new URL(url).searchParams.get('lonlats') || '';
+      const pts = lonlats.split('|').map((s) => s.split(',').map(Number));
+      const avgLon = pts.slice(1, -1).reduce((a, p) => a + p[0], 0) / Math.max(1, pts.length - 2);
+      if (avgLon > 8.03) seenEastSector = true;
+      return Promise.resolve(makeMockBrouterResponse(30000, 0));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    await generateSmartRoute(
+      {
+        mode: 'roundtrip',
+        start: { lat: 47.0, lon: 8.0, label: 'Plateau Town' },
+        targetDistKm: 30,
+        elevationPref: 'flat',
+        bikeType: 'race',
+        weatherMode: 'sunny_dry',
+        includePois: false,
+        windAware: false,
+        avoidCities: false,
+        disableRegionalAnchors: true,
+      },
+      null,
+      []
+    );
+    expect(seenEastSector).toBe(true);
+  });
+
+  it('eliminates a short dead-end U-turn on an auto-anchor in snapWaypointsOutOfSpurs while protecting manual waypoints', () => {
+    // 6 km loop heading east with a short 55 m dead-end stab north to an auto-anchor at km 2.0
+    const coords: [number, number, number][] = [];
+    const cumDistKm: number[] = [0];
+    const push = (lon: number, lat: number, ele = 250) => {
+      if (coords.length > 0) {
+        const prev = coords[coords.length - 1];
+        const dx = (lon - prev[0]) * 73.2;
+        const dy = (lat - prev[1]) * 111.3;
+        cumDistKm.push(cumDistKm[cumDistKm.length - 1] + Math.hypot(dx, dy));
+      }
+      coords.push([lon, lat, ele]);
+    };
+    for (let i = 0; i <= 20; i++) push(9.18 + i * 0.001, 48.86);
+    // 55 m dead-end stab north and right back south (180° U-turn at tip)
+    push(9.2, 48.86025);
+    push(9.2, 48.8605); // anchor tip
+    push(9.20003, 48.86025);
+    push(9.20005, 48.86);
+    for (let i = 1; i <= 25; i++) push(9.2 + i * 0.001, 48.86 + i * 0.0004);
+    for (let i = 1; i <= 25; i++) push(9.225 - i * 0.0018, 48.87 - i * 0.0004);
+
+    const autoWps: Waypoint[] = [
+      { id: 'wp-start', lat: 48.86, lon: 9.18, label: 'Start' },
+      { id: 'wp-poi-anchor-stub', lat: 48.8605, lon: 9.2, label: 'Off-Corridor Anchor', isPoi: true },
+      { id: 'wp-2', lat: 48.865, lon: 9.212, label: 'Via 2' },
+      { id: 'wp-3', lat: 48.87, lon: 9.225, label: 'Via 3' },
+      { id: 'wp-4', lat: 48.865, lon: 9.202, label: 'Via 4' },
+      { id: 'wp-end', lat: 48.86, lon: 9.18, label: 'Finish' },
+    ];
+    const fixed = snapWaypointsOutOfSpurs(autoWps, coords, cumDistKm);
+    expect(fixed.changed).toBe(true);
+    // Anchor stub either snapped onto through-road (isPoi cleared) or dropped cleanly
+    const remainingStub = fixed.waypoints.find((w) => w.id === 'wp-poi-anchor-stub');
+    expect(!remainingStub || !remainingStub.isPoi).toBe(true);
+    expect(fixed.waypoints.length).toBeGreaterThanOrEqual(5);
+
+    // Manual waypoint at the exact same stub is NEVER touched
+    const manualWps = autoWps.map((w) =>
+      w.id === 'wp-poi-anchor-stub' ? { ...w, id: 'wp-custom-my-stop' } : w
+    );
+    const untouched = snapWaypointsOutOfSpurs(manualWps, coords, cumDistKm);
+    expect(untouched.waypoints.find((w) => w.id === 'wp-custom-my-stop')).toEqual(manualWps[1]);
+  });
+
+  it('resolves --brouter-url CLI flag and BROUTER_URL env var in benchmark script', () => {
+    expect(resolveBrouterUrl([], {})).toBeNull();
+    expect(resolveBrouterUrl([], { BROUTER_URL: 'http://localhost:17777/brouter/' })).toBe(
+      'http://localhost:17777/brouter'
+    );
+    expect(
+      resolveBrouterUrl(
+        ['--city=stuttgart', '--brouter-url=http://127.0.0.1:17777/brouter/'],
+        { BROUTER_URL: 'http://localhost:17777/brouter' }
+      )
+    ).toBe('http://127.0.0.1:17777/brouter');
+    expect(
+      resolveBrouterUrl(['--brouter-url', 'http://localhost:17777/brouter'], {})
+    ).toBe('http://localhost:17777/brouter');
   });
 
   it('never collapses an elongated flat valley loop onto the start point in snapWaypointsOutOfSpurs', () => {
@@ -716,5 +1029,191 @@ describe('routeFromWaypoints and generateSmartRoute', () => {
 
     expect(route.distKm).toBeGreaterThanOrEqual(26);
     expect(route.distKm).toBeLessThanOrEqual(34);
+  });
+
+  it('aborts routeFromWaypoints immediately when AbortSignal is aborted without retrying', async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+
+    const preAborted = new AbortController();
+    preAborted.abort();
+
+    const wps: Waypoint[] = [
+      { id: 'wp-start', lat: 48.86, lon: 9.18, label: 'Start' },
+      { id: 'wp-end', lat: 48.9, lon: 9.22, label: 'End' },
+    ];
+
+    await expect(
+      routeFromWaypoints(wps, 'gravel', false, [], 'Ride', 'rolling', undefined, false, preAborted.signal)
+    ).rejects.toMatchObject({ name: 'AbortError' });
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    const inFlightController = new AbortController();
+    fetchMock.mockImplementationOnce((_url: string, init?: RequestInit) => {
+      return new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => {
+          reject(new DOMException('Aborted', 'AbortError'));
+        });
+        inFlightController.abort();
+      });
+    });
+
+    const promise = routeFromWaypoints(
+      wps,
+      'mtb',
+      false,
+      [],
+      'Ride',
+      'hilly',
+      undefined,
+      false,
+      inFlightController.signal
+    );
+
+    await expect(promise).rejects.toMatchObject({ name: 'AbortError' });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('builds verified BRouter safety params conservatively for supported profiles only', () => {
+    expect(buildBrouterSafetyParams('race', 'fastbike-lowtraffic', false, true)).toBe(
+      '&profile:avoid_unsafe=1'
+    );
+    expect(buildBrouterSafetyParams('race', 'fastbike-lowtraffic', true, false)).toBe(
+      '&profile:avoid_unsafe=1'
+    );
+    expect(buildBrouterSafetyParams('asphalt_tour', 'fastbike-verylowtraffic', false, false)).toBe(
+      '&profile:avoid_unsafe=1'
+    );
+    expect(buildBrouterSafetyParams('race', 'fastbike-lowtraffic', false, false)).toBe('');
+    expect(buildBrouterSafetyParams('race', 'fastbike', true, true)).toBe('');
+    expect(buildBrouterSafetyParams('mtb', 'mtb', true, true)).toBe('');
+  });
+
+  it('never deletes or modifies manual waypoints and never collapses a loop below 5 total waypoints in snapWaypointsOutOfSpurs', () => {
+    // Track with TWO separate side-bulges — one on a manual waypoint, one on a geometric waypoint
+    const coords: [number, number, number][] = [];
+    const cumDistKm: number[] = [];
+    let acc = 0;
+    const pushPt = (lon: number, lat: number) => {
+      if (coords.length > 0) {
+        const prev = coords[coords.length - 1];
+        acc += Math.hypot((lon - prev[0]) * 73.2, (lat - prev[1]) * 111.3);
+      }
+      coords.push([lon, lat, 280]);
+      cumDistKm.push(acc);
+    };
+
+    for (let i = 0; i <= 25; i++) pushPt(9.25, 48.86 + i * 0.001);
+    // Bulge 1 around wp-custom-1
+    for (let i = 1; i <= 6; i++) pushPt(9.25 + i * 0.0015, 48.885);
+    for (let i = 1; i <= 2; i++) pushPt(9.259, 48.885 + i * 0.001);
+    for (let i = 1; i <= 6; i++) pushPt(9.259 - i * 0.0015, 48.887);
+    for (let i = 1; i <= 20; i++) pushPt(9.25, 48.887 + i * 0.001);
+    // Bulge 2 around geometric wp-2
+    for (let i = 1; i <= 6; i++) pushPt(9.25 + i * 0.0015, 48.907);
+    for (let i = 1; i <= 2; i++) pushPt(9.259, 48.907 + i * 0.001);
+    for (let i = 1; i <= 6; i++) pushPt(9.259 - i * 0.0015, 48.909);
+    for (let i = 1; i <= 25; i++) pushPt(9.25, 48.909 + i * 0.001);
+
+    const wps: Waypoint[] = [
+      { id: 'wp-start', lat: 48.86, lon: 9.25, label: 'Start' },
+      { id: 'wp-custom-1', lat: 48.886, lon: 9.259, label: 'Manual Pin' },
+      { id: 'wp-2', lat: 48.908, lon: 9.259, label: 'Via Point 2' },
+      { id: 'wp-3', lat: 48.934, lon: 9.25, label: 'Via Point 3' },
+      { id: 'wp-end', lat: 48.86, lon: 9.25, label: 'Finish' },
+    ];
+
+    const res = snapWaypointsOutOfSpurs(wps, coords, cumDistKm);
+    // Manual pin is 100% preserved untouched
+    const manual = res.waypoints.find((w) => w.id === 'wp-custom-1');
+    expect(manual).toEqual(wps[1]);
+    // Loop NEVER collapses below 5 total waypoints
+    expect(res.waypoints.length).toBeGreaterThanOrEqual(5);
+  });
+
+  it('repairs misplaced offroad auto-generated via points for race bikes while protecting manual waypoints', () => {
+    const coords: [number, number, number][] = [];
+    const surfaces: ('asphalt' | 'gravel')[] = [];
+    const cumDistKm: number[] = [];
+    for (let i = 0; i <= 40; i++) {
+      coords.push([9.18 + i * 0.0015, 48.86 + Math.sin(i / 10) * 0.015, 300]);
+      cumDistKm.push(i * 0.15);
+      // Local gravel patch around indices 18..22 (auto via-point landed on dirt)
+      surfaces.push(i >= 18 && i <= 22 ? 'gravel' : 'asphalt');
+    }
+
+    const autoWps: Waypoint[] = [
+      { id: 'wp-start', lat: coords[0][1], lon: coords[0][0], label: 'Start' },
+      { id: 'wp-1', lat: coords[20][1], lon: coords[20][0], label: 'Via Point 1' },
+      { id: 'wp-2', lat: coords[32][1], lon: coords[32][0], label: 'Via Point 2' },
+      { id: 'wp-end', lat: coords[40][1], lon: coords[40][0], label: 'Finish' },
+    ];
+
+    const repaired = repairMisplacedRoadViaPoints(autoWps, coords, surfaces, cumDistKm, 'race');
+    expect(repaired.changed).toBe(true);
+    expect(repaired.waypoints[1].lat).not.toBe(autoWps[1].lat);
+
+    // Does NOT modify manual waypoints
+    const manualWps = autoWps.map((w) =>
+      w.id === 'wp-1' ? { ...w, id: 'wp-custom-user-dirt' } : w
+    );
+    const untouchedManual = repairMisplacedRoadViaPoints(
+      manualWps,
+      coords,
+      surfaces,
+      cumDistKm,
+      'race'
+    );
+    expect(untouchedManual.changed).toBe(false);
+
+    // Does NOT alter gravel bike routes
+    const untouchedGravel = repairMisplacedRoadViaPoints(
+      autoWps,
+      coords,
+      surfaces,
+      cumDistKm,
+      'gravel'
+    );
+    expect(untouchedGravel.changed).toBe(false);
+  });
+
+  it('uses a 5-via-point Hexagon (7 waypoints) for >= 70 km routes, respects disableRegionalAnchors, and enforces hard BRouter call cap', async () => {
+    let brouterCalls = 0;
+    const fetchMock = vi.fn().mockImplementation((url: string) => {
+      if (url.includes('api.open-meteo.com/v1/elevation')) {
+        const count = (new URL(url).searchParams.get('latitude') || '').split(',').length;
+        return Promise.resolve(
+          new Response(JSON.stringify({ elevation: new Array(count).fill(300) }), { status: 200 })
+        );
+      }
+      brouterCalls++;
+      // Deliberately return off-target, failing gravel route to stress-test the hard call cap
+      return Promise.resolve(makeMockBrouterResponse(52000, 12000));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const route = await generateSmartRoute(
+      {
+        mode: 'roundtrip',
+        start: { lat: 48.8612, lon: 9.1855, label: 'Kornwestheim' },
+        targetDistKm: 80,
+        elevationPref: 'hilly',
+        bikeType: 'race',
+        weatherMode: 'sunny_dry',
+        includePois: true,
+        windAware: false,
+        avoidCities: true,
+        disableRegionalAnchors: true,
+      },
+      null,
+      []
+    );
+
+    // 5 via points + Start + End = 7 waypoints
+    expect(route.waypoints).toHaveLength(7);
+    // No DE regional anchors used when disableRegionalAnchors is true
+    expect(route.waypoints.some((w) => w.id.includes('anchor-'))).toBe(false);
+    // Hard BRouter call cap strictly enforced
+    expect(brouterCalls).toBeLessThanOrEqual(MAX_SMART_ROUTE_BROUTER_CALLS);
   });
 });

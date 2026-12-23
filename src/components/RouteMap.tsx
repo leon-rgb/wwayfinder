@@ -7,7 +7,19 @@ import {
   type StopCategory,
 } from '../services/poi';
 import type { SurfaceFilter } from './ElevationProfile';
-import { Coffee, Droplets, Eye, EyeOff, Layers, MapPin, Plus, ShoppingCart, Undo2 } from 'lucide-react';
+import { computeDirectionArrows } from '../utils/directionArrows';
+import {
+  ArrowLeftRight,
+  Coffee,
+  Droplets,
+  Eye,
+  EyeOff,
+  Layers,
+  MapPin,
+  Plus,
+  ShoppingCart,
+  Undo2,
+} from 'lucide-react';
 
 const MIN_DRAG_DISTANCE_M = 8;
 
@@ -101,6 +113,8 @@ interface RouteMapProps {
   canUndo?: boolean;
   undoLabel?: string;
   onUndo?: () => void;
+  onReverseRoute?: () => void;
+  reverseDisabled?: boolean;
   isVisible?: boolean;
 }
 
@@ -151,12 +165,15 @@ export const RouteMap: React.FC<RouteMapProps> = ({
   canUndo = false,
   undoLabel,
   onUndo,
+  onReverseRoute,
+  reverseDisabled = false,
   isVisible = true,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<L.Map | null>(null);
   const tileRef = useRef<L.TileLayer | null>(null);
   const routeLayerRef = useRef<L.LayerGroup | null>(null);
+  const directionLayerRef = useRef<L.LayerGroup | null>(null);
   const highlightLayerRef = useRef<L.LayerGroup | null>(null);
   const wpLayerRef = useRef<L.LayerGroup | null>(null);
   const poiLayerRef = useRef<L.LayerGroup | null>(null);
@@ -170,6 +187,7 @@ export const RouteMap: React.FC<RouteMapProps> = ({
   const waypointsRef = useRef<Waypoint[]>(waypoints);
 
   const [layerKey, setLayerKey] = useState<TileLayerKey>('cyclosm');
+  const [mapZoom, setMapZoom] = useState<number>(12);
   const [internalShowStops, setInternalShowStops] = useState(true);
   const [internalStopCategories, setInternalStopCategories] =
     useState<StopCategory[]>(ALL_STOP_CATEGORIES);
@@ -260,6 +278,9 @@ export const RouteMap: React.FC<RouteMapProps> = ({
           maxZoom: 14,
           animate: false,
         });
+        if (typeof map.getZoom === 'function') {
+          setMapZoom(map.getZoom());
+        }
         needsFitRef.current = false;
       } else if (waypointsRef.current.length > 0) {
         map.setView([waypointsRef.current[0].lat, waypointsRef.current[0].lon], 13, {
@@ -290,6 +311,7 @@ export const RouteMap: React.FC<RouteMapProps> = ({
     }).addTo(map);
 
     const routeLayer = L.layerGroup().addTo(map);
+    const directionLayer = L.layerGroup().addTo(map);
     const highlightLayer = L.layerGroup().addTo(map);
     const poiLayer = L.layerGroup().addTo(map);
     const stopLayer = L.layerGroup().addTo(map);
@@ -302,9 +324,16 @@ export const RouteMap: React.FC<RouteMapProps> = ({
       }
     });
 
+    map.on('zoomend', () => {
+      if (typeof map.getZoom === 'function') {
+        setMapZoom(map.getZoom());
+      }
+    });
+
     mapRef.current = map;
     tileRef.current = tile;
     routeLayerRef.current = routeLayer;
+    directionLayerRef.current = directionLayer;
     highlightLayerRef.current = highlightLayer;
     poiLayerRef.current = poiLayer;
     stopLayerRef.current = stopLayer;
@@ -466,6 +495,32 @@ export const RouteMap: React.FC<RouteMapProps> = ({
       }
     }
   }, [coords, waypoints, syncMapViewport]);
+
+  // Render subtle, non-interactive zoom-adaptive direction chevrons along the route
+  useEffect(() => {
+    const layer = directionLayerRef.current;
+    if (!layer) return;
+    layer.clearLayers();
+
+    if (coords.length < 2) return;
+
+    const arrows = computeDirectionArrows(coords, mapZoom, { waypoints });
+    arrows.forEach((arrow) => {
+      const icon = L.divIcon({
+        className: 'ww-direction-arrow',
+        html: `<div style="width:14px;height:14px;display:flex;align-items:center;justify-content:center;pointer-events:none;transform:rotate(${arrow.angleDeg}deg);opacity:0.86;" data-direction-angle="${arrow.angleDeg}"><svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 12 12" aria-hidden="true" style="display:block;pointer-events:none;"><path d="M4 2.2L8.2 6L4 9.8" fill="none" stroke="#ffffff" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round" opacity="0.92"/><path d="M4 2.2L8.2 6L4 9.8" fill="none" stroke="#9d174d" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></div>`,
+        iconSize: [14, 14],
+        iconAnchor: [7, 7],
+      });
+
+      L.marker([arrow.lat, arrow.lon], {
+        icon,
+        interactive: false,
+        keyboard: false,
+        zIndexOffset: -50,
+      }).addTo(layer);
+    });
+  }, [coords, waypoints, mapZoom]);
 
   // Render draggable waypoints
   useEffect(() => {
@@ -795,6 +850,20 @@ export const RouteMap: React.FC<RouteMapProps> = ({
             <span>
               Stops ({effectiveShowStops ? filteredStopCandidates.length : 0}/{stopCandidates.length})
             </span>
+          </button>
+        )}
+
+        {onReverseRoute && coords.length > 1 && (
+          <button
+            type="button"
+            disabled={reverseDisabled}
+            onClick={onReverseRoute}
+            title="Reverse route direction"
+            aria-label="Reverse route direction"
+            className="pointer-events-auto flex items-center gap-1.5 sm:gap-2 px-2.5 py-1.5 sm:px-3 sm:py-2 rounded-xl text-xs sm:text-sm font-medium bg-sky-500/15 hover:bg-sky-500/25 text-sky-200 border border-sky-400/45 shadow-lg transition disabled:opacity-45 disabled:pointer-events-none"
+          >
+            <ArrowLeftRight className="w-3.5 h-3.5 sm:w-4 sm:h-4 text-sky-300" />
+            <span>Reverse</span>
           </button>
         )}
 

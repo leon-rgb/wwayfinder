@@ -110,6 +110,7 @@ import {
   type RouteUndoOptions,
 } from './utils/routeUndo';
 import {
+  canRemoveWaypoint,
   findOptimalWaypointInsertIndex,
   insertWaypointAtPlacement,
   moveWaypointByIndex,
@@ -716,6 +717,7 @@ export default function App() {
         actionLabel?: string;
         loadingLabel?: string;
         isOptionChange?: boolean;
+        deferredUndo?: { route: GeneratedRoute; actionLabel: string };
       }
     ) => {
       if (newWaypoints.length < 2) return;
@@ -772,6 +774,12 @@ export default function App() {
             }
           );
           pendingOptionBaseRef.current = null;
+        } else if (override?.deferredUndo) {
+          recordUndoPoint(
+            override.deferredUndo.route,
+            override.deferredUndo.actionLabel,
+            true
+          );
         }
 
         const effectiveIsCustomName = baseSnapshot ? baseSnapshot.isCustomName : isCustomRouteName;
@@ -1691,12 +1699,21 @@ export default function App() {
     }, 600);
   };
 
-  const handleRemoveWaypoint = (id: string) => {
-    if (!route || route.waypoints.length <= 2) return;
-    recordUndoPoint(route, 'Removed waypoint', true);
-    const filtered = route.waypoints.filter((w) => w.id !== id);
-    recalculate(filtered);
-  };
+  const handleRemoveWaypoint = useCallback(
+    (id: string) => {
+      if (!route || loading) return;
+      const idx = route.waypoints.findIndex((w) => w.id === id);
+      if (idx === -1) return;
+      const check = canRemoveWaypoint(route.waypoints, idx, mode);
+      if (!check.allowed) return;
+      const filtered = route.waypoints.filter((w) => w.id !== id);
+      recalculate(filtered, {
+        loadingLabel: 'Removing waypoint...',
+        deferredUndo: { route, actionLabel: 'Removed waypoint' },
+      });
+    },
+    [route, loading, mode, recalculate]
+  );
 
   const handleReverseRoute = () => {
     if (!route) return;
@@ -2788,10 +2805,11 @@ export default function App() {
                         >
                           <ChevronDown className="w-3.5 h-3.5" />
                         </button>
-                        {route.waypoints.length > 2 && (
+                        {canRemoveWaypoint(route.waypoints, idx, mode).allowed && (
                           <button
                             onClick={() => handleRemoveWaypoint(wp.id)}
-                            className="p-1 text-slate-500 hover:text-rose-400 shrink-0"
+                            disabled={loading}
+                            className="p-1 text-slate-500 hover:text-rose-400 disabled:opacity-30 shrink-0"
                             title="Remove waypoint & recalculate"
                           >
                             <Trash2 className="w-3.5 h-3.5" />
@@ -2845,6 +2863,8 @@ export default function App() {
             <RouteMap
               coords={route?.coords || []}
               coordSurfaces={route?.coordSurfaces || []}
+              cumDistKm={route?.cumDistKm}
+              routeMode={mode}
               selectedSurface={selectedSurface}
               waypoints={
                 route?.waypoints ||
@@ -2880,6 +2900,8 @@ export default function App() {
               onToggleAddMode={() => setAddMode((v) => !v)}
               onMapClickAdd={handleMapClickAdd}
               onMoveWaypoint={handleMoveWaypoint}
+              onRemoveWaypoint={route ? handleRemoveWaypoint : undefined}
+              removeDisabled={loading}
               onAddPoiWaypoint={handleAddPoiWaypoint}
               canUndo={undoStack.length > 0}
               undoLabel={undoStack[undoStack.length - 1]?.actionLabel}

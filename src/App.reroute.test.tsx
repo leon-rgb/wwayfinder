@@ -30,7 +30,19 @@ vi.mock('./services/poi', async () => {
 });
 
 vi.mock('./components/RouteMap', () => ({
-  RouteMap: () => <div data-testid="mock-route-map" />,
+  RouteMap: (props: any) => (
+    <div data-testid="mock-route-map">
+      {props.onRemoveWaypoint && (
+        <button
+          type="button"
+          data-testid="mock-map-remove-wp"
+          onClick={() => props.onRemoveWaypoint('wp-custom-manual')}
+        >
+          Mock Map Delete Waypoint
+        </button>
+      )}
+    </div>
+  ),
 }));
 
 vi.mock('./components/ElevationProfile', () => ({
@@ -388,5 +400,44 @@ describe('App option-change re-routing with preserved waypoints', () => {
     });
     expect(mockRouteFromWaypoints.mock.calls[1][0]).toEqual(CUSTOM_WAYPOINTS);
     expect(mockRouteFromWaypoints.mock.calls[1][1]).toBe('gravel');
+  });
+
+  it('deletes a waypoint from the map, re-routes remaining waypoints, supports Undo, and preserves state on failure', async () => {
+    seedAndLoadExistingRoute();
+
+    const remainingWps = CUSTOM_WAYPOINTS.filter((w) => w.id !== 'wp-custom-manual');
+
+    // 1. Failure case: re-routing error preserves the waypoint & working route without corrupting Undo
+    mockRouteFromWaypoints.mockRejectedValueOnce(
+      new Error('Routing server temporarily rejected requests (HTTP 403)')
+    );
+    fireEvent.click(screen.getByTestId('mock-map-remove-wp'));
+
+    await waitFor(() => {
+      expect(screen.getByRole('alert').textContent).toContain('HTTP 403');
+    });
+    expect(screen.getByText('Schloss Solitude')).toBeTruthy();
+    expect(screen.getAllByText('40 km').length).toBeGreaterThan(0);
+
+    // 2. Success case: removes waypoint, re-routes with remaining waypoints in order, updates metrics
+    mockRouteFromWaypoints.mockResolvedValueOnce(
+      makeRouteResult(remainingWps, { distKm: 31.4, ascentM: 290 })
+    );
+    fireEvent.click(screen.getByTestId('mock-map-remove-wp'));
+
+    await waitFor(() => {
+      expect(screen.getAllByText('31.4 km').length).toBeGreaterThan(0);
+    });
+    expect(mockGenerateSmartRoute).not.toHaveBeenCalled();
+    expect(mockRouteFromWaypoints.mock.calls[1][0]).toEqual(remainingWps);
+    expect(screen.queryByText('Schloss Solitude')).toBeNull();
+    expect(screen.getByText('Trail Bakery')).toBeTruthy();
+
+    // 3. Undo restores the deleted waypoint and previous 40 km route
+    fireEvent.click(screen.getAllByRole('button', { name: /^undo$/i })[0]);
+    await waitFor(() => {
+      expect(screen.getAllByText('40 km').length).toBeGreaterThan(0);
+    });
+    expect(screen.getByText('Schloss Solitude')).toBeTruthy();
   });
 });

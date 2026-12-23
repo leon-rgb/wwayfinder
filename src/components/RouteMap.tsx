@@ -1,11 +1,12 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import L from 'leaflet';
-import type { POI, RoutePhoto, SurfaceCategory, Waypoint } from '../types';
+import type { POI, RouteMode, RoutePhoto, SurfaceCategory, Waypoint } from '../types';
 import {
   isStopInWaypoints,
   type StopCandidate,
   type StopCategory,
 } from '../services/poi';
+import { canRemoveWaypoint } from '../utils/waypoints';
 import type { SurfaceFilter } from './ElevationProfile';
 import { computeDirectionArrows } from '../utils/directionArrows';
 import {
@@ -22,6 +23,186 @@ import {
 } from 'lucide-react';
 
 const MIN_DRAG_DISTANCE_M = 8;
+const POST_DRAG_CLICK_GUARD_MS = 250;
+
+function estimateWaypointRouteKm(
+  waypoints: readonly Waypoint[],
+  coords: readonly [number, number, number][],
+  cumDistKm?: readonly number[]
+): (number | null)[] {
+  if (!cumDistKm || coords.length < 2 || cumDistKm.length !== coords.length) {
+    return waypoints.map(() => null);
+  }
+  const n = coords.length;
+  const result: (number | null)[] = new Array(waypoints.length).fill(null);
+  let searchFrom = 0;
+  for (let i = 0; i < waypoints.length; i++) {
+    if (i === 0) {
+      result[i] = 0;
+      continue;
+    }
+    if (i === waypoints.length - 1) {
+      result[i] = cumDistKm[n - 1] ?? null;
+      continue;
+    }
+    const wp = waypoints[i];
+    let bestK = searchFrom;
+    let bestD2 = Infinity;
+    for (let k = searchFrom; k < n; k++) {
+      const dLat = coords[k][1] - wp.lat;
+      const dLon = coords[k][0] - wp.lon;
+      const d2 = dLat * dLat + dLon * dLon;
+      if (d2 < bestD2) {
+        bestD2 = d2;
+        bestK = k;
+      }
+    }
+    result[i] = cumDistKm[bestK] ?? null;
+    searchFrom = bestK;
+  }
+  return result;
+}
+
+function createTrashSvgElement(): SVGSVGElement {
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(ns, 'svg');
+  svg.setAttribute('width', '13');
+  svg.setAttribute('height', '13');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('stroke', 'currentColor');
+  svg.setAttribute('stroke-width', '2.1');
+  svg.setAttribute('stroke-linecap', 'round');
+  svg.setAttribute('stroke-linejoin', 'round');
+  svg.setAttribute('aria-hidden', 'true');
+  svg.style.flexShrink = '0';
+
+  const paths = [
+    'M3 6h18',
+    'M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6',
+    'M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2',
+    'M10 11v6',
+    'M14 11v6',
+  ];
+  for (const d of paths) {
+    const path = document.createElementNS(ns, 'path');
+    path.setAttribute('d', d);
+    svg.appendChild(path);
+  }
+  return svg;
+}
+
+function buildWaypointPopupElement(params: {
+  wp: Waypoint;
+  roleLabel: string;
+  badgeColor: string;
+  routeKm: number | null;
+  canShowDelete: boolean;
+  removalAllowed: boolean;
+  removalReason?: string;
+  removeDisabled: boolean;
+  onDelete: () => void;
+}): HTMLDivElement {
+  const root = document.createElement('div');
+  root.setAttribute('data-waypoint-popup-id', params.wp.id);
+  root.style.color = '#0f172a';
+  root.style.fontSize = '12px';
+  root.style.minWidth = '168px';
+  root.style.maxWidth = '230px';
+  root.style.lineHeight = '1.35';
+
+  const metaRow = document.createElement('div');
+  metaRow.style.display = 'flex';
+  metaRow.style.alignItems = 'center';
+  metaRow.style.justifyContent = 'space-between';
+  metaRow.style.gap = '6px';
+  metaRow.style.marginBottom = '4px';
+
+  const badge = document.createElement('span');
+  badge.textContent = params.roleLabel;
+  badge.style.display = 'inline-block';
+  badge.style.padding = '1px 7px';
+  badge.style.borderRadius = '9999px';
+  badge.style.background = params.badgeColor;
+  badge.style.color = '#ffffff';
+  badge.style.fontSize = '10px';
+  badge.style.fontWeight = '700';
+  metaRow.appendChild(badge);
+
+  if (params.routeKm !== null && Number.isFinite(params.routeKm)) {
+    const kmEl = document.createElement('span');
+    kmEl.textContent = `km ${params.routeKm.toFixed(1)}`;
+    kmEl.style.color = '#475569';
+    kmEl.style.fontSize = '11px';
+    kmEl.style.fontWeight = '600';
+    metaRow.appendChild(kmEl);
+  }
+  root.appendChild(metaRow);
+
+  const title = document.createElement('div');
+  title.setAttribute('data-waypoint-popup-title', 'true');
+  title.textContent = params.wp.label.trim() || params.roleLabel;
+  title.style.fontWeight = '700';
+  title.style.color = '#0f172a';
+  title.style.wordBreak = 'break-word';
+  root.appendChild(title);
+
+  if (params.canShowDelete) {
+    const disabled = !params.removalAllowed || params.removeDisabled;
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.disabled = disabled;
+    btn.setAttribute('data-remove-waypoint-id', params.wp.id);
+    btn.setAttribute('aria-label', `Remove waypoint ${params.wp.label || params.roleLabel}`);
+    btn.style.marginTop = '8px';
+    btn.style.width = '100%';
+    btn.style.minHeight = '34px';
+    btn.style.padding = '6px 10px';
+    btn.style.borderRadius = '7px';
+    btn.style.border = disabled ? '1px solid #cbd5e1' : '1px solid #e11d48';
+    btn.style.background = disabled ? '#f1f5f9' : '#e11d48';
+    btn.style.color = disabled ? '#64748b' : '#ffffff';
+    btn.style.fontSize = '11px';
+    btn.style.fontWeight = '600';
+    btn.style.cursor = disabled ? 'not-allowed' : 'pointer';
+    btn.style.display = 'flex';
+    btn.style.alignItems = 'center';
+    btn.style.justifyContent = 'center';
+    btn.style.gap = '6px';
+
+    btn.appendChild(createTrashSvgElement());
+    const labelSpan = document.createElement('span');
+    labelSpan.textContent = 'Remove waypoint';
+    btn.appendChild(labelSpan);
+
+    btn.addEventListener('click', (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      if (typeof L.DomEvent?.stopPropagation === 'function') {
+        L.DomEvent.stopPropagation(ev);
+      }
+      if (disabled) return;
+      params.onDelete();
+    });
+    root.appendChild(btn);
+
+    if (!params.removalAllowed && params.removalReason) {
+      const hint = document.createElement('div');
+      hint.setAttribute('data-remove-waypoint-hint', 'true');
+      hint.textContent = params.removalReason;
+      hint.style.marginTop = '4px';
+      hint.style.fontSize = '10px';
+      hint.style.color = '#64748b';
+      hint.style.textAlign = 'center';
+      root.appendChild(hint);
+    }
+  }
+
+  if (typeof L.DomEvent?.disableClickPropagation === 'function') {
+    L.DomEvent.disableClickPropagation(root);
+  }
+  return root;
+}
 
 function dragDistanceM(lat1: number, lon1: number, lat2: number, lon2: number): number {
   const R = 6371000;
@@ -89,6 +270,8 @@ function getStopVisualStyle(poiCategory: POI['category'], stopCategory: StopCate
 interface RouteMapProps {
   coords: [number, number, number][];
   coordSurfaces: SurfaceCategory[];
+  cumDistKm?: number[];
+  routeMode?: RouteMode;
   selectedSurface: SurfaceFilter | null;
   waypoints: Waypoint[];
   pois: POI[];
@@ -109,6 +292,8 @@ interface RouteMapProps {
   onToggleAddMode: () => void;
   onMapClickAdd: (lat: number, lon: number) => void;
   onMoveWaypoint: (id: string, lat: number, lon: number) => void;
+  onRemoveWaypoint?: (id: string) => void;
+  removeDisabled?: boolean;
   onAddPoiWaypoint: (poi: POI) => void;
   canUndo?: boolean;
   undoLabel?: string;
@@ -141,6 +326,8 @@ const TILE_LAYERS: Record<TileLayerKey, { name: string; url: string; attr: strin
 export const RouteMap: React.FC<RouteMapProps> = ({
   coords,
   coordSurfaces,
+  cumDistKm,
+  routeMode,
   selectedSurface,
   waypoints,
   pois,
@@ -161,6 +348,8 @@ export const RouteMap: React.FC<RouteMapProps> = ({
   onToggleAddMode,
   onMapClickAdd,
   onMoveWaypoint,
+  onRemoveWaypoint,
+  removeDisabled = false,
   onAddPoiWaypoint,
   canUndo = false,
   undoLabel,
@@ -220,6 +409,7 @@ export const RouteMap: React.FC<RouteMapProps> = ({
   const onAddStopCandidateRef = useRef(onAddStopCandidate);
   const onSelectStopCandidateRef = useRef(onSelectStopCandidate);
   const onAddPoiWaypointRef = useRef(onAddPoiWaypoint);
+  const onRemoveWaypointRef = useRef(onRemoveWaypoint);
 
   useEffect(() => {
     addModeRef.current = addMode;
@@ -229,6 +419,7 @@ export const RouteMap: React.FC<RouteMapProps> = ({
     onAddStopCandidateRef.current = onAddStopCandidate;
     onSelectStopCandidateRef.current = onSelectStopCandidate;
     onAddPoiWaypointRef.current = onAddPoiWaypoint;
+    onRemoveWaypointRef.current = onRemoveWaypoint;
     waypointsRef.current = waypoints;
   }, [
     addMode,
@@ -238,6 +429,7 @@ export const RouteMap: React.FC<RouteMapProps> = ({
     onAddStopCandidate,
     onSelectStopCandidate,
     onAddPoiWaypoint,
+    onRemoveWaypoint,
     waypoints,
   ]);
 
@@ -522,21 +714,31 @@ export const RouteMap: React.FC<RouteMapProps> = ({
     });
   }, [coords, waypoints, mapZoom]);
 
-  // Render draggable waypoints
+  // Render draggable waypoints with click-to-inspect & direct delete popup
   useEffect(() => {
     const layer = wpLayerRef.current;
     if (!layer) return;
     layer.clearLayers();
+
+    const wpRouteKms = estimateWaypointRouteKm(waypoints, coords, cumDistKm);
+    const hasDeleteHandler = Boolean(onRemoveWaypoint);
 
     waypoints.forEach((wp, idx) => {
       const isStart = idx === 0;
       const isEnd = idx === waypoints.length - 1 && waypoints.length > 1;
       const bg = isStart ? '#22c55e' : isEnd ? '#f97316' : wp.isPoi ? '#a855f7' : '#0ea5e9';
       const labelText = isStart ? 'S' : isEnd ? 'E' : String(idx);
+      const roleLabel = isStart
+        ? 'Start'
+        : isEnd
+          ? 'End'
+          : wp.isPoi
+            ? `POI · Waypoint ${idx}`
+            : `Waypoint ${idx}`;
 
       const icon = L.divIcon({
         className: 'custom-wp-icon',
-        html: `<div style="width:26px;height:26px;border-radius:9999px;background:${bg};color:#fff;font-weight:700;font-size:12px;display:flex;align-items:center;justify-content:center;border:2px solid #fff;box-shadow:0 2px 6px rgba(0,0,0,0.45);cursor:grab;">${labelText}</div>`,
+        html: `<div style="width:26px;height:26px;border-radius:9999px;background:${bg};color:#fff;font-weight:700;font-size:12px;display:flex;align-items:center;justify-content:center;border:2px solid #fff;box-shadow:0 2px 6px rgba(0,0,0,0.45);cursor:grab;" data-waypoint-id="${escHtml(wp.id)}">${labelText}</div>`,
         iconSize: [26, 26],
         iconAnchor: [13, 13],
       });
@@ -548,7 +750,36 @@ export const RouteMap: React.FC<RouteMapProps> = ({
       }).addTo(layer);
 
       marker.bindTooltip(wp.label, { direction: 'top', offset: [0, -10] });
+
+      const removal = canRemoveWaypoint(waypoints, idx, routeMode);
+      const popupEl = buildWaypointPopupElement({
+        wp,
+        roleLabel,
+        badgeColor: bg,
+        routeKm: wpRouteKms[idx],
+        canShowDelete: hasDeleteHandler,
+        removalAllowed: removal.allowed,
+        removalReason: removal.reason,
+        removeDisabled,
+        onDelete: () => {
+          marker.closePopup();
+          onRemoveWaypointRef.current?.(wp.id);
+        },
+      });
+      marker.bindPopup(popupEl, { closeButton: true, offset: [0, -8] });
+
+      let isDragging = false;
+      let lastDragEndMs = 0;
+
+      marker.on('dragstart', () => {
+        isDragging = true;
+        marker.closePopup();
+      });
+
       marker.on('dragend', () => {
+        isDragging = false;
+        lastDragEndMs = Date.now();
+        marker.closePopup();
         const pos = marker.getLatLng();
         if (dragDistanceM(wp.lat, wp.lon, pos.lat, pos.lng) < MIN_DRAG_DISTANCE_M) {
           marker.setLatLng([wp.lat, wp.lon]);
@@ -556,8 +787,19 @@ export const RouteMap: React.FC<RouteMapProps> = ({
         }
         onMoveWaypoint(wp.id, pos.lat, pos.lng);
       });
+
+      marker.on('click', (e: L.LeafletMouseEvent) => {
+        if (typeof L.DomEvent?.stopPropagation === 'function' && e) {
+          L.DomEvent.stopPropagation(e);
+        }
+        if (isDragging || Date.now() - lastDragEndMs < POST_DRAG_CLICK_GUARD_MS) {
+          marker.closePopup();
+          return;
+        }
+        marker.openPopup();
+      });
     });
-  }, [waypoints, onMoveWaypoint]);
+  }, [waypoints, coords, cumDistKm, routeMode, onMoveWaypoint, onRemoveWaypoint, removeDisabled]);
 
   // Render POIs (skip those already shown as potential stop markers)
   useEffect(() => {

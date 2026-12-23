@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { Waypoint } from '../types';
 import {
+  canRemoveWaypoint,
   findOptimalWaypointInsertIndex,
   insertWaypointAtPlacement,
   moveWaypointByIndex,
@@ -66,5 +67,46 @@ describe('moveWaypointByIndex', () => {
     expect(moveWaypointByIndex(SAMPLE_WPS, -1, 1)).toBe(SAMPLE_WPS);
     expect(moveWaypointByIndex(SAMPLE_WPS, 1, 5)).toBe(SAMPLE_WPS);
     expect(moveWaypointByIndex(SAMPLE_WPS, 1, 1)).toBe(SAMPLE_WPS);
+  });
+});
+
+describe('canRemoveWaypoint', () => {
+  it('blocks deletion when <= 2 waypoints remain', () => {
+    const twoWps = SAMPLE_WPS.slice(0, 2);
+    expect(canRemoveWaypoint(twoWps, 0, 'point_to_point')).toEqual({
+      allowed: false,
+      reason: 'At least 2 waypoints required',
+    });
+    expect(canRemoveWaypoint(twoWps, 1, 'roundtrip')).toEqual({
+      allowed: false,
+      reason: 'At least 2 waypoints required',
+    });
+  });
+
+  it('prevents collapsing a 3-waypoint round-trip down to identical Start/Finish points', () => {
+    const roundtrip3: Waypoint[] = [
+      { id: 'wp-start', lat: 48.86, lon: 9.18, label: 'Start' },
+      { id: 'wp-via-1', lat: 48.90, lon: 9.22, label: 'Via 1' },
+      { id: 'wp-end', lat: 48.86, lon: 9.18, label: 'Finish' },
+    ];
+    expect(canRemoveWaypoint(roundtrip3, 1, 'roundtrip')).toEqual({
+      allowed: false,
+      reason: 'Round-trip needs at least 1 via point',
+    });
+    // Removing Start or Finish leaves 2 distinct points (valid route)
+    expect(canRemoveWaypoint(roundtrip3, 0, 'roundtrip').allowed).toBe(true);
+    expect(canRemoveWaypoint(roundtrip3, 2, 'roundtrip').allowed).toBe(true);
+
+    // 4-waypoint round-trip allows deleting any intermediate via point
+    const roundtrip4: Waypoint[] = [
+      roundtrip3[0],
+      roundtrip3[1],
+      { id: 'wp-via-2', lat: 48.89, lon: 9.14, label: 'Via 2' },
+      roundtrip3[2],
+    ];
+    expect(canRemoveWaypoint(roundtrip4, 1, 'roundtrip').allowed).toBe(true);
+
+    // 3-waypoint point-to-point with distinct Start & End allows removing the middle point
+    expect(canRemoveWaypoint(SAMPLE_WPS, 1, 'point_to_point').allowed).toBe(true);
   });
 });

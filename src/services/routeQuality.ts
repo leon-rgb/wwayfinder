@@ -1,4 +1,5 @@
 import type { BikeType, ElevationPreference, SurfaceBreakdown, SurfaceCategory } from '../types';
+import { countSteepRampsFromGrades } from '../utils/elevationGradient';
 
 export interface CategoryQualityCriteria {
   bikeType: BikeType;
@@ -670,22 +671,14 @@ export function analyzeRouteGeometry(
   const areaKm2 = Math.abs(shoelace) / 2;
   const circularity = Math.round(((4 * Math.PI * areaKm2) / (totalKm * totalKm)) * 1000) / 1000;
 
-  // Steep ramps (>= 8% over 100 m window)
-  let steepRampCount = 0;
-  let inSteepRamp = false;
+  // Steep ramps (>= 8% over 100 m window, using shared hysteresis logic from elevationGradient)
+  const windowGrades: number[] = [];
   for (let k = 2; k < n; k++) {
     const dKm = pts[k].km - pts[k - 2].km;
     if (dKm <= 0.05) continue;
-    const gradePct = ((pts[k].ele - pts[k - 2].ele) / (dKm * 1000)) * 100;
-    if (gradePct >= 8.0) {
-      if (!inSteepRamp) {
-        steepRampCount++;
-        inSteepRamp = true;
-      }
-    } else if (gradePct < 5.0) {
-      inSteepRamp = false;
-    }
+    windowGrades.push(((pts[k].ele - pts[k - 2].ele) / (dKm * 1000)) * 100);
   }
+  const steepRampCount = countSteepRampsFromGrades(windowGrades);
 
   const isLoop = Math.hypot(xy[0].x - xy[n - 1].x, xy[0].y - xy[n - 1].y) <= Math.max(1.5, totalKm * 0.15);
   const overlapPen = Math.max(0, overlapPct - 8) * 1.35;

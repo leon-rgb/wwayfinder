@@ -3025,6 +3025,7 @@ export default function App() {
               onHoverIndex={setHoverIndex}
               selectedSurface={selectedSurface}
               onSelectSurface={setSelectedSurface}
+              steepRampCount={route.quality?.geometry?.steepRampCount}
             />
           )}
         </main>

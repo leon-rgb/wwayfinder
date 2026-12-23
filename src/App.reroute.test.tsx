@@ -440,4 +440,23 @@ describe('App option-change re-routing with preserved waypoints', () => {
     });
     expect(screen.getByText('Schloss Solitude')).toBeTruthy();
   });
+
+  it('keeps existing waypoints intact when changing Preferred Direction in Advanced Settings and displays badge when collapsed', () => {
+    seedAndLoadExistingRoute();
+
+    // Open Advanced Settings and pick NE on the 8-way compass
+    const advBtn = screen.getByRole('button', { name: /advanced settings/i });
+    fireEvent.click(advBtn);
+    fireEvent.click(screen.getByRole('radio', { name: /north-east \(45°\)/i }));
+
+    // Does NOT trigger re-routing or discard manual waypoints; shows subtle hint
+    expect(mockRouteFromWaypoints).not.toHaveBeenCalled();
+    expect(mockGenerateSmartRoute).not.toHaveBeenCalled();
+    expect(screen.getByText('Schloss Solitude')).toBeTruthy();
+    expect(screen.getByRole('status').textContent).toMatch(/preferred direction applies on next/i);
+
+    // Collapse Advanced Settings -> compact NE badge stays visible on trigger
+    fireEvent.click(advBtn);
+    expect(screen.getByTestId('advanced-direction-badge').textContent).toContain('NE');
+  });
 });

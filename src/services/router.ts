@@ -19,6 +19,10 @@ import {
   hasExplicitSurfaceTag,
   shouldAcceptFallbackRoute,
 } from './routeQuality';
+import {
+  compassDirectionToBearing,
+  getPreferredDirectionCandidates,
+} from '../utils/compassDirection';
 
 type AnchorTerrain = 'flat' | 'rolling' | 'hilly';
 
@@ -1182,7 +1186,7 @@ export function computeFlatSideOffsetFactor(
   return Math.round((0.48 - ((clamped - 140) / 120) * 0.14) * 100) / 100;
 }
 
-interface TerrainBearingCandidate {
+export interface TerrainBearingCandidate {
   theta: number;
   clockwise: boolean;
   /** DEM-damped lateral sideOffset multiplier for `flat` loops (0.22..0.80) */
@@ -1193,17 +1197,149 @@ interface TerrainBearingCandidate {
   isValleyCorridor?: boolean;
 }
 
-async function selectTerrainBearings(
+export async function selectTerrainBearings(
   config: RouteRequestConfig,
   weather: WeatherData | null,
   radiusKm: number
 ): Promise<{ bearings: TerrainBearingCandidate[]; startEle: number | null }> {
   const avoidCities = Boolean(config.avoidCities);
+  const preferredBearing = compassDirectionToBearing(config.preferredDirection);
   const distToStuttgartCenter = haversineKm(config.start.lat, config.start.lon, 48.778, 9.180);
   const nearStuttgartSuburbs = distToStuttgartCenter > 2.5 && distToStuttgartCenter < 18.0;
   const bearingToStuttgart = nearStuttgartSuburbs
     ? bearingDeg(config.start.lat, config.start.lon, 48.778, 9.180)
     : 0;
+
+  // User-selected compass direction always takes precedence over automatic wind / urban / global sector selection
+  if (preferredBearing !== null && config.preferredDirection) {
+    const candidateAngles = getPreferredDirectionCandidates(config.preferredDirection);
+    const baseCw = loopVariationCounter % 2 === 0;
+    loopVariationCounter++;
+
+    if (config.elevationPref === 'rolling') {
+      return {
+        bearings: candidateAngles.map((theta, slot) => ({
+          theta,
+          clockwise: slot % 2 === 0 ? baseCw : !baseCw,
+        })),
+        startEle: null,
+      };
+    }
+
+    // For flat/hilly with a preferred direction, sample DEM on the 3 preferred angles + flanking ±30°/±60°
+    // spokes so DEM valley/hill optimization & flat sideOffset damping still work inside the chosen sector.
+    const flankAngles = [
+      (preferredBearing + 300) % 360,
+      (preferredBearing + 330) % 360,
+      ...candidateAngles,
+      (preferredBearing + 30) % 360,
+      (preferredBearing + 60) % 360,
+    ];
+    const radialMults =
+      config.elevationPref === 'hilly' ? [0.85, 1.5, 2.1, 2.6] : [0.6, 1.1, 1.7, 2.3];
+    const samplePts: { lat: number; lon: number }[] = [
+      { lat: config.start.lat, lon: config.start.lon },
+    ];
+    for (const b of flankAngles) {
+      for (const m of radialMults) {
+        samplePts.push(destinationPoint(config.start.lat, config.start.lon, b, radiusKm * m));
+      }
+    }
+
+    const elevations = await fetchElevations(samplePts);
+    let startEle: number | null = null;
+    const flatMetaByAngle = new Map<
+      number,
+      { sideFactor: number; sideBias: number; isValleyCorridor: boolean }
+    >();
+    let orderedAngles: number[] = [...candidateAngles];
+
+    if (elevations) {
+      startEle = elevations[0];
+      const spokeRelief = (bi: number) => {
+        const e1 = elevations[1 + bi * 4];
+        const e2 = elevations[2 + bi * 4];
+        const e3 = elevations[3 + bi * 4];
+        const e4 = elevations[4 + bi * 4];
+        return Math.max(
+          Math.abs(e1 - startEle!),
+          Math.abs(e2 - startEle!),
+          Math.abs(e3 - startEle!),
+          Math.abs(e4 - startEle!)
+        );
+      };
+
+      const leftWall = Math.max(spokeRelief(1), spokeRelief(0) * 0.75);
+      const rightWall = Math.max(spokeRelief(5), spokeRelief(6) * 0.75);
+      const lateralReliefM = Math.max(leftWall, rightWall);
+      const sideBias =
+        rightWall + 50 < leftWall ? 0.3 : leftWall + 50 < rightWall ? -0.3 : 0;
+
+      const scored = candidateAngles.map((b, cIdx) => {
+        const bi = 2 + cIdx;
+        const e1 = elevations[1 + bi * 4];
+        const e2 = elevations[2 + bi * 4];
+        const e3 = elevations[3 + bi * 4];
+        const e4 = elevations[4 + bi * 4];
+        const minEle = Math.min(startEle!, e1, e2, e3, e4);
+        const maxEle = Math.max(startEle!, e1, e2, e3, e4);
+        const climbSum =
+          Math.max(0, e1 - startEle!) +
+          Math.max(0, e2 - e1) +
+          Math.max(0, e3 - e2) +
+          Math.max(0, e4 - e3);
+
+        if (config.elevationPref === 'hilly') {
+          const relief = maxEle - minEle + Math.max(0, maxEle - startEle!) * 1.5 + climbSum * 0.8;
+          return { bearing: b, score: relief };
+        }
+
+        const outerMin = Math.min(e2, e3, e4);
+        const outerMax = Math.max(e2, e3, e4);
+        const outerSpread = outerMax - outerMin;
+        const outerAvg = (e2 + e3 + e4) / 3;
+        const outerClimb =
+          Math.max(0, e2 - e1) + Math.max(0, e3 - e2) + Math.max(0, e4 - e3);
+        const climbAboveStart =
+          Math.max(0, e1 - startEle!) + Math.max(0, maxEle - startEle!);
+        const oneTimeDropBelowStart = Math.max(0, startEle! - outerAvg);
+
+        const isValleyCorridor =
+          oneTimeDropBelowStart >= 25 &&
+          outerSpread <= 28 &&
+          outerClimb <= 25 &&
+          lateralReliefM >= 55;
+        const sideFactor = computeFlatSideOffsetFactor(lateralReliefM, isValleyCorridor);
+        flatMetaByAngle.set(b, { sideFactor, sideBias, isValleyCorridor });
+
+        const dropCost = Math.min(25, oneTimeDropBelowStart * 0.25);
+        const flatCost =
+          outerClimb * 1.4 + outerSpread * 1.35 + climbAboveStart * 1.15 + dropCost;
+        return { bearing: b, score: -flatCost };
+      });
+
+      scored.sort((a, b) => b.score - a.score);
+      orderedAngles = scored.map((s) => s.bearing);
+    }
+
+    return {
+      bearings: orderedAngles.map((theta, slot) => {
+        const meta = flatMetaByAngle.get(theta);
+        return {
+          theta,
+          clockwise: slot % 2 === 0 ? baseCw : !baseCw,
+          ...(meta
+            ? {
+                flatSideFactor: meta.sideFactor,
+                flatSideBias: meta.sideBias,
+                isValleyCorridor: meta.isValleyCorridor,
+              }
+            : {}),
+        };
+      }),
+      startEle,
+    };
+  }
 
   if (config.elevationPref === 'rolling') {
     const primary = chooseLoopBearing(config, weather);

@@ -21,6 +21,7 @@ import {
   routeFromWaypoints,
   selectBrouterProfile,
   selectFallbackBrouterProfile,
+  selectTerrainBearings,
   setBrouterBaseUrlOverride,
   snapWaypointsOutOfSpurs,
   trimResidualBacktracks,
@@ -1214,6 +1215,112 @@ describe('routeFromWaypoints and generateSmartRoute', () => {
     // No DE regional anchors used when disableRegionalAnchors is true
     expect(route.waypoints.some((w) => w.id.includes('anchor-'))).toBe(false);
     // Hard BRouter call cap strictly enforced
+    expect(brouterCalls).toBeLessThanOrEqual(MAX_SMART_ROUTE_BROUTER_CALLS);
+  });
+
+  it('steers selectTerrainBearings tightly around preferredDirection (±20°) including 0°/360° wrap-around for North', async () => {
+    const baseCfg: RouteRequestConfig = {
+      mode: 'roundtrip',
+      start: { lat: 48.8612, lon: 9.1855, label: 'Kornwestheim' },
+      targetDistKm: 40,
+      elevationPref: 'rolling',
+      bikeType: 'race',
+      weatherMode: 'windy',
+      includePois: false,
+      windAware: true,
+      avoidCities: true,
+      preferredDirection: 'N',
+    };
+    const southWind: WeatherData = {
+      tempC: 15,
+      windKmh: 25,
+      windDirDeg: 180,
+      windDirLabel: 'S',
+      tailwindDirLabel: 'N',
+      precipMm: 0,
+      recentRainMm: 0,
+      weatherCode: 0,
+      summary: 'Windy',
+      advice: 'Breezy',
+      isDampOrCold: false,
+    };
+
+    // North (0°): clean wrap-around -> 0°, 340°, 20° (overrides opposite 180° wind!)
+    const northRes = await selectTerrainBearings(baseCfg, southWind, 5.0);
+    expect(northRes.bearings.map((b) => b.theta)).toEqual([0, 340, 20]);
+
+    // North-East (45°) with hilly DEM: all 3 candidates stay within ±20° of 45° (25°, 45°, 65°)
+    const demFetch = vi.fn().mockImplementation((url: string) => {
+      const count = (new URL(url).searchParams.get('latitude') || '').split(',').length;
+      return Promise.resolve(
+        new Response(JSON.stringify({ elevation: new Array(count).fill(300) }), { status: 200 })
+      );
+    });
+    vi.stubGlobal('fetch', demFetch);
+
+    const neRes = await selectTerrainBearings(
+      { ...baseCfg, elevationPref: 'hilly', preferredDirection: 'NE' },
+      southWind,
+      5.0
+    );
+    expect(neRes.bearings).toHaveLength(3);
+    for (const cand of neRes.bearings) {
+      const diff = Math.abs(cand.theta - 45) % 360;
+      expect(diff > 180 ? 360 - diff : diff).toBeLessThanOrEqual(20);
+    }
+
+    // Auto (null/undefined) preserves original 120°-spread multi-sector behavior
+    const autoRes = await selectTerrainBearings(
+      { ...baseCfg, preferredDirection: null },
+      southWind,
+      5.0
+    );
+    expect(autoRes.bearings).toHaveLength(3);
+    const sep01 = Math.abs(autoRes.bearings[0].theta - autoRes.bearings[1].theta) % 360;
+    expect(sep01 > 180 ? 360 - sep01 : sep01).toBe(120);
+  });
+
+  it('respects preferredDirection in generateSmartRoute while keeping BRouter calls inside the hard budget', async () => {
+    let brouterCalls = 0;
+    const requestedViaAvgLons: number[] = [];
+
+    const fetchMock = vi.fn().mockImplementation((url: string) => {
+      if (url.includes('api.open-meteo.com/v1/elevation')) {
+        const count = (new URL(url).searchParams.get('latitude') || '').split(',').length;
+        return Promise.resolve(
+          new Response(JSON.stringify({ elevation: new Array(count).fill(300) }), { status: 200 })
+        );
+      }
+      brouterCalls++;
+      const lonlats = new URL(url).searchParams.get('lonlats') || '';
+      const pts = lonlats.split('|').map((s) => s.split(',').map(Number));
+      const viaLons = pts.slice(1, -1).map((p) => p[0]);
+      requestedViaAvgLons.push(viaLons.reduce((a, b) => a + b, 0) / Math.max(1, viaLons.length));
+      return Promise.resolve(makeMockBrouterResponse(40000, 0));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    await generateSmartRoute(
+      {
+        mode: 'roundtrip',
+        start: { lat: 47.0, lon: 8.0, label: 'Start' },
+        targetDistKm: 40,
+        elevationPref: 'rolling',
+        bikeType: 'race',
+        weatherMode: 'sunny_dry',
+        includePois: false,
+        windAware: false,
+        avoidCities: false,
+        preferredDirection: 'E',
+        disableRegionalAnchors: true,
+      },
+      null,
+      []
+    );
+
+    // Every candidate loop stayed strictly East of start (lon > 8.02)
+    expect(requestedViaAvgLons.length).toBeGreaterThan(0);
+    expect(requestedViaAvgLons.every((lon) => lon > 8.02)).toBe(true);
     expect(brouterCalls).toBeLessThanOrEqual(MAX_SMART_ROUTE_BROUTER_CALLS);
   });
 });

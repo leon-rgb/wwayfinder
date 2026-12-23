@@ -44,6 +44,7 @@ import {
 } from 'lucide-react';
 import type {
   BikeType,
+  CompassDirection,
   ElevationPreference,
   GeneratedRoute,
   GeoPoint,
@@ -118,6 +119,7 @@ import {
 } from './utils/waypoints';
 import { RouteMap } from './components/RouteMap';
 import { AddWaypointSearch } from './components/AddWaypointSearch';
+import { CompassDirectionPicker } from './components/CompassDirectionPicker';
 import { ElevationProfile, type SurfaceFilter } from './components/ElevationProfile';
 import { ExportModal } from './components/ExportModal';
 import { ImportSharedRouteModal } from './components/ImportSharedRouteModal';
@@ -229,6 +231,7 @@ export default function App() {
   const [includePois, setIncludePois] = useState(() => appSettings.defaultIncludePois);
   const [windAware, setWindAware] = useState(() => appSettings.defaultWindAware);
   const [avoidCities, setAvoidCities] = useState(() => appSettings.defaultAvoidCities);
+  const [preferredDirection, setPreferredDirection] = useState<CompassDirection | null>(null);
 
   // Live data & route state
   const [weather, setWeather] = useState<WeatherData | null>(null);
@@ -675,6 +678,7 @@ export default function App() {
           includePois,
           windAware,
           avoidCities,
+          preferredDirection: mode === 'roundtrip' ? preferredDirection : null,
         },
         weather,
         nearby
@@ -1025,6 +1029,16 @@ export default function App() {
     }
   };
 
+  const handleSelectPreferredDirection = (nextDir: CompassDirection | null) => {
+    if (nextDir === preferredDirection) return;
+    setPreferredDirection(nextDir);
+    if (route) {
+      setGenerationOptionHint(
+        'Preferred direction applies on next "Generate Ideal Route" — your current waypoints stay intact.'
+      );
+    }
+  };
+
   const handleRetryFailedOptionChange = () => {
     if (!failedOptionRetry || !route || route.waypoints.length < 2) return;
     const retryTarget = failedOptionRetry;
@@ -1046,6 +1060,7 @@ export default function App() {
     setTargetDistKm(source.defaultTargetDistKm);
     setIncludePois(source.defaultIncludePois);
     setWindAware(source.defaultWindAware);
+    setPreferredDirection(null);
 
     if (route && genChanged) {
       setGenerationOptionHint(
@@ -2334,9 +2349,19 @@ export default function App() {
                     <div className="text-xs font-medium text-slate-200 flex items-center gap-1.5">
                       <SlidersHorizontal className="w-3.5 h-3.5 text-sky-400 shrink-0" />
                       <span>Advanced Settings</span>
+                      {mode === 'roundtrip' && preferredDirection && (
+                        <span
+                          data-testid="advanced-direction-badge"
+                          className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-full bg-sky-500/20 border border-sky-400/50 text-[10px] font-bold font-mono text-sky-300"
+                        >
+                          <Compass className="w-2.5 h-2.5" />
+                          {preferredDirection}
+                        </span>
+                      )}
                     </div>
                     <div className="text-[11px] text-slate-400 truncate mt-0.5">
                       Weather: {weatherMode.replace('_', ' ')}
+                      {mode === 'roundtrip' && preferredDirection ? ` · Dir: ${preferredDirection}` : ''}
                       {includePois ? ' · POIs' : ''}
                       {mode === 'roundtrip' && windAware ? ' · Wind' : ''}
                       {weather ? ` · ${Math.round(weather.tempC)}°C` : ''}
@@ -2351,6 +2376,14 @@ export default function App() {
 
                 {showAdvancedRouting && (
                   <div className="px-3 pb-3 pt-2 border-t border-slate-800/90 space-y-3">
+                    {/* Optional 8-Way Compass Direction Picker */}
+                    <CompassDirectionPicker
+                      value={preferredDirection}
+                      onChange={handleSelectPreferredDirection}
+                      disabled={mode !== 'roundtrip'}
+                      weather={weather}
+                    />
+
                     {/* Weather Condition & Live Card */}
                     <div className="space-y-2">
                       <label className="text-xs font-medium text-slate-300">

@@ -2,6 +2,7 @@ export type BikeType = 'race' | 'asphalt_tour' | 'gravel' | 'mtb';
 export type ElevationPreference = 'flat' | 'rolling' | 'hilly';
 export type WeatherMode = 'auto' | 'sunny_dry' | 'cold_damp' | 'windy' | 'rainy';
 export type RouteMode = 'roundtrip' | 'point_to_point';
+export type CompassDirection = 'N' | 'NE' | 'E' | 'SE' | 'S' | 'SW' | 'W' | 'NW';
 
 export interface GeoPoint {
   lat: number;
@@ -80,6 +81,8 @@ export interface RouteRequestConfig {
   includePois: boolean;
   windAware: boolean;
   avoidCities?: boolean;
+  /** Optional 8-way compass direction override for round-trip loops (null/undefined = Auto) */
+  preferredDirection?: CompassDirection | null;
   /** Internal/benchmark hook to evaluate purely generic global routing without DE regional anchors */
   disableRegionalAnchors?: boolean;
 }

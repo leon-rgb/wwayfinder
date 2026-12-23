@@ -56,6 +56,7 @@ const leafletMocks = vi.hoisted(() => {
     openPopup: ReturnType<typeof vi.fn>;
     closePopup: ReturnType<typeof vi.fn>;
     popupHtml: string | null;
+    popupContent: string | HTMLElement | null;
   }[] = [];
   const makeMarker = (
     latlng: [number, number] = [0, 0],
@@ -73,6 +74,7 @@ const leafletMocks = vi.hoisted(() => {
       openPopup,
       closePopup,
       popupHtml: null as string | null,
+      popupContent: null as string | HTMLElement | null,
     };
     const m = {
       addTo: (grp: { members?: unknown[] }) => {
@@ -80,8 +82,9 @@ const leafletMocks = vi.hoisted(() => {
         return m;
       },
       bindTooltip: vi.fn(),
-      bindPopup: vi.fn((html: string) => {
-        record.popupHtml = html;
+      bindPopup: vi.fn((content: string | HTMLElement) => {
+        record.popupContent = content;
+        record.popupHtml = typeof content === 'string' ? content : content.outerHTML;
         return m;
       }),
       on: vi.fn((ev: string, cb: (...args: any[]) => void) => {
@@ -96,6 +99,7 @@ const leafletMocks = vi.hoisted(() => {
     return m;
   };
   const stopPropagation = vi.fn();
+  const disableClickPropagation = vi.fn();
   return {
     mockBounds,
     callOrder,
@@ -107,6 +111,7 @@ const leafletMocks = vi.hoisted(() => {
     makeMarker,
     createdMarkers,
     stopPropagation,
+    disableClickPropagation,
     setNextDragLatLng: (lat: number, lng: number) => {
       nextLatLng = { lat, lng };
     },
@@ -143,6 +148,8 @@ vi.mock('leaflet', () => ({
       leafletMocks.makeMarker(latlng, opts || {}),
     DomEvent: {
       stopPropagation: (...args: unknown[]) => leafletMocks.stopPropagation(...args),
+      disableClickPropagation: (...args: unknown[]) =>
+        leafletMocks.disableClickPropagation(...args),
     },
   },
 }));
@@ -176,6 +183,7 @@ describe('RouteMap', () => {
     leafletMocks.mapInstance.panTo.mockClear();
     leafletMocks.mapInstance.getZoom.mockClear();
     leafletMocks.stopPropagation.mockClear();
+    leafletMocks.disableClickPropagation.mockClear();
     resizeCallback = null;
     mockWidth = 0;
     mockHeight = 0;
@@ -750,5 +758,163 @@ describe('RouteMap', () => {
       />
     );
     expect(screen.queryByRole('button', { name: /reverse route direction/i })).toBeNull();
+  });
+
+  it('opens an XSS-safe waypoint delete popup on click, prevents drag/map-click leaks, and enforces minimum/roundtrip guards', () => {
+    mockWidth = 800;
+    mockHeight = 600;
+    const onRemoveWaypoint = vi.fn();
+    const onMapClickAdd = vi.fn();
+    const onMoveWaypoint = vi.fn();
+
+    const xssName = '<img src=x onerror="alert(1)"> & "Café"';
+    const loopCoords: [number, number, number][] = [
+      [9.18, 48.86, 280],
+      [9.20, 48.88, 305],
+      [9.22, 48.87, 295],
+      [9.18, 48.86, 280],
+    ];
+    const loopCumDist = [0, 5.2, 10.4, 15.8];
+    const fourWps: Waypoint[] = [
+      { id: 'wp-start', lat: 48.86, lon: 9.18, label: 'Start' },
+      { id: 'wp-via-1', lat: 48.88, lon: 9.20, label: xssName, isPoi: true },
+      { id: 'wp-via-2', lat: 48.87, lon: 9.22, label: 'Ridge View' },
+      { id: 'wp-end', lat: 48.86, lon: 9.18, label: 'Finish' },
+    ];
+
+    const { rerender } = render(
+      <RouteMap
+        coords={loopCoords}
+        coordSurfaces={['asphalt', 'asphalt', 'asphalt', 'asphalt']}
+        cumDistKm={loopCumDist}
+        routeMode="roundtrip"
+        selectedSurface={null}
+        waypoints={fourWps}
+        pois={[]}
+        hoverIndex={null}
+        onHoverIndex={vi.fn()}
+        addMode={true}
+        onToggleAddMode={vi.fn()}
+        onMapClickAdd={onMapClickAdd}
+        onMoveWaypoint={onMoveWaypoint}
+        onRemoveWaypoint={onRemoveWaypoint}
+        onAddPoiWaypoint={vi.fn()}
+        isVisible={true}
+      />
+    );
+
+    const wpLayer = leafletMocks.createdGroups[6];
+    const via1Marker = (wpLayer.members as any[]).find((m) =>
+      String(m.options?.icon?.html || '').includes('data-waypoint-id="wp-via-1"')
+    );
+    expect(via1Marker).toBeDefined();
+
+    // XSS protection: popup built as DOM element with textContent, ZERO injected <img> elements!
+    const popupEl = via1Marker.popupContent as HTMLElement;
+    expect(popupEl).toBeInstanceOf(HTMLElement);
+    expect(popupEl.querySelector('img')).toBeNull();
+    expect(popupEl.querySelector('[data-waypoint-popup-title]')?.textContent).toBe(xssName);
+    expect(popupEl.textContent).toContain('km 5.2');
+    expect(leafletMocks.disableClickPropagation).toHaveBeenCalledWith(popupEl);
+
+    // Clicking marker opens popup and stops propagation (does NOT fire map addMode click)
+    act(() => {
+      via1Marker.handlers.click({ originalEvent: {} });
+    });
+    expect(via1Marker.openPopup).toHaveBeenCalledTimes(1);
+    expect(leafletMocks.stopPropagation).toHaveBeenCalled();
+    expect(onMapClickAdd).not.toHaveBeenCalled();
+
+    // Clicking Remove button calls onRemoveWaypoint exactly once, closes popup, and stops propagation
+    const removeBtn = popupEl.querySelector(
+      'button[data-remove-waypoint-id="wp-via-1"]'
+    ) as HTMLButtonElement;
+    expect(removeBtn).toBeTruthy();
+    expect(removeBtn.disabled).toBe(false);
+    document.body.appendChild(popupEl);
+    fireEvent.click(removeBtn);
+    document.body.removeChild(popupEl);
+
+    expect(onRemoveWaypoint).toHaveBeenCalledTimes(1);
+    expect(onRemoveWaypoint).toHaveBeenCalledWith('wp-via-1');
+    expect(via1Marker.closePopup).toHaveBeenCalled();
+    expect(onMapClickAdd).not.toHaveBeenCalled();
+
+    // Dragging (even an accidental tiny drag < 8m) closes popup, suppresses post-drag click, and NEVER triggers delete
+    onRemoveWaypoint.mockClear();
+    via1Marker.openPopup.mockClear();
+    via1Marker.closePopup.mockClear();
+    leafletMocks.setNextDragLatLng(48.88001, 9.20001);
+    act(() => {
+      via1Marker.handlers.dragstart();
+      via1Marker.handlers.dragend();
+      via1Marker.handlers.click({ originalEvent: {} });
+    });
+    expect(via1Marker.openPopup).not.toHaveBeenCalled();
+    expect(via1Marker.closePopup).toHaveBeenCalled();
+    expect(onRemoveWaypoint).not.toHaveBeenCalled();
+
+    // Protection on 3-waypoint round-trip: deleting the sole via point is disabled with clear hint
+    const roundtrip3: Waypoint[] = [fourWps[0], fourWps[2], fourWps[3]];
+    rerender(
+      <RouteMap
+        coords={loopCoords}
+        coordSurfaces={['asphalt', 'asphalt', 'asphalt', 'asphalt']}
+        cumDistKm={loopCumDist}
+        routeMode="roundtrip"
+        selectedSurface={null}
+        waypoints={roundtrip3}
+        pois={[]}
+        hoverIndex={null}
+        onHoverIndex={vi.fn()}
+        addMode={false}
+        onToggleAddMode={vi.fn()}
+        onMapClickAdd={onMapClickAdd}
+        onMoveWaypoint={onMoveWaypoint}
+        onRemoveWaypoint={onRemoveWaypoint}
+        onAddPoiWaypoint={vi.fn()}
+        isVisible={true}
+      />
+    );
+    const soleViaMarker = (wpLayer.members as any[]).find((m) =>
+      String(m.options?.icon?.html || '').includes('data-waypoint-id="wp-via-2"')
+    );
+    const soleViaPopup = soleViaMarker.popupContent as HTMLElement;
+    const soleViaBtn = soleViaPopup.querySelector(
+      'button[data-remove-waypoint-id="wp-via-2"]'
+    ) as HTMLButtonElement;
+    expect(soleViaBtn.disabled).toBe(true);
+    expect(soleViaPopup.textContent).toContain('Round-trip needs at least 1 via point');
+    fireEvent.click(soleViaBtn);
+    expect(onRemoveWaypoint).not.toHaveBeenCalled();
+
+    // Protection on <= 2 waypoints: delete disabled with "At least 2 waypoints required"
+    rerender(
+      <RouteMap
+        coords={COORDS}
+        coordSurfaces={['asphalt', 'asphalt', 'asphalt']}
+        routeMode="point_to_point"
+        selectedSurface={null}
+        waypoints={WAYPOINTS}
+        pois={[]}
+        hoverIndex={null}
+        onHoverIndex={vi.fn()}
+        addMode={false}
+        onToggleAddMode={vi.fn()}
+        onMapClickAdd={onMapClickAdd}
+        onMoveWaypoint={onMoveWaypoint}
+        onRemoveWaypoint={onRemoveWaypoint}
+        onAddPoiWaypoint={vi.fn()}
+        isVisible={true}
+      />
+    );
+    const startOnlyPopup = (wpLayer.members as any[])[0].popupContent as HTMLElement;
+    const startBtn = startOnlyPopup.querySelector(
+      'button[data-remove-waypoint-id="wp-start"]'
+    ) as HTMLButtonElement;
+    expect(startBtn.disabled).toBe(true);
+    expect(startOnlyPopup.textContent).toContain('At least 2 waypoints required');
+    fireEvent.click(startBtn);
+    expect(onRemoveWaypoint).not.toHaveBeenCalled();
   });
 });

@@ -1,6 +1,11 @@
-import type { Waypoint } from '../types';
+import type { RouteMode, Waypoint } from '../types';
 
 export type WaypointPlacement = 'optimal' | 'start' | 'end';
+
+export interface WaypointRemovalCheck {
+  allowed: boolean;
+  reason?: string;
+}
 
 function haversineKm(lat1: number, lon1: number, lat2: number, lon2: number): number {
   const R = 6371.0;
@@ -75,4 +80,36 @@ export function moveWaypointByIndex(
   const [item] = next.splice(fromIndex, 1);
   next.splice(toIndex, 0, item);
   return next;
+}
+
+/**
+ * Shared guard used identically by the Waypoint Editor and interactive Map Marker Popup.
+ * Prevents deleting below 2 waypoints or collapsing a round-trip down to identical Start/Finish points.
+ */
+export function canRemoveWaypoint(
+  waypoints: readonly Waypoint[],
+  index: number,
+  mode?: RouteMode
+): WaypointRemovalCheck {
+  if (index < 0 || index >= waypoints.length) {
+    return { allowed: false, reason: 'Waypoint not found' };
+  }
+  if (waypoints.length <= 2) {
+    return { allowed: false, reason: 'At least 2 waypoints required' };
+  }
+
+  const remaining = waypoints.filter((_, i) => i !== index);
+  if (remaining.length === 2) {
+    const startEndDistKm = haversineKm(
+      remaining[0].lat,
+      remaining[0].lon,
+      remaining[1].lat,
+      remaining[1].lon
+    );
+    if (startEndDistKm < 0.05 && (mode === 'roundtrip' || mode === undefined)) {
+      return { allowed: false, reason: 'Round-trip needs at least 1 via point' };
+    }
+  }
+
+  return { allowed: true };
 }

@@ -2710,8 +2710,11 @@ export default function App() {
                       </button>
                     )}
                     <button
+                      type="button"
                       onClick={handleReverseRoute}
-                      className="text-[11px] text-sky-400 hover:text-sky-300 flex items-center gap-1"
+                      disabled={loading}
+                      title="Reverse route direction"
+                      className="px-2 py-0.5 rounded-lg bg-sky-500/15 hover:bg-sky-500/25 border border-sky-400/35 text-[11px] font-medium text-sky-300 flex items-center gap-1 transition disabled:opacity-45"
                     >
                       <ArrowLeftRight className="w-3 h-3" /> Reverse
                     </button>
@@ -2881,6 +2884,8 @@ export default function App() {
               canUndo={undoStack.length > 0}
               undoLabel={undoStack[undoStack.length - 1]?.actionLabel}
               onUndo={handleUndo}
+              onReverseRoute={handleReverseRoute}
+              reverseDisabled={loading}
               isVisible={mobileTab === 'map'}
             />
 

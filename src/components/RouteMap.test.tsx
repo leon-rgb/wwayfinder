@@ -1,18 +1,25 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { RouteMap } from './RouteMap';
+import { computeDirectionArrows, MAX_DIRECTION_ARROWS } from '../utils/directionArrows';
 import type { StopCandidate } from '../services/poi';
 import type { Waypoint } from '../types';
 
 const leafletMocks = vi.hoisted(() => {
   const mockBounds = { _mock: 'bounds' };
   const callOrder: string[] = [];
+  let currentZoom = 12;
+  const mapHandlers: Record<string, ((...args: any[]) => void)[]> = {};
   const mapInstance = {
     invalidateSize: vi.fn(() => callOrder.push('invalidateSize')),
     fitBounds: vi.fn(() => callOrder.push('fitBounds')),
     setView: vi.fn(() => callOrder.push('setView')),
     panTo: vi.fn(() => callOrder.push('panTo')),
-    on: vi.fn(),
+    getZoom: vi.fn(() => currentZoom),
+    on: vi.fn((ev: string, cb: (...args: any[]) => void) => {
+      mapHandlers[ev] = mapHandlers[ev] || [];
+      mapHandlers[ev].push(cb);
+    }),
     remove: vi.fn(),
     removeLayer: vi.fn(),
   };
@@ -103,6 +110,18 @@ const leafletMocks = vi.hoisted(() => {
     setNextDragLatLng: (lat: number, lng: number) => {
       nextLatLng = { lat, lng };
     },
+    setZoom: (z: number) => {
+      currentZoom = z;
+    },
+    emitMapEvent: (ev: string, payload?: unknown) => {
+      for (const cb of mapHandlers[ev] || []) {
+        cb(payload);
+      }
+    },
+    resetMapHandlers: () => {
+      for (const key of Object.keys(mapHandlers)) delete mapHandlers[key];
+      currentZoom = 12;
+    },
   };
 });
 
@@ -150,10 +169,12 @@ describe('RouteMap', () => {
     leafletMocks.createdMarkers.length = 0;
     leafletMocks.createdGroups.length = 0;
     leafletMocks.setNextDragLatLng(48.86, 9.18);
+    leafletMocks.resetMapHandlers();
     leafletMocks.mapInstance.invalidateSize.mockClear();
     leafletMocks.mapInstance.fitBounds.mockClear();
     leafletMocks.mapInstance.setView.mockClear();
     leafletMocks.mapInstance.panTo.mockClear();
+    leafletMocks.mapInstance.getZoom.mockClear();
     leafletMocks.stopPropagation.mockClear();
     resizeCallback = null;
     mockWidth = 0;
@@ -437,8 +458,8 @@ describe('RouteMap', () => {
       />
     );
 
-    // Layer order in RouteMap init: 0=route, 1=highlight, 2=poi, 3=stop, 4=photo, 5=wp
-    const stopLayer = leafletMocks.createdGroups[3];
+    // Layer order in RouteMap init: 0=route, 1=direction, 2=highlight, 3=poi, 4=stop, 5=photo, 6=wp
+    const stopLayer = leafletMocks.createdGroups[4];
     expect(stopLayer.members).toHaveLength(4);
 
     // Verify zIndex hierarchy: stops (200) < active waypoints (600)
@@ -553,5 +574,181 @@ describe('RouteMap', () => {
     );
     expect(stopLayer.members).toHaveLength(0);
     expect(screen.queryByRole('button', { name: /stops on map/i })).toBeNull();
+  });
+
+  it('renders subtle non-interactive direction arrows below waypoints, flips ~180° on reverse, adapts to zoom with cap, and cleans up on empty route', () => {
+    mockWidth = 800;
+    mockHeight = 600;
+    leafletMocks.setZoom(13);
+
+    // 10 km straight eastward track (plenty of pixel length at zoom 13)
+    const eastTrack: [number, number, number][] = [];
+    for (let i = 0; i <= 40; i++) {
+      eastTrack.push([9.0 + i * 0.0035, 48.86, 250]);
+    }
+    const westTrack: [number, number, number][] = [...eastTrack].reverse();
+    const trackWps: Waypoint[] = [
+      { id: 'wp-start', lat: 48.86, lon: 9.0, label: 'Start' },
+      { id: 'wp-end', lat: 48.86, lon: 9.14, label: 'End' },
+    ];
+
+    const { rerender } = render(
+      <RouteMap
+        coords={eastTrack}
+        coordSurfaces={eastTrack.map(() => 'asphalt')}
+        selectedSurface={null}
+        waypoints={trackWps}
+        pois={[]}
+        hoverIndex={null}
+        onHoverIndex={vi.fn()}
+        addMode={false}
+        onToggleAddMode={vi.fn()}
+        onMapClickAdd={vi.fn()}
+        onMoveWaypoint={vi.fn()}
+        onAddPoiWaypoint={vi.fn()}
+        isVisible={true}
+      />
+    );
+
+    const directionLayer = leafletMocks.createdGroups[1];
+    expect(directionLayer.members.length).toBeGreaterThan(0);
+
+    const extractAngle = (markerRec: any): number => {
+      const m = String(markerRec.options?.icon?.html || '').match(/data-direction-angle="([^"]+)"/);
+      return m ? Number(m[1]) : Number.NaN;
+    };
+
+    // Every arrow is non-interactive, pointer-events:none, and strictly below stops/waypoints
+    for (const m of directionLayer.members as any[]) {
+      expect(m.options.interactive).toBe(false);
+      expect(m.options.keyboard).toBe(false);
+      expect(m.options.zIndexOffset).toBeLessThan(0);
+      expect(String(m.options.icon?.html || '')).toContain('pointer-events:none');
+    }
+
+    // Eastbound track should point ~0° (East)
+    const eastAngle = extractAngle(directionLayer.members[0]);
+    expect(eastAngle <= 5 || eastAngle >= 355).toBe(true);
+
+    // Reversing track order flips direction angle by ~180° (West)
+    rerender(
+      <RouteMap
+        coords={westTrack}
+        coordSurfaces={westTrack.map(() => 'asphalt')}
+        selectedSurface={null}
+        waypoints={[...trackWps].reverse()}
+        pois={[]}
+        hoverIndex={null}
+        onHoverIndex={vi.fn()}
+        addMode={false}
+        onToggleAddMode={vi.fn()}
+        onMapClickAdd={vi.fn()}
+        onMoveWaypoint={vi.fn()}
+        onAddPoiWaypoint={vi.fn()}
+        isVisible={true}
+      />
+    );
+    expect(directionLayer.members.length).toBeGreaterThan(0);
+    const westAngle = extractAngle(directionLayer.members[0]);
+    const angleDiff = Math.abs(westAngle - eastAngle) % 360;
+    const normalizedDiff = angleDiff > 180 ? 360 - angleDiff : angleDiff;
+    expect(normalizedDiff).toBeGreaterThanOrEqual(175);
+    expect(normalizedDiff).toBeLessThanOrEqual(185);
+
+    // Zooming out reduces arrow count; zooming far in increases density while respecting hard cap
+    act(() => {
+      leafletMocks.setZoom(9);
+      leafletMocks.emitMapEvent('zoomend');
+    });
+    const zoomedOutCount = directionLayer.members.length;
+
+    act(() => {
+      leafletMocks.setZoom(16);
+      leafletMocks.emitMapEvent('zoomend');
+    });
+    const zoomedInCount = directionLayer.members.length;
+    expect(zoomedInCount).toBeGreaterThan(zoomedOutCount);
+    expect(zoomedInCount).toBeLessThanOrEqual(MAX_DIRECTION_ARROWS);
+
+    // Long 120 km track at high zoom still strictly obeys MAX_DIRECTION_ARROWS cap
+    const longTrack: [number, number, number][] = [];
+    for (let i = 0; i <= 200; i++) {
+      longTrack.push([9.0 + i * 0.008, 48.86 + Math.sin(i / 25) * 0.05, 250]);
+    }
+    const cappedArrows = computeDirectionArrows(longTrack, 16);
+    expect(cappedArrows.length).toBeLessThanOrEqual(MAX_DIRECTION_ARROWS);
+    expect(cappedArrows.length).toBeGreaterThan(10);
+
+    // Cleanup on empty / <2 points route removes all direction markers immediately
+    rerender(
+      <RouteMap
+        coords={[]}
+        coordSurfaces={[]}
+        selectedSurface={null}
+        waypoints={[]}
+        pois={[]}
+        hoverIndex={null}
+        onHoverIndex={vi.fn()}
+        addMode={false}
+        onToggleAddMode={vi.fn()}
+        onMapClickAdd={vi.fn()}
+        onMoveWaypoint={vi.fn()}
+        onAddPoiWaypoint={vi.fn()}
+        isVisible={true}
+      />
+    );
+    expect(directionLayer.members).toHaveLength(0);
+  });
+
+  it('renders a Reverse button on the map toolbar when a route is active and invokes onReverseRoute', () => {
+    mockWidth = 800;
+    mockHeight = 600;
+    const onReverseRoute = vi.fn();
+
+    const { rerender } = render(
+      <RouteMap
+        coords={COORDS}
+        coordSurfaces={['asphalt', 'asphalt', 'asphalt']}
+        selectedSurface={null}
+        waypoints={WAYPOINTS}
+        pois={[]}
+        hoverIndex={null}
+        onHoverIndex={vi.fn()}
+        addMode={false}
+        onToggleAddMode={vi.fn()}
+        onMapClickAdd={vi.fn()}
+        onMoveWaypoint={vi.fn()}
+        onAddPoiWaypoint={vi.fn()}
+        onReverseRoute={onReverseRoute}
+        reverseDisabled={false}
+        isVisible={true}
+      />
+    );
+
+    const reverseBtn = screen.getByRole('button', { name: /reverse route direction/i });
+    expect((reverseBtn as HTMLButtonElement).disabled).toBe(false);
+    fireEvent.click(reverseBtn);
+    expect(onReverseRoute).toHaveBeenCalledTimes(1);
+
+    // Hidden when no route is present
+    rerender(
+      <RouteMap
+        coords={[]}
+        coordSurfaces={[]}
+        selectedSurface={null}
+        waypoints={[]}
+        pois={[]}
+        hoverIndex={null}
+        onHoverIndex={vi.fn()}
+        addMode={false}
+        onToggleAddMode={vi.fn()}
+        onMapClickAdd={vi.fn()}
+        onMoveWaypoint={vi.fn()}
+        onAddPoiWaypoint={vi.fn()}
+        onReverseRoute={onReverseRoute}
+        isVisible={true}
+      />
+    );
+    expect(screen.queryByRole('button', { name: /reverse route direction/i })).toBeNull();
   });
 });

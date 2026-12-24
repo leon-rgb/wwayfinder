@@ -332,6 +332,8 @@ describe('RouteMap', () => {
 
     const disabledBtn = screen.getByRole('button', { name: /undo/i });
     expect((disabledBtn as HTMLButtonElement).disabled).toBe(true);
+    expect(disabledBtn.className).toContain('bg-slate-900/90');
+    expect(disabledBtn.className).not.toContain('disabled:opacity-45');
     fireEvent.click(disabledBtn);
     expect(onUndo).not.toHaveBeenCalled();
 
@@ -358,6 +360,8 @@ describe('RouteMap', () => {
 
     const enabledBtn = screen.getByRole('button', { name: /undo/i });
     expect((enabledBtn as HTMLButtonElement).disabled).toBe(false);
+    expect(enabledBtn.className).toContain('bg-slate-900/95');
+    expect(enabledBtn.className).toContain('border-amber-400/70');
     fireEvent.click(enabledBtn);
     expect(onUndo).toHaveBeenCalledTimes(1);
   });
@@ -739,6 +743,9 @@ describe('RouteMap', () => {
 
     const reverseBtn = screen.getByRole('button', { name: /reverse route direction/i });
     expect((reverseBtn as HTMLButtonElement).disabled).toBe(false);
+    expect(reverseBtn.className).toContain('bg-slate-900/95');
+    expect(reverseBtn.className).toContain('border-sky-400/70');
+    expect(reverseBtn.className).not.toContain('bg-sky-500/15');
     fireEvent.click(reverseBtn);
     expect(onReverseRoute).toHaveBeenCalledTimes(1);
 

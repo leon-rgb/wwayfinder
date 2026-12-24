@@ -1234,9 +1234,9 @@ export const RouteMap: React.FC<RouteMapProps> = ({
             onClick={onReverseRoute}
             title="Reverse route direction"
             aria-label="Reverse route direction"
-            className="pointer-events-auto flex items-center gap-1.5 sm:gap-2 px-2.5 py-1.5 sm:px-3 sm:py-2 rounded-xl text-xs sm:text-sm font-medium bg-sky-500/15 hover:bg-sky-500/25 text-sky-200 border border-sky-400/45 shadow-lg transition disabled:opacity-45 disabled:pointer-events-none"
+            className="pointer-events-auto flex items-center gap-1.5 sm:gap-2 px-2.5 py-1.5 sm:px-3.5 sm:py-2 rounded-xl text-xs sm:text-sm font-medium border shadow-lg transition bg-slate-900/95 text-sky-200 border-sky-400/70 hover:bg-slate-800 hover:text-sky-100 hover:border-sky-300 active:bg-slate-950 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 focus-visible:ring-offset-1 focus-visible:ring-offset-slate-950 disabled:bg-slate-900/90 disabled:text-slate-400 disabled:border-slate-700 disabled:cursor-not-allowed disabled:pointer-events-none"
           >
-            <ArrowLeftRight className="w-3.5 h-3.5 sm:w-4 sm:h-4 text-sky-300" />
+            <ArrowLeftRight className="w-3.5 h-3.5 sm:w-4 sm:h-4 text-sky-400 shrink-0" />
             <span>Reverse</span>
           </button>
         )}
@@ -1247,13 +1247,17 @@ export const RouteMap: React.FC<RouteMapProps> = ({
             disabled={!canUndo}
             onClick={onUndo}
             title={canUndo && undoLabel ? `Undo: ${undoLabel} (Ctrl+Z)` : 'Nothing to undo'}
-            className={`pointer-events-auto flex items-center gap-1.5 sm:gap-2 px-2.5 py-1.5 sm:px-3.5 sm:py-2 rounded-xl text-xs sm:text-sm font-medium shadow-lg border transition disabled:opacity-45 disabled:pointer-events-none ${
+            className={`pointer-events-auto flex items-center gap-1.5 sm:gap-2 px-2.5 py-1.5 sm:px-3.5 sm:py-2 rounded-xl text-xs sm:text-sm font-medium border shadow-lg transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 focus-visible:ring-offset-1 focus-visible:ring-offset-slate-950 ${
               canUndo
-                ? 'bg-amber-500/25 hover:bg-amber-500/35 text-amber-200 border-amber-400/50'
-                : 'bg-slate-900/80 text-slate-500 border-slate-800'
+                ? 'bg-slate-900/95 text-amber-200 border-amber-400/70 hover:bg-slate-800 hover:text-amber-100 hover:border-amber-300 active:bg-slate-950'
+                : 'bg-slate-900/90 text-slate-400 border-slate-700 cursor-not-allowed pointer-events-none'
             }`}
           >
-            <Undo2 className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
+            <Undo2
+              className={`w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0 ${
+                canUndo ? 'text-amber-400' : 'text-slate-500'
+              }`}
+            />
             <span>Undo</span>
           </button>
         )}

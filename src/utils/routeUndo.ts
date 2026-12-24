@@ -11,6 +11,7 @@ export interface RouteUndoOptions {
   bikeType: BikeType;
   elevationPref: ElevationPreference;
   avoidCities: boolean;
+  avoidFerries?: boolean;
   weatherMode: WeatherMode;
 }
 

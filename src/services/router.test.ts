@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { RouteRequestConfig, Waypoint, WeatherData } from '../types';
 import {
+  BROUTER_FERRY_PROFILE_PARAMS,
+  buildBrouterFerryParams,
   buildBrouterSafetyParams,
   buildBrouterTerrainParams,
   buildGpx,
@@ -1322,5 +1324,146 @@ describe('routeFromWaypoints and generateSmartRoute', () => {
     expect(requestedViaAvgLons.length).toBeGreaterThan(0);
     expect(requestedViaAvgLons.every((lon) => lon > 8.02)).toBe(true);
     expect(brouterCalls).toBeLessThanOrEqual(MAX_SMART_ROUTE_BROUTER_CALLS);
+  });
+
+  it('maps verified BRouter ferry switches per profile without sending unverified switches', () => {
+    expect(BROUTER_FERRY_PROFILE_PARAMS['fastbike-lowtraffic']).toBe('&profile:allow_ferries=0');
+    expect(BROUTER_FERRY_PROFILE_PARAMS['fastbike']).toBe('&profile:allow_ferries=0');
+    expect(BROUTER_FERRY_PROFILE_PARAMS['mtb']).toBe('&profile:allow_ferries=0');
+    expect(BROUTER_FERRY_PROFILE_PARAMS['fastbike-verylowtraffic']).toBeNull();
+    expect(BROUTER_FERRY_PROFILE_PARAMS['gravel']).toBeNull();
+
+    expect(buildBrouterFerryParams('fastbike-lowtraffic', true)).toBe('&profile:allow_ferries=0');
+    expect(buildBrouterFerryParams('fastbike', true)).toBe('&profile:allow_ferries=0');
+    expect(buildBrouterFerryParams('mtb', true)).toBe('&profile:allow_ferries=0');
+    expect(buildBrouterFerryParams('fastbike-verylowtraffic', true)).toBe('');
+    expect(buildBrouterFerryParams('gravel', true)).toBe('');
+
+    // Disabled -> empty for every profile
+    for (const profile of Object.keys(BROUTER_FERRY_PROFILE_PARAMS)) {
+      expect(buildBrouterFerryParams(profile, false)).toBe('');
+    }
+  });
+
+  it('appends allow_ferries=0 on supported profiles and translates island/no-route HTTP 400 cleanly without retries or load-limit text', async () => {
+    const wps: Waypoint[] = [
+      { id: 'wp-start', lat: 48.86, lon: 9.18, label: 'Mainland' },
+      { id: 'wp-end', lat: 48.92, lon: 9.25, label: 'Island' },
+    ];
+
+    const okFetch = vi
+      .fn()
+      .mockImplementation(() => Promise.resolve(makeMockBrouterResponse(12000, 0)));
+    vi.stubGlobal('fetch', okFetch);
+
+    await routeFromWaypoints(wps, 'race', false, [], 'Ride', 'rolling', undefined, false, undefined, undefined, true);
+    expect(String(okFetch.mock.calls[0][0])).toContain('profile:allow_ferries=0');
+
+    await routeFromWaypoints(wps, 'race', false, [], 'Ride', 'rolling', undefined, false, undefined, undefined, false);
+    expect(String(okFetch.mock.calls[1][0])).not.toContain('allow_ferries');
+
+    await routeFromWaypoints(wps, 'gravel', false, [], 'Ride', 'rolling', undefined, false, undefined, undefined, true);
+    expect(String(okFetch.mock.calls[2][0])).not.toContain('allow_ferries');
+
+    // Unreachable island with avoidFerries=true -> 0 retries, clear actionable error, no cooldown
+    const islandFetch = vi
+      .fn()
+      .mockResolvedValue(new Response('target island detected (no land path)', { status: 400 }));
+    vi.stubGlobal('fetch', islandFetch);
+
+    let thrown: unknown;
+    try {
+      await routeFromWaypoints(wps, 'race', false, [], 'Ride', 'rolling', undefined, false, undefined, undefined, true);
+    } catch (err) {
+      thrown = err;
+    }
+
+    expect(islandFetch).toHaveBeenCalledTimes(1);
+    expect(isBrouterError(thrown)).toBe(true);
+    const msg = (thrown as Error).message;
+    expect(msg).toMatch(/avoid ferries/i);
+    expect(msg).not.toMatch(/load limit/i);
+    expect(getBrouterCooldownStatus().active).toBe(false);
+  });
+
+  it('selects a ferry-free candidate sector over a route=ferry sector when avoidFerries is enabled', async () => {
+    const makeSectorResponse = (hasFerry: boolean) => {
+      const coords: [number, number, number][] = [];
+      const steps = 40;
+      const radiusDeg = 0.055;
+      for (let i = 0; i <= steps; i++) {
+        const ang = (i / steps) * Math.PI * 2;
+        coords.push([
+          8.0 + radiusDeg * Math.cos(ang),
+          47.0 + radiusDeg * Math.sin(ang),
+          300,
+        ]);
+      }
+      const messages = hasFerry
+        ? [
+            ['Longitude', 'Latitude', 'Distance', 'WayTags', 'NodeTags'],
+            ['8.05', '47.00', '18000', 'highway=secondary surface=asphalt', ''],
+            ['8.00', '47.05', '1200', 'route=ferry bicycle=yes', ''],
+            ['7.95', '47.00', '20800', 'highway=secondary surface=asphalt', ''],
+          ]
+        : [
+            ['Longitude', 'Latitude', 'Distance', 'WayTags', 'NodeTags'],
+            ['8.05', '47.00', '40000', 'highway=secondary surface=asphalt', ''],
+          ];
+      return new Response(
+        JSON.stringify({
+          type: 'FeatureCollection',
+          features: [
+            {
+              type: 'Feature',
+              geometry: { type: 'LineString', coordinates: coords },
+              properties: {
+                'track-length': '40000',
+                'filtered ascend': '250',
+                'plain-ascend': '250',
+                messages,
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    };
+
+    let brouterCall = 0;
+    const fetchMock = vi.fn().mockImplementation((url: string) => {
+      if (url.includes('api.open-meteo.com/v1/elevation')) {
+        const count = (new URL(url).searchParams.get('latitude') || '').split(',').length;
+        return Promise.resolve(
+          new Response(JSON.stringify({ elevation: new Array(count).fill(300) }), { status: 200 })
+        );
+      }
+      brouterCall++;
+      // First candidate sector (and its fallback if any) crosses a ferry; subsequent sector is ferry-free
+      const isFerrySector = brouterCall <= 1;
+      return Promise.resolve(makeSectorResponse(isFerrySector));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const route = await generateSmartRoute(
+      {
+        mode: 'roundtrip',
+        start: { lat: 47.0, lon: 8.0, label: 'Lake Town' },
+        targetDistKm: 40,
+        elevationPref: 'rolling',
+        bikeType: 'race',
+        weatherMode: 'sunny_dry',
+        includePois: false,
+        windAware: false,
+        avoidCities: false,
+        avoidFerries: true,
+        disableRegionalAnchors: true,
+      },
+      null,
+      []
+    );
+
+    expect(route.quality?.ferry?.hasFerry).toBe(false);
+    expect(brouterCall).toBeGreaterThanOrEqual(2);
   });
 });

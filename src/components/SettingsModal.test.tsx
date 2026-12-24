@@ -33,6 +33,13 @@ describe('SettingsModal', () => {
     expect(onUpdateSettings).toHaveBeenCalledWith(
       expect.objectContaining({ defaultAvoidCities: false })
     );
+
+    const avoidFerriesCheckbox = screen.getByLabelText(/Avoid ferries by default/i) as HTMLInputElement;
+    expect(avoidFerriesCheckbox.checked).toBe(true);
+    fireEvent.click(avoidFerriesCheckbox);
+    expect(onUpdateSettings).toHaveBeenCalledWith(
+      expect.objectContaining({ defaultAvoidFerries: false })
+    );
   });
 
   it('triggers Apply to Current Plan and Factory Defaults callbacks', () => {

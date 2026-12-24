@@ -11,6 +11,7 @@ import type {
 } from '../types';
 import {
   analyzeRouteCivilization,
+  analyzeRouteFerries,
   analyzeRouteGeometry,
   analyzeRouteSmoothness,
   classifySurfaceTag,
@@ -289,6 +290,30 @@ export function buildBrouterSafetyParams(
     return '&profile:avoid_unsafe=1';
   }
   return '';
+}
+
+/**
+ * Verified ferry-toggle mapping per BRouter profile, checked directly against official
+ * `brouter.de/brouter/profiles2/<profile>.brf` definitions:
+ * - `fastbike-lowtraffic`: declares `assign allow_ferries = true` -> `&profile:allow_ferries=0`
+ * - `fastbike`: declares `assign allow_ferries = true` -> `&profile:allow_ferries=0`
+ * - `mtb`: declares `assign allow_ferries 1` -> `&profile:allow_ferries=0`
+ * - `fastbike-verylowtraffic`: NO `allow_ferries` variable (avoid sending unknown param -> HTTP 500)
+ * - `gravel`: NO `allow_ferries` variable (avoid sending unknown param -> HTTP 500)
+ * Profiles without a native toggle are protected via `analyzeRouteFerries` + scoring penalty
+ * + automatic fallback to a toggle-capable profile (`fastbike-lowtraffic` / `mtb`).
+ */
+export const BROUTER_FERRY_PROFILE_PARAMS: Readonly<Record<string, string | null>> = {
+  'fastbike-lowtraffic': '&profile:allow_ferries=0',
+  fastbike: '&profile:allow_ferries=0',
+  'fastbike-verylowtraffic': null,
+  gravel: null,
+  mtb: '&profile:allow_ferries=0',
+};
+
+export function buildBrouterFerryParams(profile: string, avoidFerries = true): string {
+  if (!avoidFerries) return '';
+  return BROUTER_FERRY_PROFILE_PARAMS[profile] ?? '';
 }
 
 export function buildBrouterTerrainParams(
@@ -979,7 +1004,8 @@ export async function routeFromWaypoints(
   profileOverride?: string,
   avoidCities = false,
   signal?: AbortSignal,
-  httpBudget?: BrouterHttpBudget
+  httpBudget?: BrouterHttpBudget,
+  avoidFerries = true
 ): Promise<GeneratedRoute> {
   if (waypoints.length < 2) {
     throw new Error('At least 2 waypoints are required.');
@@ -991,23 +1017,41 @@ export async function routeFromWaypoints(
   const profile = profileOverride || selectBrouterProfile(bikeType, isDampOrCold);
   const terrainParams = buildBrouterTerrainParams(bikeType, elevationPref, profile);
   const safetyParams = buildBrouterSafetyParams(bikeType, profile, isDampOrCold, avoidCities);
+  const ferryParams = buildBrouterFerryParams(profile, avoidFerries);
   const nogoParams = buildUrbanSoftNogos(waypoints, avoidCities, 6);
   const simplifiedNogoParams = nogoParams ? buildUrbanSoftNogos(waypoints, avoidCities, 2) : '';
   const lonlats = waypoints.map((w) => `${w.lon.toFixed(6)},${w.lat.toFixed(6)}`).join('|');
-  const url = `${baseUrl}?lonlats=${lonlats}&profile=${profile}${terrainParams}${safetyParams}${nogoParams}&alternativeidx=0&format=geojson`;
+  const url = `${baseUrl}?lonlats=${lonlats}&profile=${profile}${terrainParams}${safetyParams}${ferryParams}${nogoParams}&alternativeidx=0&format=geojson`;
   // Prefer simplified 2-zone nogos on watchdog retry before dropping nogos completely,
   // so major nearby city cores remain avoided whenever possible.
   const retryFallbackUrl =
     simplifiedNogoParams && simplifiedNogoParams !== nogoParams
-      ? `${baseUrl}?lonlats=${lonlats}&profile=${profile}${terrainParams}${safetyParams}${simplifiedNogoParams}&alternativeidx=0&format=geojson`
+      ? `${baseUrl}?lonlats=${lonlats}&profile=${profile}${terrainParams}${safetyParams}${ferryParams}${simplifiedNogoParams}&alternativeidx=0&format=geojson`
       : nogoParams
-        ? `${baseUrl}?lonlats=${lonlats}&profile=${profile}${terrainParams}${safetyParams}&alternativeidx=0&format=geojson`
+        ? `${baseUrl}?lonlats=${lonlats}&profile=${profile}${terrainParams}${safetyParams}${ferryParams}&alternativeidx=0&format=geojson`
         : undefined;
 
-  const data = await enqueueBrouterTask(
-    () => fetchBrouterWithRetry(url, retryFallbackUrl, signal, httpBudget),
-    signal
-  );
+  let data: any;
+  try {
+    data = await enqueueBrouterTask(
+      () => fetchBrouterWithRetry(url, retryFallbackUrl, signal, httpBudget),
+      signal
+    );
+  } catch (err) {
+    if (
+      avoidFerries &&
+      isBrouterError(err) &&
+      err.kind === 'http' &&
+      /target island|not mapped|no route|cannot find|unreached|disconnected/i.test(err.message)
+    ) {
+      throw new BrouterError(
+        'http',
+        "No land route found while 'Avoid ferries' is enabled (e.g. island or ferry-only crossing). Try disabling 'Avoid ferries' in Advanced Settings or moving a waypoint.",
+        err.status
+      );
+    }
+    throw err;
+  }
   const feature = data.features?.[0];
   if (!feature) throw new Error('No route found between selected waypoints.');
 
@@ -1021,6 +1065,7 @@ export async function routeFromWaypoints(
     unknownSurfacePct,
   } = parseSurfaces(props.messages || [], rawMetrics.cumDistKm);
   const civilization = analyzeRouteCivilization(props.messages || []);
+  const ferry = analyzeRouteFerries(props.messages || []);
 
   const trimmedResult = trimResidualBacktracks(
     rawCoords,
@@ -1046,7 +1091,9 @@ export async function routeFromWaypoints(
     civilization,
     smoothness,
     geometry,
-    unknownSurfacePct
+    unknownSurfacePct,
+    ferry,
+    avoidFerries
   );
 
   const gpx = buildGpx(coords, routeName);
@@ -2149,7 +2196,8 @@ async function routeWithQualityFallback(
   routeName: string,
   elevationPref: ElevationPreference,
   avoidCities = false,
-  httpBudget?: BrouterHttpBudget
+  httpBudget?: BrouterHttpBudget,
+  avoidFerries = true
 ): Promise<GeneratedRoute> {
   const primary = await routeFromWaypoints(
     waypoints,
@@ -2161,7 +2209,8 @@ async function routeWithQualityFallback(
     undefined,
     avoidCities,
     undefined,
-    httpBudget
+    httpBudget,
+    avoidFerries
   );
 
   if (primary.quality?.passed) {
@@ -2188,7 +2237,8 @@ async function routeWithQualityFallback(
       fallbackProfile,
       avoidCities,
       undefined,
-      httpBudget
+      httpBudget,
+      avoidFerries
     );
     const accept = shouldAcceptFallbackRoute({
       primary,
@@ -2196,6 +2246,7 @@ async function routeWithQualityFallback(
       targetDistKm: primary.distKm || 30,
       elevationPref,
       bikeType,
+      avoidFerries,
     });
     return accept ? fallback : primary;
   } catch {
@@ -2209,6 +2260,7 @@ export async function generateSmartRoute(
   pois: POI[]
 ): Promise<GeneratedRoute> {
   const avoidCities = Boolean(config.avoidCities);
+  const avoidFerries = config.avoidFerries ?? true;
   const disableRegionalAnchors = Boolean(config.disableRegionalAnchors);
   const isDampOrCold =
     config.weatherMode === 'cold_damp' ||
@@ -2230,7 +2282,8 @@ export async function generateSmartRoute(
       `${config.start.label} → ${config.end.label}`,
       config.elevationPref,
       avoidCities,
-      httpBudget
+      httpBudget,
+      avoidFerries
     );
   }
 
@@ -2379,7 +2432,8 @@ export async function generateSmartRoute(
       profileOverride,
       avoidCities,
       undefined,
-      httpBudget
+      httpBudget,
+      avoidFerries
     );
   };
 
@@ -2394,10 +2448,12 @@ export async function generateSmartRoute(
       ascentM: r.ascentM,
       elevationPref: config.elevationPref,
       bikeType: config.bikeType,
+      avoidFerries,
     });
 
   const isStrongEarlyExit = (r: GeneratedRoute): boolean => {
     if (!r.quality?.passed) return false;
+    if (avoidFerries && r.quality.ferry?.hasFerry) return false;
     const geom = r.quality.geometry;
     if (geom && (geom.overlapPct > 10 || geom.uTurnCount > 0 || geom.longSpurCount > 0)) {
       return false;
@@ -2482,9 +2538,14 @@ export async function generateSmartRoute(
     const bestErr = relDistErr(bestRoute);
     const candOverlap = cand.quality?.geometry?.overlapPct ?? 0;
     const bestOverlap = bestRoute.quality?.geometry?.overlapPct ?? 0;
+    const candHasFerry = Boolean(cand.quality?.ferry?.hasFerry);
+    const bestHasFerry = Boolean(bestRoute.quality?.ferry?.hasFerry);
+
+    // Never trade a ferry-free route for one with a ferry when avoidFerries is ON
+    if (avoidFerries && !bestHasFerry && candHasFerry) return;
 
     // Hard distance-band guard: never replace an in-band route (<=15%) with a >22% distance outlier
-    if (bestErr <= 0.15 && candErr > 0.22) return;
+    if (bestErr <= 0.15 && candErr > 0.22 && !(avoidFerries && bestHasFerry && !candHasFerry)) return;
 
     // Conversely, an in-band route (<=16%) decisively beats a severe >22% distance outlier
     if (bestErr > 0.22 && candErr <= 0.16 && candOverlap <= 35) {
@@ -2589,6 +2650,7 @@ export async function generateSmartRoute(
             targetDistKm: config.targetDistKm,
             elevationPref: config.elevationPref,
             bikeType: config.bikeType,
+            avoidFerries,
           })
         ) {
           route = fallbackRoute;

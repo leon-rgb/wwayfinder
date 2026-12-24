@@ -459,4 +459,82 @@ describe('App option-change re-routing with preserved waypoints', () => {
     fireEvent.click(advBtn);
     expect(screen.getByTestId('advanced-direction-badge').textContent).toContain('NE');
   });
+
+  it('re-routes with preserved waypoints when toggling Avoid ferries, supports Undo, shows ferry warning banner, and surfaces island errors cleanly', async () => {
+    seedAndLoadExistingRoute();
+
+    const advBtn = screen.getByRole('button', { name: /advanced settings/i });
+    fireEvent.click(advBtn);
+
+    const avoidFerriesToggle = screen.getByLabelText(/^avoid ferries$/i) as HTMLInputElement;
+    expect(avoidFerriesToggle.checked).toBe(true);
+
+    // Disable Avoid ferries -> re-routes existing waypoints with avoidFerries=false and displays ferry warning banner if route contains a ferry
+    const ferryRoute = makeRouteResult(CUSTOM_WAYPOINTS, {
+      distKm: 38.4,
+      ascentM: 310,
+      quality: {
+        bikeType: 'race',
+        passed: true,
+        score: 90,
+        grade: 'A',
+        metrics: {
+          totalM: 38400,
+          asphaltPct: 100,
+          pavedPct: 100,
+          smoothPct: 100,
+          gravelPct: 0,
+          unpavedPct: 0,
+          offroadPct: 0,
+          cobblesPct: 0,
+          otherPct: 0,
+          unknownSurfacePct: 0,
+        },
+        ferry: {
+          hasFerry: true,
+          ferryCount: 1,
+          ferryDistanceKm: 1.2,
+        },
+        violations: [],
+        summary: '100% paved',
+      },
+    });
+    mockRouteFromWaypoints.mockResolvedValueOnce(ferryRoute);
+
+    fireEvent.click(avoidFerriesToggle);
+
+    await waitFor(() => expect(mockRouteFromWaypoints).toHaveBeenCalledTimes(1));
+    expect(mockGenerateSmartRoute).not.toHaveBeenCalled();
+    expect(mockRouteFromWaypoints.mock.calls[0][0]).toEqual(CUSTOM_WAYPOINTS);
+    expect(mockRouteFromWaypoints.mock.calls[0][10]).toBe(false);
+
+    await waitFor(() => {
+      const banner = screen.getByTestId('ferry-warning-banner');
+      expect(banner.textContent).toContain('Contains ferry crossing (1.2 km)');
+    });
+    expect(avoidFerriesToggle.checked).toBe(false);
+
+    // Re-enabling Avoid ferries fails on island disconnect -> shows helpful error, preserves route, rolls back checkbox
+    mockRouteFromWaypoints.mockRejectedValueOnce(
+      new Error(
+        "No land route found while 'Avoid ferries' is enabled (e.g. island or ferry-only crossing). Try disabling 'Avoid ferries' in Advanced Settings or moving a waypoint."
+      )
+    );
+    fireEvent.click(avoidFerriesToggle);
+
+    await waitFor(() => {
+      expect(screen.getByRole('alert').textContent).toMatch(/avoid ferries/i);
+      expect(screen.getByRole('alert').textContent).not.toMatch(/load limit/i);
+    });
+    expect(avoidFerriesToggle.checked).toBe(false);
+    expect(screen.getAllByText('38.4 km').length).toBeGreaterThan(0);
+
+    // Undo restores original ferry-free route and Avoid ferries=true
+    fireEvent.click(screen.getAllByRole('button', { name: /^undo$/i })[0]);
+    await waitFor(() => {
+      expect(screen.getAllByText('40 km').length).toBeGreaterThan(0);
+    });
+    expect(avoidFerriesToggle.checked).toBe(true);
+    expect(screen.queryByTestId('ferry-warning-banner')).toBeNull();
+  });
 });

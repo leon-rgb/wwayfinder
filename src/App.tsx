@@ -31,6 +31,7 @@ import {
   Route as RouteIcon,
   Search,
   Settings,
+  Ship,
   ShoppingCart,
   SlidersHorizontal,
   Sparkles,
@@ -232,6 +233,7 @@ export default function App() {
   const [includePois, setIncludePois] = useState(() => appSettings.defaultIncludePois);
   const [windAware, setWindAware] = useState(() => appSettings.defaultWindAware);
   const [avoidCities, setAvoidCities] = useState(() => appSettings.defaultAvoidCities);
+  const [avoidFerries, setAvoidFerries] = useState(() => appSettings.defaultAvoidFerries);
   const [preferredDirection, setPreferredDirection] = useState<CompassDirection | null>(null);
 
   // Live data & route state
@@ -594,6 +596,7 @@ export default function App() {
             bikeType,
             elevationPref,
             avoidCities,
+            avoidFerries,
             weatherMode,
           },
         })
@@ -609,7 +612,7 @@ export default function App() {
         }, 6000);
       }
     },
-    [routeName, isCustomRouteName, bikeType, elevationPref, avoidCities, weatherMode]
+    [routeName, isCustomRouteName, bikeType, elevationPref, avoidCities, avoidFerries, weatherMode]
   );
 
   const syncBrouterCooldown = useCallback((err?: unknown) => {
@@ -704,6 +707,7 @@ export default function App() {
           includePois,
           windAware,
           avoidCities,
+          avoidFerries,
           preferredDirection: mode === 'roundtrip' ? preferredDirection : null,
         },
         weather,
@@ -766,6 +770,7 @@ export default function App() {
         bikeType: override?.options?.bikeType ?? bikeType,
         elevationPref: override?.options?.elevationPref ?? elevationPref,
         avoidCities: override?.options?.avoidCities ?? avoidCities,
+        avoidFerries: override?.options?.avoidFerries ?? avoidFerries,
         weatherMode: override?.options?.weatherMode ?? weatherMode,
       };
       const preservedWaypoints = newWaypoints.map((wp) => ({ ...wp }));
@@ -785,7 +790,9 @@ export default function App() {
           effOptions.elevationPref,
           undefined,
           effOptions.avoidCities,
-          controller.signal
+          controller.signal,
+          undefined,
+          effOptions.avoidFerries ?? true
         );
         if (seq !== recalcSeqRef.current || controller.signal.aborted) {
           return;
@@ -856,6 +863,9 @@ export default function App() {
           setBikeType(rollback.bikeType);
           setElevationPref(rollback.elevationPref);
           setAvoidCities(rollback.avoidCities);
+          if (rollback.avoidFerries !== undefined) {
+            setAvoidFerries(rollback.avoidFerries);
+          }
           setWeatherMode(rollback.weatherMode);
           pendingOptionBaseRef.current = null;
           setFailedOptionRetry({
@@ -881,6 +891,7 @@ export default function App() {
       mode,
       elevationPref,
       avoidCities,
+      avoidFerries,
       isCustomRouteName,
       routeName,
       syncBrouterCooldown,
@@ -896,6 +907,7 @@ export default function App() {
         bikeType: partial.bikeType ?? bikeType,
         elevationPref: partial.elevationPref ?? elevationPref,
         avoidCities: partial.avoidCities ?? avoidCities,
+        avoidFerries: partial.avoidFerries ?? avoidFerries,
         weatherMode: partial.weatherMode ?? weatherMode,
       };
 
@@ -903,6 +915,7 @@ export default function App() {
         nextOptions.bikeType === bikeType &&
         nextOptions.elevationPref === elevationPref &&
         nextOptions.avoidCities === avoidCities &&
+        nextOptions.avoidFerries === avoidFerries &&
         nextOptions.weatherMode === weatherMode
       ) {
         return;
@@ -915,6 +928,7 @@ export default function App() {
         nextOptions.bikeType === pendingBase.options.bikeType &&
         nextOptions.elevationPref === pendingBase.options.elevationPref &&
         nextOptions.avoidCities === pendingBase.options.avoidCities &&
+        nextOptions.avoidFerries === (pendingBase.options.avoidFerries ?? true) &&
         nextOptions.weatherMode === pendingBase.options.weatherMode
       ) {
         recalcAbortRef.current?.abort();
@@ -924,6 +938,7 @@ export default function App() {
         setBikeType(nextOptions.bikeType);
         setElevationPref(nextOptions.elevationPref);
         setAvoidCities(nextOptions.avoidCities);
+        setAvoidFerries(nextOptions.avoidFerries ?? true);
         setWeatherMode(nextOptions.weatherMode);
         setLoading(false);
         setLoadingMessage(null);
@@ -937,13 +952,14 @@ export default function App() {
           route: cloneRouteSnapshot(route),
           routeName,
           isCustomName: isCustomRouteName,
-          options: { bikeType, elevationPref, avoidCities, weatherMode },
+          options: { bikeType, elevationPref, avoidCities, avoidFerries, weatherMode },
         };
       }
 
       setBikeType(nextOptions.bikeType);
       setElevationPref(nextOptions.elevationPref);
       setAvoidCities(nextOptions.avoidCities);
+      setAvoidFerries(nextOptions.avoidFerries ?? true);
       setWeatherMode(nextOptions.weatherMode);
 
       if (!route || route.waypoints.length < 2) {
@@ -961,6 +977,7 @@ export default function App() {
       bikeType,
       elevationPref,
       avoidCities,
+      avoidFerries,
       weatherMode,
       route,
       routeName,
@@ -990,6 +1007,26 @@ export default function App() {
       { avoidCities: nextAvoid },
       nextAvoid ? 'Enabled Avoid Cities' : 'Disabled Avoid Cities',
       nextAvoid ? 'Re-routing around cities...' : 'Re-routing direct path...'
+    );
+  };
+
+  const handleToggleAvoidFerries = (nextAvoid: boolean) => {
+    if (route && route.waypoints.length >= 2) {
+      const cooldown = getBrouterCooldownStatus();
+      if (cooldown.active) {
+        syncBrouterCooldown();
+        setAvoidFerries(nextAvoid);
+        const secs = Math.max(1, Math.ceil(cooldown.remainingMs / 1000));
+        setError(
+          `Routing paused (${secs}s cooldown). "Avoid ferries" preference saved — retry once cooldown ends.`
+        );
+        return;
+      }
+    }
+    applyRoutingOptionChange(
+      { avoidFerries: nextAvoid },
+      nextAvoid ? 'Enabled Avoid Ferries' : 'Disabled Avoid Ferries',
+      nextAvoid ? 'Re-routing without ferries...' : 'Re-routing (ferries allowed)...'
     );
   };
 
@@ -1099,6 +1136,7 @@ export default function App() {
         bikeType: source.defaultBikeType,
         elevationPref: source.defaultElevationPref,
         avoidCities: source.defaultAvoidCities,
+        avoidFerries: source.defaultAvoidFerries,
         weatherMode: source.defaultWeatherMode,
       },
       'Applied default routing options',
@@ -1130,6 +1168,7 @@ export default function App() {
       defaultIncludePois: includePois,
       defaultWindAware: windAware,
       defaultAvoidCities: avoidCities,
+      defaultAvoidFerries: avoidFerries,
     });
     setAppSettings(saved);
     setDefaultsNotice('Saved current selections as defaults.');
@@ -1478,6 +1517,9 @@ export default function App() {
       setBikeType(restoredOptions.bikeType);
       setElevationPref(restoredOptions.elevationPref);
       setAvoidCities(restoredOptions.avoidCities);
+      if (restoredOptions.avoidFerries !== undefined) {
+        setAvoidFerries(restoredOptions.avoidFerries);
+      }
       setWeatherMode(restoredOptions.weatherMode);
     }
 
@@ -2050,6 +2092,29 @@ export default function App() {
         </div>
       )}
 
+      {/* Subtle Ferry Crossing Notice when displayed route includes a ferry */}
+      {route?.quality?.ferry?.hasFerry && (
+        <div
+          role="status"
+          data-testid="ferry-warning-banner"
+          className="shrink-0 border-b border-amber-400/40 bg-amber-500/15 px-3 sm:px-4 py-1.5 text-xs text-amber-200 flex items-center justify-between gap-2"
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            <Ship className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+            <span className="leading-snug">
+              Contains ferry crossing ({route.quality.ferry.ferryDistanceKm.toFixed(1)} km
+              {route.quality.ferry.ferryCount > 1
+                ? ` · ${route.quality.ferry.ferryCount} crossings`
+                : ''}
+              )
+              {avoidFerries
+                ? ' — no ferry-free alternative was available for this route.'
+                : '.'}
+            </span>
+          </div>
+        </div>
+      )}
+
       {/* Global Favorites Notice Banner (visible when Saved Routes panel is not open) */}
       {favoriteNotice && (
         <div
@@ -2387,6 +2452,7 @@ export default function App() {
                     </div>
                     <div className="text-[11px] text-slate-400 truncate mt-0.5">
                       Weather: {weatherMode.replace('_', ' ')}
+                      {avoidFerries ? ' · No ferries' : ' · Ferries ok'}
                       {mode === 'roundtrip' && preferredDirection ? ` · Dir: ${preferredDirection}` : ''}
                       {includePois ? ' · POIs' : ''}
                       {mode === 'roundtrip' && windAware ? ' · Wind' : ''}
@@ -2454,6 +2520,26 @@ export default function App() {
                         </div>
                       )}
                     </div>
+
+                    {/* Avoid Ferries Toggle */}
+                    <label className="flex items-start justify-between gap-2 bg-slate-900/70 border border-slate-800 rounded-xl px-3 py-2 cursor-pointer">
+                      <div className="space-y-0.5">
+                        <span className="text-xs text-slate-200 flex items-center gap-1.5 font-medium">
+                          <Ship className="w-3.5 h-3.5 text-cyan-400" />
+                          Avoid ferries
+                        </span>
+                        <div className="text-[11px] text-slate-400 leading-snug">
+                          Prefer bridges and bypass ferry crossings
+                        </div>
+                      </div>
+                      <input
+                        type="checkbox"
+                        aria-label="Avoid ferries"
+                        checked={avoidFerries}
+                        onChange={(e) => handleToggleAvoidFerries(e.target.checked)}
+                        className="accent-sky-500 w-4 h-4 mt-0.5 shrink-0"
+                      />
+                    </label>
 
                     {/* POI Toggle */}
                     <label className="flex items-center justify-between bg-slate-900/70 border border-slate-800 rounded-xl px-3 py-2 cursor-pointer">

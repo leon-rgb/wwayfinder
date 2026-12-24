@@ -83,6 +83,15 @@ export interface RouteSmoothnessMetrics {
   smoothnessScore: number;
 }
 
+export interface RouteFerryMetrics {
+  /** True when the route contains at least one OSM `route=ferry` segment */
+  hasFerry: boolean;
+  /** Number of distinct contiguous ferry crossings along the route */
+  ferryCount: number;
+  /** Total distance (km) spent on ferry segments */
+  ferryDistanceKm: number;
+}
+
 export type RouteQualityGrade = 'A' | 'B' | 'C' | 'D';
 
 export interface RouteQualityReport {
@@ -95,6 +104,7 @@ export interface RouteQualityReport {
   civilization?: RouteCivilizationMetrics;
   smoothness?: RouteSmoothnessMetrics;
   geometry?: RouteGeometryMetrics;
+  ferry?: RouteFerryMetrics;
   summary: string;
 }
 
@@ -378,6 +388,52 @@ export function analyzeRouteCivilization(messages: unknown[]): RouteCivilization
     signalsPer10Km,
     outerSignalsPer10Km,
     scenicScore,
+  };
+}
+
+/**
+ * Extracts OSM `route=ferry` crossing metrics from BRouter GeoJSON `messages`.
+ * Works across all BRouter profiles since `route=ferry` is included in standard `WayTags`.
+ */
+export function analyzeRouteFerries(messages: unknown[]): RouteFerryMetrics {
+  const empty: RouteFerryMetrics = {
+    hasFerry: false,
+    ferryCount: 0,
+    ferryDistanceKm: 0,
+  };
+  if (!Array.isArray(messages) || messages.length < 2) return empty;
+  const header = messages[0];
+  if (!Array.isArray(header)) return empty;
+
+  const idxDist = header.indexOf('Distance');
+  const idxWayTags = header.indexOf('WayTags');
+  if (idxDist === -1 || idxWayTags === -1) return empty;
+
+  let ferryCount = 0;
+  let ferryM = 0;
+  let inFerry = false;
+
+  for (let i = 1; i < messages.length; i++) {
+    const row = messages[i];
+    if (!Array.isArray(row)) continue;
+    const dist = Number(row[idxDist]) || 0;
+    const wt = String(row[idxWayTags] || '');
+    const isFerry = /(?:^|\s)route=ferry(?:\s|$)/i.test(wt);
+    if (isFerry) {
+      if (!inFerry) {
+        ferryCount++;
+        inFerry = true;
+      }
+      if (dist > 0) ferryM += dist;
+    } else {
+      inFerry = false;
+    }
+  }
+
+  return {
+    hasFerry: ferryCount > 0,
+    ferryCount,
+    ferryDistanceKm: Math.round((ferryM / 1000) * 100) / 100,
   };
 }
 
@@ -707,7 +763,9 @@ export function evaluateRouteQuality(
   civilization?: RouteCivilizationMetrics,
   smoothness?: RouteSmoothnessMetrics,
   geometry?: RouteGeometryMetrics,
-  unknownSurfacePct?: number
+  unknownSurfacePct?: number,
+  ferry?: RouteFerryMetrics,
+  avoidFerries = true
 ): RouteQualityReport {
   const criteria = ROUTE_QUALITY_CRITERIA[bikeType];
   const metrics = computeSurfaceMetrics(surfaces, unknownSurfacePct);
@@ -716,14 +774,20 @@ export function evaluateRouteQuality(
   if (metrics.totalM <= 0) {
     return {
       bikeType,
-      passed: true,
-      score: 75,
-      grade: 'B',
-      violations: [],
+      passed: !(avoidFerries && ferry?.hasFerry),
+      score: avoidFerries && ferry?.hasFerry ? 35 : 75,
+      grade: avoidFerries && ferry?.hasFerry ? 'D' : 'B',
+      violations:
+        avoidFerries && ferry?.hasFerry
+          ? [
+              `Contains ${ferry.ferryCount} ferry ${ferry.ferryCount === 1 ? 'crossing' : 'crossings'} (${ferry.ferryDistanceKm.toFixed(1)} km)`,
+            ]
+          : [],
       metrics,
       civilization,
       smoothness,
       geometry,
+      ferry,
       summary: `${criteria.label} · surface metadata unavailable`,
     };
   }
@@ -837,6 +901,15 @@ export function evaluateRouteQuality(
     }
   }
 
+  // Ferry avoidance check: strongly fail/penalize ferry crossings when avoidFerries is ON;
+  // neutral (no penalty) when user explicitly allows ferries.
+  if (avoidFerries && ferry?.hasFerry) {
+    violations.push(
+      `Contains ${ferry.ferryCount} ferry ${ferry.ferryCount === 1 ? 'crossing' : 'crossings'} (${ferry.ferryDistanceKm.toFixed(1)} km)`
+    );
+    penalty += 45 + ferry.ferryCount * 10;
+  }
+
   // Mild zig-zag turn density penalty
   if (smoothness && smoothness.turnsPer10Km > 18) {
     penalty += Math.min(10, (smoothness.turnsPer10Km - 18) * 1.1);
@@ -857,6 +930,9 @@ export function evaluateRouteQuality(
       : `${criteria.label} ${grade} · ${metrics.offroadPct.toFixed(0)}% gravel/trail, ${metrics.asphaltPct.toFixed(0)}% asphalt`;
 
   const extras: string[] = [];
+  if (ferry?.hasFerry) {
+    extras.push(`Ferry (${ferry.ferryDistanceKm.toFixed(1)} km)`);
+  }
   if (geometry && geometry.overlapPct > 5) {
     extras.push(`Overlap ${geometry.overlapPct.toFixed(0)}%`);
   }
@@ -880,6 +956,7 @@ export function evaluateRouteQuality(
     civilization,
     smoothness,
     geometry,
+    ferry,
     summary,
   };
 }
@@ -896,13 +973,23 @@ export function computeCompositeRouteScore(params: {
   ascentM: number;
   elevationPref: ElevationPreference;
   bikeType: BikeType;
+  avoidFerries?: boolean;
 }): number {
-  const { quality, distKm, targetDistKm, ascentM, elevationPref, bikeType } = params;
+  const {
+    quality,
+    distKm,
+    targetDistKm,
+    ascentM,
+    elevationPref,
+    bikeType,
+    avoidFerries = true,
+  } = params;
   const qScore = quality?.score ?? 70;
 
   const distErr = Math.abs(distKm - targetDistKm) / Math.max(targetDistKm, 1);
   // Lose passedBonus on severe distance misses (> 25%) so a +60% outlier never beats an on-target route
   const passedBonus = quality?.passed && distErr <= 0.25 ? 18 : 0;
+  const ferryPen = avoidFerries && quality?.ferry?.hasFerry ? 140 : 0;
 
   const geom = quality?.geometry;
   const geomScore = geom?.geometryScore ?? 75;
@@ -977,6 +1064,7 @@ export function computeCompositeRouteScore(params: {
     highTrafficPen -
     signalDensityPen -
     turnDensityPen -
+    ferryPen -
     distPen +
     elevAdj
   );
@@ -985,7 +1073,8 @@ export function computeCompositeRouteScore(params: {
 /**
  * Guard deciding whether a fallback BRouter profile (e.g. fastbike-lowtraffic -> fastbike,
  * or gravel -> mtb) is genuinely better than the primary route.
- * Prevents trading tiny off-road savings for massive highway traffic or heavy overlap.
+ * Prevents trading tiny off-road savings for massive highway traffic, heavy overlap,
+ * or silently introducing a ferry when `avoidFerries` is enabled.
  */
 export function shouldAcceptFallbackRoute(params: {
   primary: { quality?: RouteQualityReport; distKm: number; ascentM: number };
@@ -993,10 +1082,26 @@ export function shouldAcceptFallbackRoute(params: {
   targetDistKm: number;
   elevationPref: ElevationPreference;
   bikeType: BikeType;
+  avoidFerries?: boolean;
 }): boolean {
-  const { primary, fallback, targetDistKm, elevationPref, bikeType } = params;
+  const {
+    primary,
+    fallback,
+    targetDistKm,
+    elevationPref,
+    bikeType,
+    avoidFerries = true,
+  } = params;
   const pQ = primary.quality;
   const fQ = fallback.quality;
+
+  const pHasFerry = Boolean(pQ?.ferry?.hasFerry);
+  const fHasFerry = Boolean(fQ?.ferry?.hasFerry);
+
+  // When avoidFerries is enabled, NEVER trade a ferry-free route for one with a ferry!
+  if (avoidFerries && !pHasFerry && fHasFerry) {
+    return false;
+  }
 
   const pTraffic = pQ?.civilization?.highTrafficPct ?? 0;
   const fTraffic = fQ?.civilization?.highTrafficPct ?? 0;
@@ -1004,6 +1109,14 @@ export function shouldAcceptFallbackRoute(params: {
   const fOffroad = fQ?.metrics.offroadPct ?? 0;
   const pOverlap = pQ?.geometry?.overlapPct ?? 0;
   const fOverlap = fQ?.geometry?.overlapPct ?? 0;
+
+  // When avoidFerries is enabled and primary has a ferry while fallback eliminates it cleanly, accept it
+  if (avoidFerries && pHasFerry && !fHasFerry) {
+    const fDistErr = Math.abs(fallback.distKm - targetDistKm) / Math.max(targetDistKm, 1);
+    if (fOverlap <= 35 && fDistErr <= 0.3) {
+      return true;
+    }
+  }
 
   // Reject road fallback if it dumps the route onto heavy highways (+12% highTraffic) for minimal off-road gain (<2.5%)
   if (
@@ -1026,6 +1139,7 @@ export function shouldAcceptFallbackRoute(params: {
     ascentM: primary.ascentM,
     elevationPref,
     bikeType,
+    avoidFerries,
   });
   const fComposite = computeCompositeRouteScore({
     quality: fQ,
@@ -1034,6 +1148,7 @@ export function shouldAcceptFallbackRoute(params: {
     ascentM: fallback.ascentM,
     elevationPref,
     bikeType,
+    avoidFerries,
   });
 
   // Require real improvement in holistic composite score (not just surface score alone)

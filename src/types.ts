@@ -81,6 +81,8 @@ export interface RouteRequestConfig {
   includePois: boolean;
   windAware: boolean;
   avoidCities?: boolean;
+  /** Avoid ferry crossings (default true) */
+  avoidFerries?: boolean;
   /** Optional 8-way compass direction override for round-trip loops (null/undefined = Auto) */
   preferredDirection?: CompassDirection | null;
   /** Internal/benchmark hook to evaluate purely generic global routing without DE regional anchors */

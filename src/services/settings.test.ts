@@ -16,6 +16,7 @@ describe('settings service', () => {
     expect(loadAppSettings()).toEqual(DEFAULT_APP_SETTINGS);
     expect(DEFAULT_APP_SETTINGS.photosEnabled).toBe(true);
     expect(DEFAULT_APP_SETTINGS.defaultAvoidCities).toBe(true);
+    expect(DEFAULT_APP_SETTINGS.defaultAvoidFerries).toBe(true);
 
     window.localStorage.setItem(SETTINGS_STORAGE_KEY, '{broken-json');
     expect(loadAppSettings()).toEqual(DEFAULT_APP_SETTINGS);
@@ -29,6 +30,7 @@ describe('settings service', () => {
       defaultBikeType: 'gravel',
       defaultElevationPref: 'hilly',
       defaultAvoidCities: false,
+      defaultAvoidFerries: false,
       defaultWindAware: false,
     });
 
@@ -36,12 +38,13 @@ describe('settings service', () => {
     expect(saved.defaultTargetDistKm).toBe(75);
     expect(saved.defaultBikeType).toBe('gravel');
     expect(saved.defaultAvoidCities).toBe(false);
+    expect(saved.defaultAvoidFerries).toBe(false);
 
     const reloaded = loadAppSettings();
     expect(reloaded).toEqual(saved);
   });
 
-  it('clamps and sanitizes out-of-range or invalid persisted fields', () => {
+  it('clamps and sanitizes out-of-range or invalid persisted fields and defaults legacy missing defaultAvoidFerries to true', () => {
     window.localStorage.setItem(
       SETTINGS_STORAGE_KEY,
       JSON.stringify({
@@ -58,6 +61,7 @@ describe('settings service', () => {
     expect(loaded.defaultBikeType).toBe('race');
     expect(loaded.defaultElevationPref).toBe('rolling');
     expect(loaded.defaultAvoidCities).toBe(true);
+    expect(loaded.defaultAvoidFerries).toBe(true);
   });
 
   it('restores factory defaults via resetAppSettings', () => {

@@ -14,6 +14,7 @@ export interface AppSettings {
   defaultIncludePois: boolean;
   defaultWindAware: boolean;
   defaultAvoidCities: boolean;
+  defaultAvoidFerries: boolean;
 }
 
 export const DEFAULT_APP_SETTINGS: AppSettings = {
@@ -26,6 +27,7 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   defaultIncludePois: true,
   defaultWindAware: true,
   defaultAvoidCities: true,
+  defaultAvoidFerries: true,
 };
 
 const VALID_MODES: RouteMode[] = ['roundtrip', 'point_to_point'];
@@ -72,6 +74,10 @@ function sanitizeSettings(raw: unknown): AppSettings {
       typeof obj.defaultAvoidCities === 'boolean'
         ? obj.defaultAvoidCities
         : DEFAULT_APP_SETTINGS.defaultAvoidCities,
+    defaultAvoidFerries:
+      typeof obj.defaultAvoidFerries === 'boolean'
+        ? obj.defaultAvoidFerries
+        : DEFAULT_APP_SETTINGS.defaultAvoidFerries,
   };
 }
 

@@ -5,6 +5,7 @@ import {
   Mountain,
   RotateCcw,
   Settings,
+  Ship,
   Trees,
   Wind,
   X,
@@ -223,6 +224,20 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 aria-label="Avoid cities by default"
                 checked={settings.defaultAvoidCities}
                 onChange={(e) => patch('defaultAvoidCities', e.target.checked)}
+                className="accent-sky-500 w-4 h-4 shrink-0"
+              />
+            </label>
+
+            <label className="flex items-center justify-between gap-2 bg-slate-950/70 border border-slate-800 rounded-xl px-3 py-2 cursor-pointer">
+              <span className="text-xs text-slate-300 flex items-center gap-1.5">
+                <Ship className="w-3.5 h-3.5 text-cyan-400" />
+                <span>Avoid Ferries by Default</span>
+              </span>
+              <input
+                type="checkbox"
+                aria-label="Avoid ferries by default"
+                checked={settings.defaultAvoidFerries}
+                onChange={(e) => patch('defaultAvoidFerries', e.target.checked)}
                 className="accent-sky-500 w-4 h-4 shrink-0"
               />
             </label>

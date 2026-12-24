@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   analyzeRouteCivilization,
+  analyzeRouteFerries,
   analyzeRouteGeometry,
   analyzeRouteSmoothness,
   classifySurfaceTag,
@@ -675,5 +676,132 @@ describe('evaluateRouteQuality — strict 4-category criteria', () => {
     const sustainedGeom = analyzeRouteGeometry(sustainedCoords, sustainedCum)!;
     expect(sustainedGeom.parallelCorridorPct!).toBeGreaterThan(70);
     expect(sustainedGeom.overlapPct).toBeGreaterThan(35);
+  });
+
+  it('detects route=ferry segments, penalizes when avoidFerries is enabled, stays neutral when disabled, and protects fallback swaps', () => {
+    const messagesWithFerries = [
+      ['Longitude', 'Latitude', 'Distance', 'WayTags', 'NodeTags'],
+      ['9.18', '48.86', '5000', 'highway=secondary surface=asphalt', ''],
+      ['9.19', '48.87', '450', 'route=ferry motor_vehicle=yes', ''],
+      ['9.20', '48.87', '350', 'route=ferry bicycle=yes', ''],
+      ['9.21', '48.88', '4000', 'highway=tertiary surface=asphalt', ''],
+      ['9.22', '48.89', '600', 'route=ferry', ''],
+      ['9.23', '48.90', '3000', 'highway=unclassified surface=asphalt', ''],
+    ];
+
+    const ferry = analyzeRouteFerries(messagesWithFerries);
+    expect(ferry.hasFerry).toBe(true);
+    expect(ferry.ferryCount).toBe(2); // two contiguous rows merge into crossing #1, plus crossing #2
+    expect(ferry.ferryDistanceKm).toBe(1.4);
+
+    const noFerry = analyzeRouteFerries([
+      ['Longitude', 'Latitude', 'Distance', 'WayTags', 'NodeTags'],
+      ['9.18', '48.86', '8000', 'highway=secondary surface=asphalt', ''],
+    ]);
+    expect(noFerry).toEqual({ hasFerry: false, ferryCount: 0, ferryDistanceKm: 0 });
+
+    const cleanSurfaces = makeSurfaces({ asphalt: 98, paved: 2 });
+    const ferryQualityAvoid = evaluateRouteQuality(
+      cleanSurfaces,
+      'race',
+      undefined,
+      undefined,
+      undefined,
+      0,
+      ferry,
+      true
+    );
+    expect(ferryQualityAvoid.passed).toBe(false);
+    expect(ferryQualityAvoid.violations.some((v) => /ferry crossing/i.test(v))).toBe(true);
+    expect(ferryQualityAvoid.ferry).toEqual(ferry);
+
+    const ferryQualityAllowed = evaluateRouteQuality(
+      cleanSurfaces,
+      'race',
+      undefined,
+      undefined,
+      undefined,
+      0,
+      ferry,
+      false
+    );
+    expect(ferryQualityAllowed.passed).toBe(true);
+    expect(ferryQualityAllowed.violations).toHaveLength(0);
+
+    const cleanQuality = evaluateRouteQuality(
+      cleanSurfaces,
+      'race',
+      undefined,
+      undefined,
+      undefined,
+      0,
+      noFerry,
+      true
+    );
+
+    const scoreClean = computeCompositeRouteScore({
+      quality: cleanQuality,
+      distKm: 40,
+      targetDistKm: 40,
+      ascentM: 300,
+      elevationPref: 'rolling',
+      bikeType: 'race',
+      avoidFerries: true,
+    });
+    const scoreFerryAvoid = computeCompositeRouteScore({
+      quality: ferryQualityAvoid,
+      distKm: 40,
+      targetDistKm: 40,
+      ascentM: 300,
+      elevationPref: 'rolling',
+      bikeType: 'race',
+      avoidFerries: true,
+    });
+    const scoreFerryAllowed = computeCompositeRouteScore({
+      quality: ferryQualityAllowed,
+      distKm: 40,
+      targetDistKm: 40,
+      ascentM: 300,
+      elevationPref: 'rolling',
+      bikeType: 'race',
+      avoidFerries: false,
+    });
+
+    expect(scoreClean).toBeGreaterThan(scoreFerryAvoid + 120);
+    expect(scoreFerryAllowed).toBeCloseTo(scoreClean, 5);
+
+    // Fallback guard: NEVER trade ferry-free primary for a fallback containing a ferry when avoidFerries=true
+    const worseSurfaceNoFerry = evaluateRouteQuality(
+      makeSurfaces({ asphalt: 88, gravel: 12 }),
+      'race',
+      undefined,
+      undefined,
+      undefined,
+      0,
+      noFerry,
+      true
+    );
+    expect(
+      shouldAcceptFallbackRoute({
+        primary: { quality: worseSurfaceNoFerry, distKm: 40, ascentM: 300 },
+        fallback: { quality: ferryQualityAvoid, distKm: 40, ascentM: 300 },
+        targetDistKm: 40,
+        elevationPref: 'rolling',
+        bikeType: 'race',
+        avoidFerries: true,
+      })
+    ).toBe(false);
+
+    // Fallback guard: DOES accept ferry-free fallback when primary contained a ferry
+    expect(
+      shouldAcceptFallbackRoute({
+        primary: { quality: ferryQualityAvoid, distKm: 40, ascentM: 300 },
+        fallback: { quality: cleanQuality, distKm: 41, ascentM: 310 },
+        targetDistKm: 40,
+        elevationPref: 'rolling',
+        bikeType: 'race',
+        avoidFerries: true,
+      })
+    ).toBe(true);
   });
 });

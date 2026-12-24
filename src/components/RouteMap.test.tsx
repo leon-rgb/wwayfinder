@@ -25,9 +25,13 @@ const leafletMocks = vi.hoisted(() => {
   };
   const polylineCalls: { latlngs: [number, number][]; opts: Record<string, unknown> }[] = [];
   const polyline = vi.fn((latlngs: [number, number][], opts: Record<string, unknown>) => {
-    polylineCalls.push({ latlngs, opts });
+    const rec = { latlngs, opts };
+    polylineCalls.push(rec);
     const line = {
-      addTo: () => line,
+      addTo: (grp?: { members?: unknown[] }) => {
+        grp?.members?.push({ type: 'polyline', ...rec });
+        return line;
+      },
       on: vi.fn(),
       getBounds: () => mockBounds,
     };
@@ -916,5 +920,97 @@ describe('RouteMap', () => {
     expect(startOnlyPopup.textContent).toContain('At least 2 waypoints required');
     fireEvent.click(startBtn);
     expect(onRemoveWaypoint).not.toHaveBeenCalled();
+  });
+
+  it('renders non-interactive zoom highlight overlay only when zoomed AND toggle is enabled, and cleans up on toggle/reset/route change', () => {
+    mockWidth = 800;
+    mockHeight = 600;
+
+    const track: [number, number, number][] = [
+      [9.18, 48.86, 200],
+      [9.19, 48.87, 230],
+      [9.20, 48.88, 270],
+      [9.21, 48.89, 250],
+    ];
+    const trackCumDist = [0, 1.5, 3.0, 4.5];
+
+    const baseProps = {
+      coords: track,
+      coordSurfaces: ['asphalt', 'asphalt', 'asphalt', 'asphalt'] as any,
+      cumDistKm: trackCumDist,
+      selectedSurface: null,
+      waypoints: WAYPOINTS,
+      pois: [],
+      hoverIndex: null,
+      onHoverIndex: vi.fn(),
+      addMode: false,
+      onToggleAddMode: vi.fn(),
+      onMapClickAdd: vi.fn(),
+      onMoveWaypoint: vi.fn(),
+      onAddPoiWaypoint: vi.fn(),
+      isVisible: true,
+    };
+
+    // 1. Zoom range present, but toggle OFF -> highlight layer stays empty
+    const { rerender } = render(
+      <RouteMap
+        {...baseProps}
+        highlightedRange={{ startKm: 1.0, endKm: 3.2, climbId: 'climb-1' }}
+        showZoomHighlight={false}
+      />
+    );
+    // Layer order: 0=route, 1=direction, 2=highlight, 3=poi, 4=stop, 5=photo, 6=wp, 7=zoomHighlight
+    const zoomHighlightLayer = leafletMocks.createdGroups[7];
+    expect(zoomHighlightLayer.members).toHaveLength(0);
+
+    // 2. Toggle ON + active zoom range -> draws 2 non-interactive polylines + 2 non-interactive endpoint markers
+    rerender(
+      <RouteMap
+        {...baseProps}
+        highlightedRange={{ startKm: 1.0, endKm: 3.2, climbId: 'climb-1' }}
+        showZoomHighlight={true}
+      />
+    );
+    expect(zoomHighlightLayer.members).toHaveLength(4);
+    const polyMembers = (zoomHighlightLayer.members as any[]).filter((m) => m.type === 'polyline');
+    const markerMembers = (zoomHighlightLayer.members as any[]).filter((m) => m.type !== 'polyline');
+    expect(polyMembers).toHaveLength(2);
+    expect(markerMembers).toHaveLength(2);
+    for (const p of polyMembers) {
+      expect(p.opts.interactive).toBe(false);
+    }
+    for (const m of markerMembers) {
+      expect(m.options.interactive).toBe(false);
+      expect(m.options.keyboard).toBe(false);
+      expect(m.options.zIndexOffset).toBeLessThan(200);
+    }
+
+    // 3. Toggle OFF clears layer completely
+    rerender(
+      <RouteMap
+        {...baseProps}
+        highlightedRange={{ startKm: 1.0, endKm: 3.2, climbId: 'climb-1' }}
+        showZoomHighlight={false}
+      />
+    );
+    expect(zoomHighlightLayer.members).toHaveLength(0);
+
+    // 4. Reset zoom (highlightedRange=null) with toggle ON also keeps layer empty
+    rerender(
+      <RouteMap {...baseProps} highlightedRange={null} showZoomHighlight={true} />
+    );
+    expect(zoomHighlightLayer.members).toHaveLength(0);
+
+    // 5. Route clear (coords=[]) clears highlight cleanly
+    rerender(
+      <RouteMap
+        {...baseProps}
+        coords={[]}
+        cumDistKm={[]}
+        highlightedRange={{ startKm: 1.0, endKm: 3.2 }}
+        showZoomHighlight={true}
+      />
+    );
+    expect(zoomHighlightLayer.members).toHaveLength(0);
   });
 });

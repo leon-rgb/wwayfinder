@@ -1,7 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import {
+  buildClimbZoomRange,
+  computeRangeStats,
   computeSmoothedGradients,
   countSteepRampsFromGrades,
+  detectClimbs,
   formatGradientPct,
   getGradientBand,
   GRADIENT_BANDS,
@@ -158,5 +161,104 @@ describe('elevationGradient utility', () => {
     expect(formatGradientPct(Number.NaN)).toBe('0.0%');
 
     expect(countSteepRampsFromGrades([2, 8.5, 9.2, 6.0, 8.1, 4.0, 8.4])).toBe(2);
+  });
+});
+
+describe('detectClimbs, buildClimbZoomRange, and computeRangeStats', () => {
+  function buildTrackFromProfile(
+    totalKm: number,
+    stepM: number,
+    eleAtKm: (km: number) => number
+  ): { coords: [number, number, number][]; cumDistKm: number[] } {
+    const coords: [number, number, number][] = [];
+    const cumDistKm: number[] = [];
+    const steps = Math.round((totalKm * 1000) / stepM);
+    for (let i = 0; i <= steps; i++) {
+      const km = (i * stepM) / 1000;
+      coords.push([9.0 + km * 0.01, 48.0, eleAtKm(km)]);
+      cumDistKm.push(km);
+    }
+    return { coords, cumDistKm };
+  }
+
+  it('returns 0 climbs on flat tracks and noisy single-point spikes', () => {
+    const flat = buildTrackFromProfile(5.0, 20, () => 250);
+    expect(detectClimbs(flat.coords, flat.cumDistKm)).toEqual([]);
+
+    // Noisy single-point +6 m spikes every 500 m on flat road -> 0 climbs
+    const noisy = buildTrackFromProfile(4.0, 10, (km) =>
+      Math.abs((km * 1000) % 500) < 5 ? 256 : 250
+    );
+    expect(detectClimbs(noisy.coords, noisy.cumDistKm)).toEqual([]);
+  });
+
+  it('detects a single notable climb and builds buffered zoom range & range stats', () => {
+    // 1.0 km flat -> 1.2 km @ 6% (+72 m) -> 1.0 km flat
+    const { coords, cumDistKm } = buildTrackFromProfile(3.2, 20, (km) => {
+      if (km <= 1.0) return 200;
+      if (km <= 2.2) return 200 + (km - 1.0) * 60;
+      return 272;
+    });
+
+    const climbs = detectClimbs(coords, cumDistKm);
+    expect(climbs).toHaveLength(1);
+    expect(climbs[0].label).toBe('C1');
+    expect(climbs[0].distKm).toBeGreaterThanOrEqual(1.0);
+    expect(climbs[0].ascentM).toBeGreaterThanOrEqual(65);
+    expect(climbs[0].avgGradePct).toBeCloseTo(6.0, 0);
+
+    const zoom = buildClimbZoomRange(climbs[0], 3.2);
+    expect(zoom.climbId).toBe('climb-1');
+    expect(zoom.startKm).toBeLessThan(climbs[0].startKm);
+    expect(zoom.endKm).toBeGreaterThan(climbs[0].endKm);
+
+    const stats = computeRangeStats(coords, cumDistKm, zoom.startKm, zoom.endKm);
+    expect(stats.ascentM).toBeGreaterThanOrEqual(65);
+    expect(stats.maxGradePct).toBeCloseTo(6.0, 0);
+  });
+
+  it('merges a short flat shelf inside a climb into 1 climb while keeping 2 separate hills distinct', () => {
+    // Single mountain with a 200 m flat shelf in the middle (0.7 km @ 6% -> 0.2 km flat -> 0.7 km @ 6%)
+    const shelfTrack = buildTrackFromProfile(3.0, 20, (km) => {
+      if (km <= 0.5) return 200;
+      if (km <= 1.2) return 200 + (km - 0.5) * 60; // +42 m
+      if (km <= 1.4) return 242; // 200 m flat shelf
+      if (km <= 2.1) return 242 + (km - 1.4) * 60; // +42 m -> 284 m
+      return 284;
+    });
+    const mergedClimbs = detectClimbs(shelfTrack.coords, shelfTrack.cumDistKm);
+    expect(mergedClimbs).toHaveLength(1);
+    expect(mergedClimbs[0].ascentM).toBeGreaterThanOrEqual(78);
+
+    // Two distinct hills separated by a 1.0 km descent (-40 m)
+    const twoHills = buildTrackFromProfile(5.0, 20, (km) => {
+      if (km <= 0.5) return 200;
+      if (km <= 1.3) return 200 + (km - 0.5) * 60; // Hill 1: +48 m -> 248
+      if (km <= 2.3) return 248 - (km - 1.3) * 40; // Descent: -40 m -> 208
+      if (km <= 3.3) return 208 + (km - 2.3) * 70; // Hill 2: +70 m -> 278
+      return 278;
+    });
+    const separateClimbs = detectClimbs(twoHills.coords, twoHills.cumDistKm);
+    expect(separateClimbs).toHaveLength(2);
+    expect(separateClimbs[0].label).toBe('C1');
+    expect(separateClimbs[1].label).toBe('C2');
+    expect(separateClimbs[0].startKm).toBeLessThan(separateClimbs[1].startKm);
+  });
+
+  it('supports negative (below-sea-level) climbs and safely ignores missing/NaN elevation data', () => {
+    const belowSea = buildTrackFromProfile(2.5, 20, (km) => {
+      if (km <= 0.5) return -50;
+      if (km <= 1.7) return -50 + (km - 0.5) * 55; // +66 m to +16 m
+      return 16;
+    });
+    const climbs = detectClimbs(belowSea.coords, belowSea.cumDistKm);
+    expect(climbs).toHaveLength(1);
+    expect(climbs[0].ascentM).toBeGreaterThanOrEqual(60);
+
+    const invalidCoords: [number, number, number][] = [
+      [9.0, 48.0, Number.NaN],
+      [9.02, 48.0, Number.NaN],
+    ];
+    expect(detectClimbs(invalidCoords, [0, 2.0])).toEqual([]);
   });
 });

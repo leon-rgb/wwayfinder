@@ -85,7 +85,7 @@ describe('ElevationProfile', () => {
 
   it('displays active hover readout with signed gradient % and forwards pointer hover index', () => {
     const onHoverIndex = vi.fn();
-    const { container } = render(
+    render(
       <ElevationProfile
         coords={COORDS}
         coordSurfaces={SURFACES_PER_COORD}
@@ -102,7 +102,7 @@ describe('ElevationProfile', () => {
     expect(screen.getByTestId('elevation-hover-grade').textContent).toMatch(/^[+-]?\d+\.\d%$/);
     expect(screen.getByText('Gravel')).toBeTruthy();
 
-    const svg = container.querySelector('svg')!;
+    const svg = screen.getByTestId('elevation-profile-svg');
     svg.getBoundingClientRect = () =>
       ({
         left: 0,
@@ -141,8 +141,8 @@ describe('ElevationProfile', () => {
     );
 
     // Strictly ONE SVG elevation graph (no second separate gradient chart)
-    const svgs = container.querySelectorAll('svg');
-    expect(svgs).toHaveLength(1);
+    const chartSvgs = container.querySelectorAll('[data-testid="elevation-profile-svg"]');
+    expect(chartSvgs).toHaveLength(1);
 
     // Horizontal linearGradients along x-axis for both stroke and area fill
     const linearGrads = container.querySelectorAll('linearGradient');
@@ -191,5 +191,89 @@ describe('ElevationProfile', () => {
     const descentGrade = screen.getByTestId('elevation-hover-grade');
     expect(descentGrade.textContent).toBe('-6.0%');
     expect(descentGrade.className).toContain('text-emerald-400');
+  });
+
+  it('supports climb chip zoom, manual drag-brushing, mini-click guard, Reset zoom, and accurate original hover km', () => {
+    // 5.0 km route with a clear 1.2 km @ 6% climb between 1.0 km and 2.2 km
+    const coords: [number, number, number][] = [];
+    const coordSurfaces: SurfaceCategory[] = [];
+    const cumDistKm: number[] = [];
+    for (let i = 0; i <= 250; i++) {
+      const km = i * 0.02;
+      let ele = 200;
+      if (km > 1.0 && km <= 2.2) ele = 200 + (km - 1.0) * 60;
+      else if (km > 2.2) ele = 272;
+      coords.push([9.0 + km * 0.01, 48.0, ele]);
+      coordSurfaces.push('asphalt');
+      cumDistKm.push(km);
+    }
+
+    const onHoverIndex = vi.fn();
+    render(
+      <ElevationProfile
+        coords={coords}
+        coordSurfaces={coordSurfaces}
+        cumDistKm={cumDistKm}
+        surfaces={SURFACE_BREAKDOWN}
+        hoverIndex={null}
+        onHoverIndex={onHoverIndex}
+        selectedSurface={null}
+        onSelectSurface={vi.fn()}
+      />
+    );
+
+    // 1. Climb chip detected and zooms in on click
+    const chip = screen.getByTestId('climb-chip-climb-1');
+    expect(chip.textContent).toContain('C1');
+    fireEvent.click(chip);
+
+    expect(screen.getByTestId('elevation-zoom-bar')).toBeTruthy();
+    expect(screen.getByTestId('elevation-zoom-stats').textContent).toMatch(/↑\d+ m/);
+    expect(screen.getByTestId('elevation-axis-start').textContent).not.toBe('0.0 km');
+    expect(screen.getByTestId('elevation-axis-end').textContent).not.toBe('5.0 km');
+
+    // Hovering midpoint of zoomed SVG maps back to original track coordinate inside the climb (not km 0!)
+    const svg = screen.getByTestId('elevation-profile-svg');
+    svg.getBoundingClientRect = () =>
+      ({
+        left: 0,
+        top: 0,
+        width: 440,
+        height: 128,
+        right: 440,
+        bottom: 128,
+        x: 0,
+        y: 0,
+        toJSON: () => {},
+      }) as DOMRect;
+
+    onHoverIndex.mockClear();
+    fireEvent.mouseMove(svg, { clientX: 233 }); // center of plot area [38..428]
+    const hoveredIdx = onHoverIndex.mock.calls[0]?.[0];
+    expect(typeof hoveredIdx).toBe('number');
+    expect(cumDistKm[hoveredIdx]).toBeGreaterThan(1.0);
+    expect(cumDistKm[hoveredIdx]).toBeLessThan(2.3);
+
+    // 2. Reset zoom restores full 0.0 km .. 5.0 km view
+    fireEvent.click(screen.getByTestId('elevation-reset-zoom'));
+    expect(screen.queryByTestId('elevation-zoom-bar')).toBeNull();
+    expect(screen.getByTestId('elevation-axis-start').textContent).toBe('0.0 km');
+    expect(screen.getByTestId('elevation-axis-end').textContent).toBe('5.0 km');
+
+    // 3. Mini-click (< 10 px drag) does NOT trigger zoom
+    fireEvent.pointerDown(svg, { pointerId: 1, button: 0, pointerType: 'mouse', clientX: 150 });
+    fireEvent.pointerMove(svg, { pointerId: 1, pointerType: 'mouse', clientX: 154 });
+    fireEvent.pointerUp(svg, { pointerId: 1, pointerType: 'mouse', clientX: 154 });
+    expect(screen.queryByTestId('elevation-zoom-bar')).toBeNull();
+
+    // 4. Manual drag-brushing (>= 10 px & >= 0.2 km) zooms into brushed range
+    fireEvent.pointerDown(svg, { pointerId: 2, button: 0, pointerType: 'mouse', clientX: 116 });
+    fireEvent.pointerMove(svg, { pointerId: 2, pointerType: 'mouse', clientX: 272 });
+    expect(screen.getByTestId('elevation-brush-rect')).toBeTruthy();
+    fireEvent.pointerUp(svg, { pointerId: 2, pointerType: 'mouse', clientX: 272 });
+
+    expect(screen.getByTestId('elevation-zoom-bar')).toBeTruthy();
+    expect(screen.getByTestId('elevation-axis-start').textContent).toBe('1.0 km');
+    expect(screen.getByTestId('elevation-axis-end').textContent).toBe('3.0 km');
   });
 });

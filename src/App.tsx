@@ -121,6 +121,7 @@ import { RouteMap } from './components/RouteMap';
 import { AddWaypointSearch } from './components/AddWaypointSearch';
 import { CompassDirectionPicker } from './components/CompassDirectionPicker';
 import { ElevationProfile, type SurfaceFilter } from './components/ElevationProfile';
+import type { ElevationRange } from './utils/elevationGradient';
 import { ExportModal } from './components/ExportModal';
 import { ImportSharedRouteModal } from './components/ImportSharedRouteModal';
 import {
@@ -287,6 +288,31 @@ export default function App() {
   const [addMode, setAddMode] = useState(false);
   const [hoverIndex, setHoverIndex] = useState<number | null>(null);
   const [selectedSurface, setSelectedSurface] = useState<SurfaceFilter | null>(null);
+  const [elevationZoomState, setElevationZoomState] = useState<{
+    coordsRef: [number, number, number][];
+    range: ElevationRange;
+  } | null>(null);
+  const [highlightZoomOnMap, setHighlightZoomOnMap] = useState(false);
+  const [fitHighlightSeq, setFitHighlightSeq] = useState(0);
+
+  // Derived active zoom range automatically resets on any route change, Reverse, Undo, or Clear
+  const activeElevationZoom =
+    route && elevationZoomState?.coordsRef === route.coords ? elevationZoomState.range : null;
+
+  const handleElevationZoomChange = useCallback(
+    (next: ElevationRange | null) => {
+      if (!route || !next) {
+        setElevationZoomState(null);
+        return;
+      }
+      setElevationZoomState({ coordsRef: route.coords, range: next });
+      // Gently fit map only when clicking a climb chip while Highlight on map is already active
+      if (next.climbId && highlightZoomOnMap) {
+        setFitHighlightSeq((s) => s + 1);
+      }
+    },
+    [route, highlightZoomOnMap]
+  );
   const [showExport, setShowExport] = useState(false);
   const [exportFavoriteTarget, setExportFavoriteTarget] = useState<{
     id: string;
@@ -2899,6 +2925,9 @@ export default function App() {
               cumDistKm={route?.cumDistKm}
               routeMode={mode}
               selectedSurface={selectedSurface}
+              highlightedRange={activeElevationZoom}
+              showZoomHighlight={highlightZoomOnMap}
+              fitHighlightSeq={fitHighlightSeq}
               waypoints={
                 route?.waypoints ||
                 (hasStart
@@ -3086,6 +3115,11 @@ export default function App() {
               selectedSurface={selectedSurface}
               onSelectSurface={setSelectedSurface}
               steepRampCount={route.quality?.geometry?.steepRampCount}
+              zoomRange={activeElevationZoom}
+              onZoomRangeChange={handleElevationZoomChange}
+              highlightOnMap={highlightZoomOnMap}
+              onToggleHighlightOnMap={() => setHighlightZoomOnMap((v) => !v)}
+              onFitZoomedOnMap={() => setFitHighlightSeq((s) => s + 1)}
             />
           )}
         </main>

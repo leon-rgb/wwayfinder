@@ -8,6 +8,7 @@ import {
 } from '../services/poi';
 import { canRemoveWaypoint } from '../utils/waypoints';
 import type { SurfaceFilter } from './ElevationProfile';
+import type { ElevationRange } from '../utils/elevationGradient';
 import { computeDirectionArrows } from '../utils/directionArrows';
 import {
   ArrowLeftRight,
@@ -267,12 +268,58 @@ function getStopVisualStyle(poiCategory: POI['category'], stopCategory: StopCate
   };
 }
 
+function extractLatLngSliceByKm(
+  coords: readonly [number, number, number][],
+  cumDistKm: readonly number[],
+  startKm: number,
+  endKm: number
+): [number, number][] {
+  const n = Math.min(coords.length, cumDistKm.length);
+  if (n < 2) return [];
+  const totalKm = cumDistKm[n - 1] ?? 0;
+  const sKm = Math.max(0, Math.min(totalKm, startKm));
+  const eKm = Math.max(sKm, Math.min(totalKm, endKm));
+  if (eKm - sKm <= 1e-4) return [];
+
+  const interpLatLng = (targetKm: number): [number, number] => {
+    if (targetKm <= (cumDistKm[0] ?? 0)) return [coords[0][1], coords[0][0]];
+    if (targetKm >= totalKm) return [coords[n - 1][1], coords[n - 1][0]];
+    let lo = 0;
+    let hi = n - 1;
+    while (hi - lo > 1) {
+      const mid = (lo + hi) >> 1;
+      if (cumDistKm[mid] <= targetKm) lo = mid;
+      else hi = mid;
+    }
+    const d0 = cumDistKm[lo];
+    const d1 = cumDistKm[hi];
+    const t = d1 > d0 ? (targetKm - d0) / (d1 - d0) : 0;
+    return [
+      coords[lo][1] + t * (coords[hi][1] - coords[lo][1]),
+      coords[lo][0] + t * (coords[hi][0] - coords[lo][0]),
+    ];
+  };
+
+  const out: [number, number][] = [interpLatLng(sKm)];
+  for (let i = 0; i < n; i++) {
+    const km = cumDistKm[i];
+    if (km > sKm && km < eKm) {
+      out.push([coords[i][1], coords[i][0]]);
+    }
+  }
+  out.push(interpLatLng(eKm));
+  return out;
+}
+
 interface RouteMapProps {
   coords: [number, number, number][];
   coordSurfaces: SurfaceCategory[];
   cumDistKm?: number[];
   routeMode?: RouteMode;
   selectedSurface: SurfaceFilter | null;
+  highlightedRange?: ElevationRange | null;
+  showZoomHighlight?: boolean;
+  fitHighlightSeq?: number;
   waypoints: Waypoint[];
   pois: POI[];
   stopCandidates?: StopCandidate[];
@@ -329,6 +376,9 @@ export const RouteMap: React.FC<RouteMapProps> = ({
   cumDistKm,
   routeMode,
   selectedSurface,
+  highlightedRange = null,
+  showZoomHighlight = true,
+  fitHighlightSeq = 0,
   waypoints,
   pois,
   stopCandidates = [],
@@ -364,6 +414,8 @@ export const RouteMap: React.FC<RouteMapProps> = ({
   const routeLayerRef = useRef<L.LayerGroup | null>(null);
   const directionLayerRef = useRef<L.LayerGroup | null>(null);
   const highlightLayerRef = useRef<L.LayerGroup | null>(null);
+  const zoomHighlightLayerRef = useRef<L.LayerGroup | null>(null);
+  const zoomHighlightBoundsRef = useRef<L.LatLngBounds | null>(null);
   const wpLayerRef = useRef<L.LayerGroup | null>(null);
   const poiLayerRef = useRef<L.LayerGroup | null>(null);
   const stopLayerRef = useRef<L.LayerGroup | null>(null);
@@ -509,6 +561,7 @@ export const RouteMap: React.FC<RouteMapProps> = ({
     const stopLayer = L.layerGroup().addTo(map);
     const photoLayer = L.layerGroup().addTo(map);
     const wpLayer = L.layerGroup().addTo(map);
+    const zoomHighlightLayer = L.layerGroup().addTo(map);
 
     map.on('click', (e: L.LeafletMouseEvent) => {
       if (addModeRef.current) {
@@ -531,6 +584,7 @@ export const RouteMap: React.FC<RouteMapProps> = ({
     stopLayerRef.current = stopLayer;
     photoLayerRef.current = photoLayer;
     wpLayerRef.current = wpLayer;
+    zoomHighlightLayerRef.current = zoomHighlightLayer;
 
     syncMapViewport(false);
 
@@ -604,6 +658,84 @@ export const RouteMap: React.FC<RouteMapProps> = ({
     }
     flush();
   }, [selectedSurface, coords, coordSurfaces]);
+
+  // Highlight currently zoomed elevation range / climb on map (strictly non-interactive, below markers/popups)
+  useEffect(() => {
+    const layer = zoomHighlightLayerRef.current;
+    if (!layer) return;
+    layer.clearLayers();
+    zoomHighlightBoundsRef.current = null;
+
+    if (
+      !showZoomHighlight ||
+      !highlightedRange ||
+      coords.length < 2 ||
+      !cumDistKm ||
+      cumDistKm.length !== coords.length
+    ) {
+      return;
+    }
+
+    const slice = extractLatLngSliceByKm(
+      coords,
+      cumDistKm,
+      highlightedRange.startKm,
+      highlightedRange.endKm
+    );
+    if (slice.length < 2) return;
+
+    // Dark outer casing + bright sky-cyan highlight polyline (interactive: false so map clicks/drags never block)
+    L.polyline(slice, {
+      color: '#0f172a',
+      weight: 11,
+      opacity: 0.78,
+      interactive: false,
+    }).addTo(layer);
+
+    const highlightLine = L.polyline(slice, {
+      color: '#38bdf8',
+      weight: 6,
+      opacity: 0.98,
+      interactive: false,
+    }).addTo(layer);
+
+    // Subtle non-interactive start & end markers for the zoomed climb/section (below stops/waypoints)
+    const makeEndpointIcon = (bg: string, tag: 'start' | 'end') =>
+      L.divIcon({
+        className: `ww-zoom-endpoint ww-zoom-endpoint-${tag}`,
+        html: `<div style="width:12px;height:12px;border-radius:9999px;background:${bg};border:2px solid #ffffff;box-shadow:0 1px 4px rgba(15,23,42,0.7);pointer-events:none;" data-zoom-endpoint="${tag}"></div>`,
+        iconSize: [12, 12],
+        iconAnchor: [6, 6],
+      });
+
+    L.marker(slice[0], {
+      icon: makeEndpointIcon('#38bdf8', 'start'),
+      interactive: false,
+      keyboard: false,
+      zIndexOffset: 100,
+    }).addTo(layer);
+
+    L.marker(slice[slice.length - 1], {
+      icon: makeEndpointIcon('#f43f5e', 'end'),
+      interactive: false,
+      keyboard: false,
+      zIndexOffset: 100,
+    }).addTo(layer);
+
+    zoomHighlightBoundsRef.current = highlightLine.getBounds();
+  }, [showZoomHighlight, highlightedRange, coords, cumDistKm]);
+
+  // Smoothly fit map to highlighted section only on explicit user action (Fit button / climb click)
+  useEffect(() => {
+    if (!fitHighlightSeq || !showZoomHighlight || !zoomHighlightBoundsRef.current) return;
+    const map = mapRef.current;
+    if (!map) return;
+    map.fitBounds(zoomHighlightBoundsRef.current, {
+      padding: [48, 48],
+      maxZoom: 15,
+      animate: true,
+    });
+  }, [fitHighlightSeq, showZoomHighlight]);
 
   // Switch tile layer
   useEffect(() => {

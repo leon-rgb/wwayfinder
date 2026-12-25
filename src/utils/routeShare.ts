@@ -1,4 +1,4 @@
-import type { BikeType, ElevationPreference, RouteMode, Waypoint } from '../types';
+import type { ActivityMode, BikeType, ElevationPreference, RouteMode, Waypoint } from '../types';
 
 export const SHARE_CODE_PREFIX = 'WWF1.';
 
@@ -7,6 +7,7 @@ export interface SharedRoutePayload {
   mode: RouteMode;
   bikeType: BikeType;
   elevationPref: ElevationPreference;
+  activityMode?: ActivityMode;
   waypoints: Waypoint[];
 }
 
@@ -16,6 +17,7 @@ interface CompactWirePayload {
   m: 'r' | 'p';
   b: 'r' | 'a' | 'g' | 'm';
   e: 'f' | 'o' | 'h';
+  a?: 'r';
   w: ([number, number, string] | [number, number, string, 1])[];
 }
 
@@ -85,6 +87,7 @@ export function encodeSharedRoute(payload: SharedRoutePayload): string {
     m: MODE_TO_SHORT[payload.mode] ?? 'r',
     b: BIKE_TO_SHORT[payload.bikeType] ?? 'r',
     e: ELEV_TO_SHORT[payload.elevationPref] ?? 'o',
+    ...(payload.activityMode === 'running' ? { a: 'r' as const } : {}),
     w: payload.waypoints.slice(0, 25).map((wp) => {
       const lat = Math.round(wp.lat * 1e5) / 1e5;
       const lon = Math.round(wp.lon * 1e5) / 1e5;
@@ -167,10 +170,13 @@ export function decodeSharedRoute(rawInput: string): SharedRoutePayload | null {
       name:
         typeof parsed.n === 'string' && parsed.n.trim()
           ? parsed.n.trim().slice(0, 120)
-          : 'Shared WWayfinder Ride',
+          : parsed.a === 'r'
+            ? 'Shared WWayfinder Run'
+            : 'Shared WWayfinder Ride',
       mode: SHORT_TO_MODE[String(parsed.m)] ?? 'roundtrip',
       bikeType: SHORT_TO_BIKE[String(parsed.b)] ?? 'race',
       elevationPref: SHORT_TO_ELEV[String(parsed.e)] ?? 'rolling',
+      ...(parsed.a === 'r' ? { activityMode: 'running' as const } : {}),
       waypoints,
     };
   } catch {
@@ -211,9 +217,10 @@ export function buildShareMessage(
 ): { code: string; url: string; text: string } {
   const code = encodeSharedRoute(payload);
   const url = buildShareUrl(code, currentHref);
+  const isRunning = payload.activityMode === 'running';
   const text = [
-    `🚴 ${payload.name}`,
-    `${stats.distKm.toFixed(1)} km · ↑ ${stats.ascentM} m · ${BIKE_DISPLAY[payload.bikeType]} (${payload.elevationPref})`,
+    `${isRunning ? '🏃' : '🚴'} ${payload.name}`,
+    `${stats.distKm.toFixed(1)} km · ↑ ${stats.ascentM} m · ${isRunning ? 'Running' : BIKE_DISPLAY[payload.bikeType]} (${payload.elevationPref})`,
     `Open in WWayfinder (TourDeWW):`,
     url,
   ].join('\n');

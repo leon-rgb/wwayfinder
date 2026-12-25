@@ -1,6 +1,15 @@
 import { Capacitor, registerPlugin } from '@capacitor/core';
 import { Directory, Encoding, Filesystem } from '@capacitor/filesystem';
 import { Share } from '@capacitor/share';
+import type { ActivityMode } from '../types';
+
+export type ExportSportType = 'Biking' | 'Running';
+
+export function getExportSportType(activityMode: ActivityMode = 'cycling'): ExportSportType {
+  return activityMode === 'running' ? 'Running' : 'Biking';
+}
+
+export { buildGpx, buildTcx } from './router';
 
 export interface NativeRouteExportPlugin {
   saveToDownloads(options: {

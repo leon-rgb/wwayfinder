@@ -517,5 +517,29 @@ describe('favorites service', () => {
     // 3. Corrupted JSON in favorites storage returns empty array safely
     localStorage.setItem(FAVORITES_STORAGE_KEY, '{corrupt-json');
     expect(loadFavoriteRoutes()).toEqual([]);
+
+    // 4. Legacy entries without activityMode default to 'cycling'; running entries persist & restore as Running
+    expect(loadedFavs[0].activityMode).toBe('cycling');
+    expect(loadedHist[0].activityMode).toBe('cycling');
+
+    const runSave = saveFavoriteRoute({
+      name: 'Kornwestheim Park Run',
+      activityMode: 'running',
+      mode: 'roundtrip',
+      bikeType: 'race',
+      elevationPref: 'flat',
+      route: { ...makeSampleRoute(9, 10), activityMode: 'running' },
+    });
+    expect(runSave.ok).toBe(true);
+    if (runSave.ok) {
+      expect(runSave.entry.activityMode).toBe('running');
+      expect(runSave.entry.fingerprint.startsWith('run|')).toBe(true);
+      const reloaded = loadFavoriteRoutes().find((f) => f.id === runSave.entry.id);
+      expect(reloaded?.activityMode).toBe('running');
+      const restored = restoreRouteFromFavorite(reloaded!);
+      expect(restored.activityMode).toBe('running');
+      expect(restored.gpx).toContain('<type>Running</type>');
+      expect(restored.tcx).toContain('<Course Sport="Running">');
+    }
   });
 });

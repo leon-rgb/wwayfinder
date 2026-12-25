@@ -804,4 +804,82 @@ describe('evaluateRouteQuality — strict 4-category criteria', () => {
       })
     ).toBe(true);
   });
+
+  it('approves forest/gravel/footway routes in running mode while penalizing high-traffic roads, U-turns, overlap, and ferries', () => {
+    const trailSurfaces = makeSurfaces({ asphalt: 20, gravel: 50, unpaved: 30 });
+    const trailMessages = [
+      ['Longitude', 'Latitude', 'Distance', 'WayTags', 'NodeTags'],
+      ['9.18', '48.86', '3000', 'highway=footway surface=compacted', ''],
+      ['9.19', '48.87', '4000', 'highway=track surface=gravel tracktype=grade2', ''],
+      ['9.20', '48.88', '3000', 'highway=path surface=ground', ''],
+    ];
+
+    // Same route fails race bike quality strictly, yet passes running mode with Grade A!
+    const raceReport = evaluateRouteQuality(trailSurfaces, 'race');
+    expect(raceReport.passed).toBe(false);
+
+    const runCiv = analyzeRouteCivilization(trailMessages, 'running');
+    expect(runCiv?.highTrafficPct).toBe(0);
+    expect(runCiv?.scenicRuralPct).toBe(100);
+
+    const cleanGeom = {
+      overlapPct: 4,
+      uTurnCount: 0,
+      longSpurCount: 0,
+      circularity: 0.72,
+      steepRampCount: 0,
+      geometryScore: 98,
+    };
+    const runReport = evaluateRouteQuality(
+      trailSurfaces,
+      'race',
+      runCiv,
+      undefined,
+      cleanGeom,
+      0,
+      { hasFerry: false, ferryCount: 0, ferryDistanceKm: 0 },
+      true,
+      'running'
+    );
+    expect(runReport.activityMode).toBe('running');
+    expect(runReport.passed).toBe(true);
+    expect(runReport.grade).toBe('A');
+    expect(runReport.violations).toHaveLength(0);
+
+    // Secondary road WITHOUT sidewalk counts as high-traffic in running mode, WITH sidewalk does not
+    const roadMessages = [
+      ['Longitude', 'Latitude', 'Distance', 'WayTags', 'NodeTags'],
+      ['9.18', '48.86', '2500', 'highway=secondary surface=asphalt', ''],
+      ['9.19', '48.87', '2500', 'highway=secondary sidewalk=both surface=asphalt', ''],
+      ['9.20', '48.88', '5000', 'highway=residential surface=asphalt', ''],
+    ];
+    const roadCiv = analyzeRouteCivilization(roadMessages, 'running');
+    expect(roadCiv?.highTrafficPct).toBe(25);
+
+    const badRunReport = evaluateRouteQuality(
+      makeSurfaces({ asphalt: 100 }),
+      'race',
+      roadCiv,
+      undefined,
+      {
+        overlapPct: 32,
+        uTurnCount: 2,
+        longSpurCount: 1,
+        circularity: 0.1,
+        steepRampCount: 0,
+        geometryScore: 40,
+      },
+      0,
+      { hasFerry: true, ferryCount: 1, ferryDistanceKm: 0.4 },
+      true,
+      'running'
+    );
+    expect(badRunReport.passed).toBe(false);
+    expect(badRunReport.grade).toBe('D');
+    expect(badRunReport.violations.some((v) => /high-traffic/i.test(v))).toBe(true);
+    expect(badRunReport.violations.some((v) => /overlap/i.test(v))).toBe(true);
+    expect(badRunReport.violations.some((v) => /u-turn/i.test(v))).toBe(true);
+    expect(badRunReport.violations.some((v) => /spur/i.test(v))).toBe(true);
+    expect(badRunReport.violations.some((v) => /ferry/i.test(v))).toBe(true);
+  });
 });

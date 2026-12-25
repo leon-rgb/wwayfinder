@@ -1,5 +1,6 @@
 import { buildGpx, buildTcx } from './router';
 import type {
+  ActivityMode,
   BikeType,
   ElevationPreference,
   GeneratedRoute,
@@ -17,6 +18,7 @@ export interface RouteHistoryEntry {
   id: string;
   createdAt: string;
   name: string;
+  activityMode?: ActivityMode;
   mode: RouteMode;
   bikeType: BikeType;
   elevationPref: ElevationPreference;
@@ -77,6 +79,10 @@ export function loadRouteHistory(): RouteHistoryEntry[] {
           Array.isArray(item.coords) &&
           Array.isArray(item.waypoints)
       )
+      .map((item): RouteHistoryEntry => ({
+        ...item,
+        activityMode: item.activityMode === 'running' ? 'running' : 'cycling',
+      }))
       .slice(0, MAX_HISTORY_ITEMS);
   } catch {
     return [];
@@ -86,6 +92,7 @@ export function loadRouteHistory(): RouteHistoryEntry[] {
 export function saveRouteToHistory(params: {
   id?: string;
   name: string;
+  activityMode?: ActivityMode;
   mode: RouteMode;
   bikeType: BikeType;
   elevationPref: ElevationPreference;
@@ -93,11 +100,13 @@ export function saveRouteToHistory(params: {
 }): { entry: RouteHistoryEntry; history: RouteHistoryEntry[] } {
   const existing = loadRouteHistory();
   const id = params.id || `hist-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+  const actMode: ActivityMode = params.activityMode ?? params.route.activityMode ?? 'cycling';
 
   const entry: RouteHistoryEntry = {
     id,
     createdAt: new Date().toISOString(),
     name: params.name,
+    activityMode: actMode,
     mode: params.mode,
     bikeType: params.bikeType,
     elevationPref: params.elevationPref,
@@ -119,8 +128,10 @@ export function saveRouteToHistory(params: {
 }
 
 export function restoreRouteFromHistory(entry: RouteHistoryEntry): GeneratedRoute {
+  const actMode: ActivityMode = entry.activityMode === 'running' ? 'running' : 'cycling';
   return {
     name: entry.name,
+    activityMode: actMode,
     coords: entry.coords.map((c) => [c[0], c[1], c[2]]),
     coordSurfaces: [...entry.coordSurfaces],
     cumDistKm: [...entry.cumDistKm],
@@ -129,8 +140,8 @@ export function restoreRouteFromHistory(entry: RouteHistoryEntry): GeneratedRout
     descentM: entry.descentM,
     estMinutes: entry.estMinutes,
     surfaces: { ...entry.surfaces },
-    gpx: buildGpx(entry.coords, entry.name),
-    tcx: buildTcx(entry.coords, entry.cumDistKm, entry.name),
+    gpx: buildGpx(entry.coords, entry.name, actMode),
+    tcx: buildTcx(entry.coords, entry.cumDistKm, entry.name, actMode),
     waypoints: entry.waypoints.map((w) => ({ ...w })),
     poisNearby: entry.poisNearby.map((p) => ({ ...p })),
   };

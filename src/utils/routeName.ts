@@ -1,4 +1,4 @@
-import type { BikeType, ElevationPreference, POI, RouteMode, Waypoint } from '../types';
+import type { ActivityMode, BikeType, ElevationPreference, POI, RouteMode, Waypoint } from '../types';
 
 const STRIP_ADMIN_PARTS = new Set([
   'germany',
@@ -190,6 +190,7 @@ export function generateRouteName(params: {
   ascentM: number;
   bikeType: BikeType;
   elevationPref: ElevationPreference;
+  activityMode?: ActivityMode;
   fallbackStartLabel?: string;
 }): string {
   const startPlace =
@@ -210,6 +211,7 @@ export function generateRouteName(params: {
   const roundedDist = Math.round(params.distKm * 10) / 10;
   const distLabel = `${roundedDist} km`;
   const eleLabel = `↑${Math.round(params.ascentM)}m`;
+  const isRunning = params.activityMode === 'running';
 
   const bikeTag =
     params.bikeType === 'gravel' ? 'Gravel' : params.bikeType === 'mtb' ? 'MTB' : '';
@@ -227,7 +229,17 @@ export function generateRouteName(params: {
     endPlace.toLowerCase() !== startPlace.toLowerCase()
   ) {
     const base = highlight ? `${startPlace} → ${endPlace} via ${highlight}` : `${startPlace} → ${endPlace}`;
+    if (isRunning) {
+      return `${base} Run · ${distLabel} · ${eleLabel}`;
+    }
     return `${base}${bikeTag ? ` (${bikeTag})` : ''} · ${distLabel} · ${eleLabel}`;
+  }
+
+  if (isRunning) {
+    if (highlight) {
+      return `${startPlace} – ${highlight} Run · ${distLabel} · ${eleLabel}`;
+    }
+    return `${startPlace} ${terrainTag} Run · ${distLabel} · ${eleLabel}`;
   }
 
   if (highlight) {

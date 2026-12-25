@@ -178,4 +178,26 @@ describe('routeExport', () => {
       message: 'Opened Ride.gpx in external app.',
     });
   });
+
+  it('exports Running vs Biking sport types in GPX and TCX files', async () => {
+    const { buildGpx, buildTcx, getExportSportType } = await import('./routeExport');
+    const coords: [number, number, number][] = [
+      [9.185, 48.861, 290],
+      [9.195, 48.871, 305],
+    ];
+    const cum = [0, 1.5];
+
+    expect(getExportSportType('cycling')).toBe('Biking');
+    expect(getExportSportType('running')).toBe('Running');
+
+    const runGpx = buildGpx(coords, 'Park Run', 'running');
+    expect(runGpx).toContain('<type>Running</type>');
+    const runTcx = buildTcx(coords, cum, 'Park Run', 'running');
+    expect(runTcx).toContain('<Course Sport="Running">');
+
+    const bikeGpx = buildGpx(coords, 'Club Ride', 'cycling');
+    expect(bikeGpx).toContain('<type>Biking</type>');
+    const bikeTcx = buildTcx(coords, cum, 'Club Ride', 'cycling');
+    expect(bikeTcx).toContain('<Course Sport="Biking">');
+  });
 });

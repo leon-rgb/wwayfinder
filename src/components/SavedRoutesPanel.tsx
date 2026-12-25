@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   Check,
   Download,
+  Footprints,
   History,
   Pencil,
   Star,
@@ -300,9 +301,16 @@ export const SavedRoutesPanel: React.FC<SavedRoutesPanelProps> = ({
                             {fav.distKm.toFixed(1)} km
                           </span>
                           <span className="text-emerald-300">↑ {fav.ascentM} m</span>
-                          <span className="capitalize text-slate-400">
-                            {fav.bikeType.replace('_', ' ')}
-                          </span>
+                          {(fav.activityMode ?? 'cycling') === 'running' ? (
+                            <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 font-medium">
+                              <Footprints className="w-3 h-3" />
+                              Run
+                            </span>
+                          ) : (
+                            <span className="capitalize text-slate-400">
+                              {fav.bikeType.replace('_', ' ')}
+                            </span>
+                          )}
                           <span className="capitalize text-slate-400">{fav.elevationPref}</span>
                           <span className="text-slate-400">{fav.waypoints.length} pts</span>
                         </div>
@@ -421,9 +429,16 @@ export const SavedRoutesPanel: React.FC<SavedRoutesPanelProps> = ({
                           {entry.distKm.toFixed(1)} km
                         </span>
                         <span className="text-emerald-300">↑ {entry.ascentM} m</span>
-                        <span className="capitalize text-slate-400">
-                          {entry.bikeType.replace('_', ' ')}
-                        </span>
+                        {(entry.activityMode ?? 'cycling') === 'running' ? (
+                          <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 font-medium">
+                            <Footprints className="w-3 h-3" />
+                            Run
+                          </span>
+                        ) : (
+                          <span className="capitalize text-slate-400">
+                            {entry.bikeType.replace('_', ' ')}
+                          </span>
+                        )}
                         <span className="capitalize text-slate-400">{entry.elevationPref}</span>
                         <span className="text-slate-400">{entry.waypoints.length} pts</span>
                       </div>

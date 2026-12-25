@@ -1,6 +1,7 @@
 import { buildGpx, buildTcx } from './router';
 import type { RouteHistoryEntry } from './history';
 import type {
+  ActivityMode,
   BikeType,
   ElevationPreference,
   GeneratedRoute,
@@ -22,6 +23,7 @@ export interface FavoriteRouteEntry {
   savedAt: string;
   updatedAt: string;
   name: string;
+  activityMode?: ActivityMode;
   mode: RouteMode;
   bikeType: BikeType;
   elevationPref: ElevationPreference;
@@ -42,6 +44,7 @@ export interface FavoriteRouteEntry {
 export interface SaveFavoriteParams {
   id?: string;
   name: string;
+  activityMode?: ActivityMode;
   mode: RouteMode;
   bikeType: BikeType;
   elevationPref: ElevationPreference;
@@ -105,6 +108,7 @@ interface StoredFavoriteV1 {
   savedAt: string;
   updatedAt: string;
   name: string;
+  activityMode?: ActivityMode;
   mode: RouteMode;
   bikeType: BikeType;
   elevationPref: ElevationPreference;
@@ -282,6 +286,7 @@ export function decodeSurfacesRle(
  * waypoint positions, and sampled track geometry (intentionally independent of route name).
  */
 export function computeRouteFingerprint(params: {
+  activityMode?: ActivityMode;
   mode: RouteMode;
   bikeType: BikeType;
   elevationPref: ElevationPreference;
@@ -316,8 +321,9 @@ export function computeRouteFingerprint(params: {
 
   const distRounded = Math.round((Number(params.distKm) || 0) * 10);
   const ascentRounded = Math.round((Number(params.ascentM) || 0) / 5) * 5;
+  const actPrefix = params.activityMode === 'running' ? 'run|' : '';
 
-  return `${params.mode}|${params.bikeType}|${params.elevationPref}|d${distRounded}|a${ascentRounded}|n${n}|w:${wpKey}|t:${trackKey}`;
+  return `${actPrefix}${params.mode}|${params.bikeType}|${params.elevationPref}|d${distRounded}|a${ascentRounded}|n${n}|w:${wpKey}|t:${trackKey}`;
 }
 
 function sanitizeSurfaces(raw: unknown): SurfaceBreakdown {
@@ -390,6 +396,7 @@ function serializeFavorite(entry: FavoriteRouteEntry): StoredFavoriteV1 {
     savedAt: entry.savedAt,
     updatedAt: entry.updatedAt,
     name: entry.name,
+    activityMode: entry.activityMode === 'running' ? 'running' : 'cycling',
     mode: entry.mode,
     bikeType: entry.bikeType,
     elevationPref: entry.elevationPref,
@@ -504,10 +511,13 @@ function hydrateFavorite(raw: unknown): FavoriteRouteEntry | null {
   const updatedAt =
     typeof obj.updatedAt === 'string' && obj.updatedAt ? obj.updatedAt : savedAt;
 
+  const activityMode: ActivityMode = obj.activityMode === 'running' ? 'running' : 'cycling';
+
   const fingerprint =
     typeof obj.fingerprint === 'string' && obj.fingerprint
       ? obj.fingerprint
       : computeRouteFingerprint({
+          activityMode,
           mode,
           bikeType,
           elevationPref,
@@ -522,6 +532,7 @@ function hydrateFavorite(raw: unknown): FavoriteRouteEntry | null {
     savedAt,
     updatedAt,
     name: obj.name.trim(),
+    activityMode,
     mode,
     bikeType,
     elevationPref,
@@ -628,12 +639,14 @@ export function findMatchingFavorite(
 }
 
 export function computeRouteFingerprintForGenerated(params: {
+  activityMode?: ActivityMode;
   mode: RouteMode;
   bikeType: BikeType;
   elevationPref: ElevationPreference;
   route: GeneratedRoute;
 }): string {
   return computeRouteFingerprint({
+    activityMode: params.activityMode ?? params.route.activityMode ?? 'cycling',
     mode: params.mode,
     bikeType: params.bikeType,
     elevationPref: params.elevationPref,
@@ -646,6 +659,7 @@ export function computeRouteFingerprintForGenerated(params: {
 
 export function computeRouteFingerprintForHistoryEntry(entry: RouteHistoryEntry): string {
   return computeRouteFingerprint({
+    activityMode: entry.activityMode ?? 'cycling',
     mode: entry.mode,
     bikeType: entry.bikeType,
     elevationPref: entry.elevationPref,
@@ -661,6 +675,7 @@ function buildFavoriteEntryFromParams(
   existingMatch?: FavoriteRouteEntry
 ): FavoriteRouteEntry {
   const now = new Date().toISOString();
+  const actMode: ActivityMode = params.activityMode ?? params.route.activityMode ?? 'cycling';
   const roundedCoords = params.route.coords.map(roundCoord);
   const coordSurfaces =
     params.route.coordSurfaces.length === roundedCoords.length
@@ -670,6 +685,7 @@ function buildFavoriteEntryFromParams(
   const waypoints = sanitizeWaypoints(params.route.waypoints);
   const poisNearby = sanitizePois(params.route.poisNearby);
   const fingerprint = computeRouteFingerprint({
+    activityMode: actMode,
     mode: params.mode,
     bikeType: params.bikeType,
     elevationPref: params.elevationPref,
@@ -687,6 +703,7 @@ function buildFavoriteEntryFromParams(
     savedAt: existingMatch?.savedAt || now,
     updatedAt: now,
     name: params.name.trim() || existingMatch?.name || 'WWayfinder Favorite',
+    activityMode: actMode,
     mode: params.mode,
     bikeType: params.bikeType,
     elevationPref: params.elevationPref,
@@ -725,6 +742,7 @@ export function saveFavoriteRoute(params: SaveFavoriteParams): FavoriteSaveResul
   }
 
   const candidateFingerprint = computeRouteFingerprintForGenerated({
+    activityMode: params.activityMode,
     mode: params.mode,
     bikeType: params.bikeType,
     elevationPref: params.elevationPref,
@@ -786,6 +804,7 @@ export function toggleFavoriteRoute(params: SaveFavoriteParams): FavoriteToggleR
   }
 
   const candidateFingerprint = computeRouteFingerprintForGenerated({
+    activityMode: params.activityMode,
     mode: params.mode,
     bikeType: params.bikeType,
     elevationPref: params.elevationPref,
@@ -831,6 +850,7 @@ export function toggleFavoriteRoute(params: SaveFavoriteParams): FavoriteToggleR
 function historyEntryToGeneratedStub(entry: RouteHistoryEntry): GeneratedRoute {
   return {
     name: entry.name,
+    activityMode: entry.activityMode === 'running' ? 'running' : 'cycling',
     coords: Array.isArray(entry.coords) ? entry.coords : [],
     coordSurfaces: Array.isArray(entry.coordSurfaces) ? entry.coordSurfaces : [],
     cumDistKm: Array.isArray(entry.cumDistKm) ? entry.cumDistKm : [],
@@ -849,6 +869,7 @@ function historyEntryToGeneratedStub(entry: RouteHistoryEntry): GeneratedRoute {
 export function saveFavoriteFromHistoryEntry(entry: RouteHistoryEntry): FavoriteSaveResult {
   return saveFavoriteRoute({
     name: entry.name,
+    activityMode: entry.activityMode === 'running' ? 'running' : 'cycling',
     mode: entry.mode,
     bikeType: entry.bikeType,
     elevationPref: entry.elevationPref,
@@ -860,6 +881,7 @@ export function saveFavoriteFromHistoryEntry(entry: RouteHistoryEntry): Favorite
 export function toggleFavoriteFromHistoryEntry(entry: RouteHistoryEntry): FavoriteToggleResult {
   return toggleFavoriteRoute({
     name: entry.name,
+    activityMode: entry.activityMode === 'running' ? 'running' : 'cycling',
     mode: entry.mode,
     bikeType: entry.bikeType,
     elevationPref: entry.elevationPref,
@@ -942,12 +964,14 @@ export function deleteFavoriteRoute(id: string): FavoriteMutationResult {
 }
 
 export function restoreRouteFromFavorite(entry: FavoriteRouteEntry): GeneratedRoute {
+  const actMode: ActivityMode = entry.activityMode === 'running' ? 'running' : 'cycling';
   const coords: [number, number, number][] = entry.coords.map((c) => [c[0], c[1], c[2]]);
   const cumDistKm =
     entry.cumDistKm.length === coords.length ? [...entry.cumDistKm] : computeCumDistKm(coords);
 
   return {
     name: entry.name,
+    activityMode: actMode,
     coords,
     coordSurfaces: [...entry.coordSurfaces],
     cumDistKm,
@@ -956,8 +980,8 @@ export function restoreRouteFromFavorite(entry: FavoriteRouteEntry): GeneratedRo
     descentM: entry.descentM,
     estMinutes: entry.estMinutes,
     surfaces: { ...entry.surfaces },
-    gpx: buildGpx(coords, entry.name),
-    tcx: buildTcx(coords, cumDistKm, entry.name),
+    gpx: buildGpx(coords, entry.name, actMode),
+    tcx: buildTcx(coords, cumDistKm, entry.name, actMode),
     waypoints: entry.waypoints.map((w) => ({ ...w })),
     poisNearby: entry.poisNearby.map((p) => ({ ...p })),
   };

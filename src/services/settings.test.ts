@@ -62,6 +62,20 @@ describe('settings service', () => {
     expect(loaded.defaultElevationPref).toBe('rolling');
     expect(loaded.defaultAvoidCities).toBe(true);
     expect(loaded.defaultAvoidFerries).toBe(true);
+    expect(loaded.activityMode).toBe('cycling');
+    expect(loaded.defaultRunningTargetDistKm).toBe(10);
+
+    const savedRun = saveAppSettings({
+      ...DEFAULT_APP_SETTINGS,
+      activityMode: 'running',
+      defaultRunningTargetDistKm: 3,
+    });
+    expect(savedRun.activityMode).toBe('running');
+    expect(savedRun.defaultRunningTargetDistKm).toBe(5);
+    expect(
+      saveAppSettings({ ...DEFAULT_APP_SETTINGS, defaultRunningTargetDistKm: 99 })
+        .defaultRunningTargetDistKm
+    ).toBe(50);
   });
 
   it('restores factory defaults via resetAppSettings', () => {

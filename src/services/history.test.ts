@@ -125,4 +125,50 @@ describe('route history service', () => {
     vi.spyOn(Storage.prototype, 'getItem').mockReturnValueOnce('{bad json');
     expect(loadRouteHistory()).toEqual([]);
   });
+
+  it('defaults legacy history entries without activityMode to cycling and restores running entries properly', () => {
+    const legacy = [
+      {
+        id: 'hist-legacy',
+        createdAt: '2025-01-01T00:00:00.000Z',
+        name: 'Legacy Ride',
+        mode: 'roundtrip',
+        bikeType: 'race',
+        elevationPref: 'rolling',
+        distKm: 30,
+        ascentM: 200,
+        descentM: 200,
+        estMinutes: 75,
+        surfaces: { asphalt: 30000, paved: 0, gravel: 0, unpaved: 0, cobbles: 0, other: 0 },
+        waypoints: [
+          { id: 'wp-start', lat: 48.86, lon: 9.18, label: 'Start' },
+          { id: 'wp-end', lat: 48.86, lon: 9.18, label: 'Finish' },
+        ],
+        poisNearby: [],
+        coords: [
+          [9.18, 48.86, 290],
+          [9.19, 48.87, 300],
+        ],
+        coordSurfaces: ['asphalt', 'asphalt'],
+        cumDistKm: [0, 30],
+      },
+    ];
+    localStorage.setItem(HISTORY_STORAGE_KEY, JSON.stringify(legacy));
+    const loadedLegacy = loadRouteHistory();
+    expect(loadedLegacy[0].activityMode).toBe('cycling');
+
+    const savedRun = saveRouteToHistory({
+      name: 'Morning 10k Run',
+      activityMode: 'running',
+      mode: 'roundtrip',
+      bikeType: 'race',
+      elevationPref: 'flat',
+      route: { ...makeSampleRoute(10), activityMode: 'running' },
+    });
+    expect(savedRun.entry.activityMode).toBe('running');
+    const restoredRun = restoreRouteFromHistory(loadRouteHistory()[0]);
+    expect(restoredRun.activityMode).toBe('running');
+    expect(restoredRun.gpx).toContain('<type>Running</type>');
+    expect(restoredRun.tcx).toContain('<Course Sport="Running">');
+  });
 });

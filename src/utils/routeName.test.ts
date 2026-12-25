@@ -119,6 +119,45 @@ describe('generateRouteName', () => {
 
     expect(name).toBe('Kornwestheim → Ludwigsburg via Neckarradweg · 22.5 km · ↑180m');
   });
+
+  it('formats Running names cleanly without cycling bike tags', () => {
+    const waypoints: Waypoint[] = [
+      { id: 'wp-start', lat: 48.861, lon: 9.185, label: 'Kornwestheim' },
+      { id: 'wp-1', lat: 48.88, lon: 9.21, label: 'Via Point 1' },
+      { id: 'wp-end', lat: 48.861, lon: 9.185, label: 'Kornwestheim (Finish)' },
+    ];
+    expect(
+      generateRouteName({
+        activityMode: 'running',
+        mode: 'roundtrip',
+        waypoints,
+        poisNearby: [],
+        coords: baseCoords,
+        distKm: 10,
+        ascentM: 50,
+        bikeType: 'gravel',
+        elevationPref: 'flat',
+      })
+    ).toBe('Kornwestheim Flat Run · 10 km · ↑50m');
+
+    expect(
+      generateRouteName({
+        activityMode: 'running',
+        mode: 'roundtrip',
+        waypoints: [
+          { id: 'wp-start', lat: 48.861, lon: 9.185, label: 'Kornwestheim' },
+          { id: 'wp-hi', lat: 48.875, lon: 9.22, label: 'Favoritepark', isPoi: true },
+          { id: 'wp-end', lat: 48.861, lon: 9.185, label: 'Kornwestheim (Finish)' },
+        ],
+        poisNearby: [],
+        coords: baseCoords,
+        distKm: 8.5,
+        ascentM: 65,
+        bikeType: 'mtb',
+        elevationPref: 'rolling',
+      })
+    ).toBe('Kornwestheim – Favoritepark Run · 8.5 km · ↑65m');
+  });
 });
 
 describe('buildExportFilename', () => {

@@ -11,6 +11,7 @@ interface CompassDirectionPickerProps {
   onChange: (next: CompassDirection | null) => void;
   disabled?: boolean;
   weather?: WeatherData | null;
+  hideWind?: boolean;
 }
 
 function angularDiffDeg(a: number, b: number): number {
@@ -23,6 +24,7 @@ export const CompassDirectionPicker: React.FC<CompassDirectionPickerProps> = ({
   onChange,
   disabled = false,
   weather = null,
+  hideWind = false,
 }) => {
   const size = 172;
   const center = size / 2;
@@ -58,9 +60,12 @@ export const CompassDirectionPicker: React.FC<CompassDirectionPickerProps> = ({
     }
   };
 
-  const showWindMarker = Boolean(weather && Number.isFinite(weather.windDirDeg) && weather.windKmh >= 8);
+  const showWindMarker =
+    !hideWind && Boolean(weather && Number.isFinite(weather.windDirDeg) && weather.windKmh >= 8);
   const windAdvisory = (() => {
-    if (disabled || selectedBearing === null || !weather || weather.windKmh < 15) return null;
+    if (hideWind || disabled || selectedBearing === null || !weather || weather.windKmh < 15) {
+      return null;
+    }
     const headDiff = angularDiffDeg(selectedBearing, weather.windDirDeg);
     const tailDiff = angularDiffDeg(selectedBearing, (weather.windDirDeg + 180) % 360);
     if (headDiff <= 40) {
@@ -97,7 +102,9 @@ export const CompassDirectionPicker: React.FC<CompassDirectionPickerProps> = ({
             ? 'Only for round-trips'
             : selectedMeta
               ? `Preferred: ${selectedMeta.label} (${selectedMeta.bearingDeg}°)`
-              : 'Auto (best terrain & wind)'}
+              : hideWind
+                ? 'Auto (best terrain)'
+                : 'Auto (best terrain & wind)'}
         </span>
       </div>
 

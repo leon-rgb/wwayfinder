@@ -1,4 +1,4 @@
-import type { BikeType, ElevationPreference, SurfaceBreakdown, SurfaceCategory } from '../types';
+import type { ActivityMode, BikeType, ElevationPreference, SurfaceBreakdown, SurfaceCategory } from '../types';
 import { countSteepRampsFromGrades } from '../utils/elevationGradient';
 
 export interface CategoryQualityCriteria {
@@ -96,6 +96,7 @@ export type RouteQualityGrade = 'A' | 'B' | 'C' | 'D';
 
 export interface RouteQualityReport {
   bikeType: BikeType;
+  activityMode?: ActivityMode;
   passed: boolean;
   score: number;
   grade: RouteQualityGrade;
@@ -299,7 +300,10 @@ export function computeSurfaceMetrics(
   };
 }
 
-export function analyzeRouteCivilization(messages: unknown[]): RouteCivilizationMetrics | undefined {
+export function analyzeRouteCivilization(
+  messages: unknown[],
+  activityMode: ActivityMode = 'cycling'
+): RouteCivilizationMetrics | undefined {
   if (!Array.isArray(messages) || messages.length < 2) return undefined;
   const header = messages[0];
   if (!Array.isArray(header)) return undefined;
@@ -309,6 +313,7 @@ export function analyzeRouteCivilization(messages: unknown[]): RouteCivilization
   const idxNodeTags = header.indexOf('NodeTags');
   if (idxDist === -1 || idxWayTags === -1) return undefined;
 
+  const isRunning = activityMode === 'running';
   let totalM = 0;
   let urbanM = 0;
   let highTrafficM = 0;
@@ -326,22 +331,44 @@ export function analyzeRouteCivilization(messages: unknown[]): RouteCivilization
     const segEndKm = (totalM + dist) / 1000;
     totalM += dist;
 
-    const isRuralTrackOrPath = /(?:^|\s)highway=(track|cycleway|path)(?:\s|$)/.test(wt);
-    const isUrbanStreet =
-      /(?:^|\s)highway=(residential|living_street|pedestrian|footway|service)(?:\s|$)/.test(wt) ||
-      (!isRuralTrackOrPath && /(?:^|\s)maxspeed=(10|20|30)(?:\s|$)/.test(wt));
-    const isHighTraffic =
-      /(?:^|\s)estimated_traffic_class=[4-9](?:\s|$)/.test(wt) ||
-      /(?:^|\s)highway=(primary|trunk|primary_link|trunk_link)(?:\s|$)/.test(wt);
-    const isCyclingNetwork = /(?:^|\s)route_bicycle_(rcn|ncn|icn)=yes(?:\s|$)/.test(wt);
-    const isRuralWay =
-      /(?:^|\s)highway=(track|unclassified|cycleway)(?:\s|$)/.test(wt) ||
-      (/(?:^|\s)highway=tertiary(?:\s|$)/.test(wt) && !isHighTraffic);
+    if (isRunning) {
+      const hasSidewalkOrPath =
+        /(?:^|\s)(?:sidewalk=(?:left|right|both|yes|separate)|foot=designated|cycleway=(?:track|separate))(?:\s|$)/.test(
+          wt
+        );
+      const isHighTraffic =
+        /(?:^|\s)estimated_traffic_class=[4-9](?:\s|$)/.test(wt) ||
+        /(?:^|\s)highway=(primary|trunk|primary_link|trunk_link)(?:\s|$)/.test(wt) ||
+        (/(?:^|\s)highway=(secondary|secondary_link)(?:\s|$)/.test(wt) && !hasSidewalkOrPath);
+      const isRunnableGreenOrQuietWay =
+        /(?:^|\s)highway=(footway|path|pedestrian|track|cycleway|living_street|unclassified)(?:\s|$)/.test(
+          wt
+        ) || /(?:^|\s)route_(?:hiking|foot|bicycle)_[a-z]*=yes(?:\s|$)/.test(wt);
+      const isUrbanStreet = /(?:^|\s)highway=service(?:\s|$)/.test(wt);
 
-    if (isUrbanStreet) urbanM += dist;
-    if (isHighTraffic) highTrafficM += dist;
-    if ((isCyclingNetwork || isRuralWay) && !isUrbanStreet && !isHighTraffic) {
-      scenicRuralM += dist;
+      if (isUrbanStreet) urbanM += dist;
+      if (isHighTraffic) highTrafficM += dist;
+      if (isRunnableGreenOrQuietWay && !isHighTraffic) {
+        scenicRuralM += dist;
+      }
+    } else {
+      const isRuralTrackOrPath = /(?:^|\s)highway=(track|cycleway|path)(?:\s|$)/.test(wt);
+      const isUrbanStreet =
+        /(?:^|\s)highway=(residential|living_street|pedestrian|footway|service)(?:\s|$)/.test(wt) ||
+        (!isRuralTrackOrPath && /(?:^|\s)maxspeed=(10|20|30)(?:\s|$)/.test(wt));
+      const isHighTraffic =
+        /(?:^|\s)estimated_traffic_class=[4-9](?:\s|$)/.test(wt) ||
+        /(?:^|\s)highway=(primary|trunk|primary_link|trunk_link)(?:\s|$)/.test(wt);
+      const isCyclingNetwork = /(?:^|\s)route_bicycle_(rcn|ncn|icn)=yes(?:\s|$)/.test(wt);
+      const isRuralWay =
+        /(?:^|\s)highway=(track|unclassified|cycleway)(?:\s|$)/.test(wt) ||
+        (/(?:^|\s)highway=tertiary(?:\s|$)/.test(wt) && !isHighTraffic);
+
+      if (isUrbanStreet) urbanM += dist;
+      if (isHighTraffic) highTrafficM += dist;
+      if ((isCyclingNetwork || isRuralWay) && !isUrbanStreet && !isHighTraffic) {
+        scenicRuralM += dist;
+      }
     }
 
     if (/traffic_signals/.test(nt)) {
@@ -370,15 +397,28 @@ export function analyzeRouteCivilization(messages: unknown[]): RouteCivilization
     outerSignalsPer10Km = Math.round((outerSignals / outerKm) * 100) / 10;
   }
 
-  // Scenic countryside score (0..100): penalize residential/commuter streets, heavy traffic, and traffic lights
-  const urbanPenalty = Math.max(0, urbanPct - 10) * 0.9;
-  const trafficPenalty = highTrafficPct * 1.4;
-  const signalPenalty = Math.min(35, Math.max(0, signalsPer10Km - 2.0) * 3.0);
-  const ruralBonus = Math.min(20, scenicRuralPct * 0.25);
-  const scenicScore = Math.max(
-    0,
-    Math.min(100, Math.round(85 - urbanPenalty - trafficPenalty - signalPenalty + ruralBonus))
-  );
+  const scenicScore = isRunning
+    ? (() => {
+        const urbanPenalty = Math.max(0, urbanPct - 20) * 0.5;
+        const trafficPenalty = highTrafficPct * 2.0;
+        const signalPenalty = Math.min(25, Math.max(0, signalsPer10Km - 3.0) * 2.2);
+        const greenBonus = Math.min(20, scenicRuralPct * 0.25);
+        return Math.max(
+          0,
+          Math.min(100, Math.round(85 - urbanPenalty - trafficPenalty - signalPenalty + greenBonus))
+        );
+      })()
+    : (() => {
+        // Scenic countryside score (0..100): penalize residential/commuter streets, heavy traffic, and traffic lights
+        const urbanPenalty = Math.max(0, urbanPct - 10) * 0.9;
+        const trafficPenalty = highTrafficPct * 1.4;
+        const signalPenalty = Math.min(35, Math.max(0, signalsPer10Km - 2.0) * 3.0);
+        const ruralBonus = Math.min(20, scenicRuralPct * 0.25);
+        return Math.max(
+          0,
+          Math.min(100, Math.round(85 - urbanPenalty - trafficPenalty - signalPenalty + ruralBonus))
+        );
+      })();
 
   return {
     urbanPct,
@@ -765,8 +805,10 @@ export function evaluateRouteQuality(
   geometry?: RouteGeometryMetrics,
   unknownSurfacePct?: number,
   ferry?: RouteFerryMetrics,
-  avoidFerries = true
+  avoidFerries = true,
+  activityMode: ActivityMode = 'cycling'
 ): RouteQualityReport {
+  const isRunning = activityMode === 'running';
   const criteria = ROUTE_QUALITY_CRITERIA[bikeType];
   const metrics = computeSurfaceMetrics(surfaces, unknownSurfacePct);
   const violations: string[] = [];
@@ -774,6 +816,7 @@ export function evaluateRouteQuality(
   if (metrics.totalM <= 0) {
     return {
       bikeType,
+      ...(isRunning ? { activityMode: 'running' as const } : {}),
       passed: !(avoidFerries && ferry?.hasFerry),
       score: avoidFerries && ferry?.hasFerry ? 35 : 75,
       grade: avoidFerries && ferry?.hasFerry ? 'D' : 'B',
@@ -788,11 +831,109 @@ export function evaluateRouteQuality(
       smoothness,
       geometry,
       ferry,
-      summary: `${criteria.label} · surface metadata unavailable`,
+      summary: `${isRunning ? 'Running' : criteria.label} · surface metadata unavailable`,
     };
   }
 
   let penalty = 0;
+
+  if (isRunning) {
+    // Running welcomes asphalt, paved, gravel, compacted, dirt, ground, and forest/park paths alike.
+    // Only excessive cobblestones are penalized on the surface axis.
+    if (metrics.cobblesPct > 15) {
+      violations.push(
+        `Cobbles ${metrics.cobblesPct.toFixed(1)}% exceeds 15% limit`
+      );
+      penalty += (metrics.cobblesPct - 15) * 2.5;
+    }
+
+    if (civilization) {
+      if (civilization.highTrafficPct > 10) {
+        violations.push(
+          `High-traffic roads ${civilization.highTrafficPct.toFixed(1)}% exceeds 10% limit`
+        );
+        penalty += 12 + (civilization.highTrafficPct - 10) * 2.2;
+      } else {
+        penalty += civilization.highTrafficPct * 1.2;
+      }
+    }
+
+    if (geometry) {
+      if (geometry.overlapPct > 25) {
+        violations.push(
+          `Out-and-back overlap ${geometry.overlapPct.toFixed(1)}% exceeds 25% limit`
+        );
+        penalty += (geometry.overlapPct - 15) * 1.2;
+      } else if (geometry.overlapPct > 10) {
+        penalty += (geometry.overlapPct - 10) * 0.75;
+      }
+      if (geometry.longSpurCount >= 1) {
+        violations.push(
+          `${geometry.longSpurCount} long dead-end ${geometry.longSpurCount === 1 ? 'spur' : 'spurs'} (≥1.5 km)`
+        );
+        penalty += geometry.longSpurCount * 14;
+      }
+      if (geometry.uTurnCount >= 2) {
+        violations.push(`${geometry.uTurnCount} avoidable 180° U-turns`);
+        penalty += Math.min(28, geometry.uTurnCount * 8);
+      } else if (geometry.uTurnCount === 1) {
+        penalty += 5;
+      }
+    }
+
+    if (avoidFerries && ferry?.hasFerry) {
+      violations.push(
+        `Contains ${ferry.ferryCount} ferry ${ferry.ferryCount === 1 ? 'crossing' : 'crossings'} (${ferry.ferryDistanceKm.toFixed(1)} km)`
+      );
+      penalty += 45 + ferry.ferryCount * 10;
+    }
+
+    // Gentle turn-density penalty only for extreme zig-zags (park trails wind naturally)
+    if (smoothness && smoothness.turnsPer10Km > 26) {
+      penalty += Math.min(8, (smoothness.turnsPer10Km - 26) * 0.8);
+    }
+
+    const score = Math.max(0, Math.min(100, Math.round(100 - penalty)));
+    const passed = violations.length === 0;
+    let grade: RouteQualityGrade;
+    if (passed && score >= 88) grade = 'A';
+    else if (passed || score >= 75) grade = 'B';
+    else if (score >= 55) grade = 'C';
+    else grade = 'D';
+
+    const baseSummary = `Running ${grade} · ${metrics.smoothPct.toFixed(0)}% paved, ${metrics.offroadPct.toFixed(0)}% trail/gravel`;
+    const extras: string[] = [];
+    if (ferry?.hasFerry) {
+      extras.push(`Ferry (${ferry.ferryDistanceKm.toFixed(1)} km)`);
+    }
+    if (geometry && geometry.overlapPct > 5) {
+      extras.push(`Overlap ${geometry.overlapPct.toFixed(0)}%`);
+    }
+    if (civilization) {
+      extras.push(
+        `Scenic ${civilization.scenicScore}/100 (${civilization.highTrafficPct.toFixed(0)}% high-traffic)`
+      );
+    }
+    if (smoothness) {
+      extras.push(`Flow ${smoothness.smoothnessScore}/100 (${smoothness.turnsPer10Km} turns/10km)`);
+    }
+    const summary = extras.length > 0 ? `${baseSummary} · ${extras.join(' · ')}` : baseSummary;
+
+    return {
+      bikeType,
+      activityMode: 'running',
+      passed,
+      score,
+      grade,
+      violations,
+      metrics,
+      civilization,
+      smoothness,
+      geometry,
+      ferry,
+      summary,
+    };
+  }
 
   if (criteria.minSmoothPct !== undefined && metrics.smoothPct < criteria.minSmoothPct) {
     const deficit = criteria.minSmoothPct - metrics.smoothPct;
@@ -974,6 +1115,7 @@ export function computeCompositeRouteScore(params: {
   elevationPref: ElevationPreference;
   bikeType: BikeType;
   avoidFerries?: boolean;
+  activityMode?: ActivityMode;
 }): number {
   const {
     quality,
@@ -984,6 +1126,7 @@ export function computeCompositeRouteScore(params: {
     bikeType,
     avoidFerries = true,
   } = params;
+  const isRunning = (params.activityMode ?? quality?.activityMode ?? 'cycling') === 'running';
   const qScore = quality?.score ?? 70;
 
   const distErr = Math.abs(distKm - targetDistKm) / Math.max(targetDistKm, 1);
@@ -999,8 +1142,8 @@ export function computeCompositeRouteScore(params: {
     ? Math.max(0, geom.overlapPct - overlapGrace) * (elevationPref === 'flat' ? 1.05 : 1.15)
     : 0;
   // Prioritize uTurnCount === 0 clearly from the very first avoidable U-turn
-  const uTurnPen = geom ? geom.uTurnCount * 9.0 : 0;
-  const spurPen = geom ? geom.longSpurCount * 12 : 0;
+  const uTurnPen = geom ? geom.uTurnCount * (isRunning ? 10.0 : 9.0) : 0;
+  const spurPen = geom ? geom.longSpurCount * (isRunning ? 14 : 12) : 0;
   // Mild grace for elongated but clean flat valley loops (0.08 <= circularity < 0.12)
   const flatCorridorGrace =
     elevationPref === 'flat' &&
@@ -1013,10 +1156,13 @@ export function computeCompositeRouteScore(params: {
 
   const civ = quality?.civilization;
   const scenicScore = civ?.scenicScore ?? 70;
-  const highTrafficPen =
-    civ && (bikeType === 'race' || bikeType === 'asphalt_tour')
-      ? Math.min(24, civ.highTrafficPct * (bikeType === 'asphalt_tour' ? 0.55 : 0.35))
-      : 0;
+  const highTrafficPen = civ
+    ? isRunning
+      ? Math.min(38, civ.highTrafficPct * 1.6)
+      : bikeType === 'race' || bikeType === 'asphalt_tour'
+        ? Math.min(24, civ.highTrafficPct * (bikeType === 'asphalt_tour' ? 0.55 : 0.35))
+        : 0
+    : 0;
 
   // Golden-route inspired flow & traffic-signal scoring (moderate, capped, damped on short rides)
   const shortDistDamp = Math.min(1, Math.max(0.45, distKm / 24));
@@ -1028,7 +1174,9 @@ export function computeCompositeRouteScore(params: {
   const smooth = quality?.smoothness;
   const flowScore = smooth?.smoothnessScore ?? 75;
   const turnDensityPen = smooth
-    ? Math.min(14, Math.max(0, smooth.turnsPer10Km - 8.5) * 1.4)
+    ? isRunning
+      ? Math.min(10, Math.max(0, smooth.turnsPer10Km - 14) * 1.0)
+      : Math.min(14, Math.max(0, smooth.turnsPer10Km - 8.5) * 1.4)
     : 0;
 
   // Tiered distance priority: gentle <= 15%, clear edge > 15%, hard barrier > 22%

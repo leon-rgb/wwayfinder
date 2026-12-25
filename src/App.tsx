@@ -4,6 +4,7 @@ import { Geolocation } from '@capacitor/geolocation';
 import {
   AlertTriangle,
   ArrowLeftRight,
+  Bike,
   Camera,
   Check,
   ChevronDown,
@@ -19,6 +20,7 @@ import {
   ExternalLink,
   Eye,
   EyeOff,
+  Footprints,
   GripVertical,
   History,
   Link2,
@@ -44,6 +46,7 @@ import {
   X,
 } from 'lucide-react';
 import type {
+  ActivityMode,
   BikeType,
   CompassDirection,
   ElevationPreference,
@@ -224,7 +227,16 @@ export default function App() {
   const [endPoint, setEndPoint] = useState<GeoPoint | undefined>(undefined);
   const [endResults, setEndResults] = useState<GeoPoint[]>([]);
 
-  const [targetDistKm, setTargetDistKm] = useState(() => appSettings.defaultTargetDistKm);
+  // Activity mode ALWAYS starts in 'cycling' on mount; user must explicitly tap Running
+  const [activityMode, setActivityMode] = useState<ActivityMode>('cycling');
+  const [cyclingTargetDistKm, setCyclingTargetDistKm] = useState<number>(
+    () => appSettings.defaultTargetDistKm
+  );
+  const [runningTargetDistKm, setRunningTargetDistKm] = useState<number>(
+    () => appSettings.defaultRunningTargetDistKm ?? 10
+  );
+  const targetDistKm =
+    activityMode === 'running' ? runningTargetDistKm : cyclingTargetDistKm;
   const [elevationPref, setElevationPref] = useState<ElevationPreference>(
     () => appSettings.defaultElevationPref
   );
@@ -486,9 +498,11 @@ export default function App() {
       targetRoute: GeneratedRoute,
       overrideMode?: RouteMode,
       overrideBike?: BikeType,
-      overrideEle?: ElevationPreference
+      overrideEle?: ElevationPreference,
+      overrideActivity?: ActivityMode
     ) =>
       generateRouteName({
+        activityMode: overrideActivity ?? activityMode,
         mode: overrideMode ?? mode,
         waypoints: targetRoute.waypoints,
         poisNearby: targetRoute.poisNearby,
@@ -499,7 +513,7 @@ export default function App() {
         elevationPref: overrideEle ?? elevationPref,
         fallbackStartLabel: startPoint.label,
       }),
-    [mode, bikeType, elevationPref, startPoint.label]
+    [activityMode, mode, bikeType, elevationPref, startPoint.label]
   );
 
   const suggestedRouteName = route ? computeAutoRouteName(route) : '';
@@ -507,9 +521,15 @@ export default function App() {
   const currentRouteFingerprint = useMemo(
     () =>
       route
-        ? computeRouteFingerprintForGenerated({ mode, bikeType, elevationPref, route })
+        ? computeRouteFingerprintForGenerated({
+            activityMode,
+            mode,
+            bikeType,
+            elevationPref,
+            route,
+          })
         : null,
-    [route, mode, bikeType, elevationPref]
+    [route, activityMode, mode, bikeType, elevationPref]
   );
 
   const matchedActiveFavorite = useMemo(
@@ -593,6 +613,7 @@ export default function App() {
           routeName: overrideMeta?.routeName ?? routeName,
           isCustomName: overrideMeta?.isCustomName ?? isCustomRouteName,
           options: overrideMeta?.options ?? {
+            activityMode,
             bikeType,
             elevationPref,
             avoidCities,
@@ -612,7 +633,16 @@ export default function App() {
         }, 6000);
       }
     },
-    [routeName, isCustomRouteName, bikeType, elevationPref, avoidCities, avoidFerries, weatherMode]
+    [
+      routeName,
+      isCustomRouteName,
+      activityMode,
+      bikeType,
+      elevationPref,
+      avoidCities,
+      avoidFerries,
+      weatherMode,
+    ]
   );
 
   const syncBrouterCooldown = useCallback((err?: unknown) => {
@@ -697,6 +727,7 @@ export default function App() {
 
       const generated = await generateSmartRoute(
         {
+          activityMode,
           mode,
           start: startPoint,
           end: endPoint,
@@ -705,16 +736,16 @@ export default function App() {
           bikeType,
           weatherMode,
           includePois,
-          windAware,
+          windAware: activityMode === 'running' ? false : windAware,
           avoidCities,
           avoidFerries,
           preferredDirection: mode === 'roundtrip' ? preferredDirection : null,
         },
-        weather,
+        activityMode === 'running' ? null : weather,
         nearby
       );
       const autoName = computeAutoRouteName(generated);
-      const namedGenerated: GeneratedRoute = { ...generated, name: autoName };
+      const namedGenerated: GeneratedRoute = { ...generated, activityMode, name: autoName };
       if (prevRoute) {
         recordUndoPoint(prevRoute, 'Generated new route', false);
       }
@@ -725,6 +756,7 @@ export default function App() {
       setActiveFavoriteId(null);
       clearLoadedStops();
       const saved = saveRouteToHistory({
+        activityMode,
         name: autoName,
         mode,
         bikeType,
@@ -766,7 +798,9 @@ export default function App() {
       recalcAbortRef.current = controller;
 
       const seq = ++recalcSeqRef.current;
+      const effActivity: ActivityMode = override?.options?.activityMode ?? activityMode;
       const effOptions: RouteUndoOptions = {
+        activityMode: effActivity,
         bikeType: override?.options?.bikeType ?? bikeType,
         elevationPref: override?.options?.elevationPref ?? elevationPref,
         avoidCities: override?.options?.avoidCities ?? avoidCities,
@@ -780,19 +814,21 @@ export default function App() {
       setError(null);
       setFailedOptionRetry(null);
       try {
-        const isDampOrCold = resolveIsDampOrCold(effOptions.weatherMode, weather);
+        const effIsDampOrCold =
+          effActivity === 'running' ? false : resolveIsDampOrCold(effOptions.weatherMode, weather);
         const updated = await routeFromWaypoints(
           preservedWaypoints,
           effOptions.bikeType,
-          isDampOrCold,
+          effIsDampOrCold,
           pois,
-          routeName || 'WWayfinder Ride',
+          routeName || (effActivity === 'running' ? 'WWayfinder Run' : 'WWayfinder Ride'),
           effOptions.elevationPref,
           undefined,
           effOptions.avoidCities,
           controller.signal,
           undefined,
-          effOptions.avoidFerries ?? true
+          effOptions.avoidFerries ?? true,
+          effActivity
         );
         if (seq !== recalcSeqRef.current || controller.signal.aborted) {
           return;
@@ -824,7 +860,13 @@ export default function App() {
         const nextName =
           effectiveIsCustomName && effectiveBaseName.trim()
             ? effectiveBaseName.trim()
-            : computeAutoRouteName(updated, mode, effOptions.bikeType, effOptions.elevationPref);
+            : computeAutoRouteName(
+                updated,
+                mode,
+                effOptions.bikeType,
+                effOptions.elevationPref,
+                effActivity
+              );
         if (!effectiveIsCustomName || !effectiveBaseName.trim()) {
           setRouteName(nextName);
           setIsCustomRouteName(false);
@@ -832,6 +874,7 @@ export default function App() {
 
         const namedUpdated: GeneratedRoute = {
           ...updated,
+          activityMode: effActivity,
           waypoints: preservedWaypoints,
           name: nextName,
         };
@@ -842,6 +885,7 @@ export default function App() {
         }
         const saved = saveRouteToHistory({
           id: activeHistoryId ?? undefined,
+          activityMode: effActivity,
           name: nextName,
           mode,
           bikeType: effOptions.bikeType,
@@ -860,6 +904,9 @@ export default function App() {
         }
         if (override?.isOptionChange && pendingOptionBaseRef.current) {
           const rollback = pendingOptionBaseRef.current.options;
+          if (rollback.activityMode !== undefined) {
+            setActivityMode(rollback.activityMode);
+          }
           setBikeType(rollback.bikeType);
           setElevationPref(rollback.elevationPref);
           setAvoidCities(rollback.avoidCities);
@@ -883,6 +930,7 @@ export default function App() {
       }
     },
     [
+      activityMode,
       bikeType,
       weatherMode,
       weather,
@@ -903,7 +951,9 @@ export default function App() {
 
   const applyRoutingOptionChange = useCallback(
     (partial: Partial<RouteUndoOptions>, actionLabel: string, loadingLabel: string) => {
+      const nextActivity: ActivityMode = partial.activityMode ?? activityMode;
       const nextOptions: RouteUndoOptions = {
+        activityMode: nextActivity,
         bikeType: partial.bikeType ?? bikeType,
         elevationPref: partial.elevationPref ?? elevationPref,
         avoidCities: partial.avoidCities ?? avoidCities,
@@ -912,6 +962,7 @@ export default function App() {
       };
 
       if (
+        nextActivity === activityMode &&
         nextOptions.bikeType === bikeType &&
         nextOptions.elevationPref === elevationPref &&
         nextOptions.avoidCities === avoidCities &&
@@ -925,6 +976,7 @@ export default function App() {
       const pendingBase = pendingOptionBaseRef.current;
       if (
         pendingBase &&
+        nextActivity === (pendingBase.options.activityMode ?? 'cycling') &&
         nextOptions.bikeType === pendingBase.options.bikeType &&
         nextOptions.elevationPref === pendingBase.options.elevationPref &&
         nextOptions.avoidCities === pendingBase.options.avoidCities &&
@@ -935,6 +987,7 @@ export default function App() {
         recalcAbortRef.current = null;
         recalcSeqRef.current += 1;
         pendingOptionBaseRef.current = null;
+        setActivityMode(nextActivity);
         setBikeType(nextOptions.bikeType);
         setElevationPref(nextOptions.elevationPref);
         setAvoidCities(nextOptions.avoidCities);
@@ -952,10 +1005,18 @@ export default function App() {
           route: cloneRouteSnapshot(route),
           routeName,
           isCustomName: isCustomRouteName,
-          options: { bikeType, elevationPref, avoidCities, avoidFerries, weatherMode },
+          options: {
+            activityMode,
+            bikeType,
+            elevationPref,
+            avoidCities,
+            avoidFerries,
+            weatherMode,
+          },
         };
       }
 
+      setActivityMode(nextActivity);
       setBikeType(nextOptions.bikeType);
       setElevationPref(nextOptions.elevationPref);
       setAvoidCities(nextOptions.avoidCities);
@@ -974,6 +1035,7 @@ export default function App() {
       });
     },
     [
+      activityMode,
       bikeType,
       elevationPref,
       avoidCities,
@@ -985,6 +1047,14 @@ export default function App() {
       recalculate,
     ]
   );
+
+  const handleSelectActivityMode = (nextActivity: ActivityMode) => {
+    applyRoutingOptionChange(
+      { activityMode: nextActivity },
+      nextActivity === 'running' ? 'Switched to Running mode' : 'Switched to Cycling mode',
+      nextActivity === 'running' ? 'Re-routing for running...' : 'Re-routing for cycling...'
+    );
+  };
 
   const handleSelectBikeType = (nextBike: BikeType) => {
     applyRoutingOptionChange(
@@ -1063,8 +1133,13 @@ export default function App() {
   };
 
   const handleChangeTargetDistKm = (nextDist: number) => {
-    if (nextDist === targetDistKm) return;
-    setTargetDistKm(nextDist);
+    if (activityMode === 'running') {
+      if (nextDist === runningTargetDistKm) return;
+      setRunningTargetDistKm(nextDist);
+    } else {
+      if (nextDist === cyclingTargetDistKm) return;
+      setCyclingTargetDistKm(nextDist);
+    }
     if (route) {
       setGenerationOptionHint(
         'Target distance applies on next "Generate Ideal Route" — your current waypoints stay intact.'
@@ -1113,14 +1188,17 @@ export default function App() {
   };
 
   const applyDefaultsToPlanner = (source: AppSettings) => {
+    const nextRunDist = source.defaultRunningTargetDistKm ?? 10;
     const genChanged =
       source.defaultMode !== mode ||
-      source.defaultTargetDistKm !== targetDistKm ||
+      source.defaultTargetDistKm !== cyclingTargetDistKm ||
+      nextRunDist !== runningTargetDistKm ||
       source.defaultIncludePois !== includePois ||
       source.defaultWindAware !== windAware;
 
     setMode(source.defaultMode);
-    setTargetDistKm(source.defaultTargetDistKm);
+    setCyclingTargetDistKm(source.defaultTargetDistKm);
+    setRunningTargetDistKm(nextRunDist);
     setIncludePois(source.defaultIncludePois);
     setWindAware(source.defaultWindAware);
     setPreferredDirection(null);
@@ -1161,7 +1239,8 @@ export default function App() {
     const saved = saveAppSettings({
       ...appSettings,
       defaultMode: mode,
-      defaultTargetDistKm: targetDistKm,
+      defaultTargetDistKm: cyclingTargetDistKm,
+      defaultRunningTargetDistKm: runningTargetDistKm,
       defaultBikeType: bikeType,
       defaultElevationPref: elevationPref,
       defaultWeatherMode: weatherMode,
@@ -1183,13 +1262,21 @@ export default function App() {
     if (route) {
       recordUndoPoint(route, 'Loaded route from history', false);
     }
+    const entryActivity: ActivityMode = entry.activityMode === 'running' ? 'running' : 'cycling';
     const restored = restoreRouteFromHistory(entry);
-    const autoName = computeAutoRouteName(restored, entry.mode, entry.bikeType, entry.elevationPref);
+    const autoName = computeAutoRouteName(
+      restored,
+      entry.mode,
+      entry.bikeType,
+      entry.elevationPref,
+      entryActivity
+    );
     setRoute(restored);
     setRouteName(entry.name);
     setIsCustomRouteName(entry.name.trim() !== autoName.trim());
     setEditingRouteName(false);
     setPois(entry.poisNearby);
+    setActivityMode(entryActivity);
     setMode(entry.mode);
     setBikeType(entry.bikeType);
     setElevationPref(entry.elevationPref);
@@ -1228,12 +1315,14 @@ export default function App() {
     if (route) {
       recordUndoPoint(route, 'Loaded favorite route', false);
     }
+    const entryActivity: ActivityMode = entry.activityMode === 'running' ? 'running' : 'cycling';
     const restored = restoreRouteFromFavorite(entry);
     setRoute(restored);
     setRouteName(entry.name);
     setIsCustomRouteName(true);
     setEditingRouteName(false);
     setPois(entry.poisNearby);
+    setActivityMode(entryActivity);
     setMode(entry.mode);
     setBikeType(entry.bikeType);
     setElevationPref(entry.elevationPref);
@@ -1269,6 +1358,7 @@ export default function App() {
     const effectiveName = routeName.trim() || suggestedRouteName || 'WWayfinder Favorite';
     const res = toggleFavoriteRoute({
       id: matchedActiveFavorite?.id,
+      activityMode,
       name: effectiveName,
       mode,
       bikeType,
@@ -1406,6 +1496,8 @@ export default function App() {
       setSelectedSurface(null);
 
       try {
+        const sharedAct: ActivityMode = payload.activityMode ?? 'cycling';
+        setActivityMode(sharedAct);
         setMode(payload.mode);
         setBikeType(payload.bikeType);
         setElevationPref(payload.elevationPref);
@@ -1434,15 +1526,22 @@ export default function App() {
           false,
           [],
           payload.name,
-          payload.elevationPref
+          payload.elevationPref,
+          undefined,
+          false,
+          undefined,
+          undefined,
+          true,
+          sharedAct
         );
-        const named: GeneratedRoute = { ...rebuilt, name: payload.name };
+        const named: GeneratedRoute = { ...rebuilt, activityMode: sharedAct, name: payload.name };
         setRoute(named);
         setPois([]);
         setActiveFavoriteId(null);
         clearLoadedStops();
 
         const saved = saveRouteToHistory({
+          activityMode: sharedAct,
           name: payload.name,
           mode: payload.mode,
           bikeType: payload.bikeType,
@@ -1511,9 +1610,13 @@ export default function App() {
     setUndoStack(nextStack);
 
     const restoredOptions = entry.options;
+    const restoredActivity: ActivityMode = restoredOptions?.activityMode ?? activityMode;
     const restoredBike = restoredOptions?.bikeType ?? bikeType;
     const restoredEle = restoredOptions?.elevationPref ?? elevationPref;
     if (restoredOptions) {
+      if (restoredOptions.activityMode !== undefined) {
+        setActivityMode(restoredOptions.activityMode);
+      }
       setBikeType(restoredOptions.bikeType);
       setElevationPref(restoredOptions.elevationPref);
       setAvoidCities(restoredOptions.avoidCities);
@@ -1527,7 +1630,7 @@ export default function App() {
     const restoredName =
       entry.routeName ||
       restored.name ||
-      computeAutoRouteName(restored, mode, restoredBike, restoredEle);
+      computeAutoRouteName(restored, mode, restoredBike, restoredEle, restoredActivity);
     const restoredCustom = entry.isCustomName ?? false;
     setRoute(restored);
     setRouteName(restoredName);
@@ -1538,6 +1641,7 @@ export default function App() {
     if (activeHistoryId) {
       const saved = saveRouteToHistory({
         id: activeHistoryId,
+        activityMode: restoredActivity,
         name: restoredName,
         mode,
         bikeType: restoredBike,
@@ -1551,6 +1655,7 @@ export default function App() {
   }, [
     undoStack,
     activeHistoryId,
+    activityMode,
     mode,
     bikeType,
     elevationPref,
@@ -1568,6 +1673,7 @@ export default function App() {
         if (activeHistoryId) {
           const saved = saveRouteToHistory({
             id: activeHistoryId,
+            activityMode,
             name: trimmed,
             mode,
             bikeType,
@@ -1584,7 +1690,7 @@ export default function App() {
         }
       }
     },
-    [route, activeHistoryId, matchedActiveFavorite, mode, bikeType, elevationPref]
+    [route, activeHistoryId, matchedActiveFavorite, activityMode, mode, bikeType, elevationPref]
   );
 
   const handleResetRouteName = useCallback(() => {
@@ -1596,6 +1702,7 @@ export default function App() {
     if (activeHistoryId) {
       const saved = saveRouteToHistory({
         id: activeHistoryId,
+        activityMode,
         name: autoName,
         mode,
         bikeType,
@@ -1610,7 +1717,16 @@ export default function App() {
         setFavorites(renamed.favorites);
       }
     }
-  }, [route, computeAutoRouteName, activeHistoryId, matchedActiveFavorite, mode, bikeType, elevationPref]);
+  }, [
+    route,
+    computeAutoRouteName,
+    activeHistoryId,
+    matchedActiveFavorite,
+    activityMode,
+    mode,
+    bikeType,
+    elevationPref,
+  ]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -1905,6 +2021,7 @@ export default function App() {
     if (!fav) return null;
     const restored = restoreRouteFromFavorite(fav);
     const suggestedName = generateRouteName({
+      activityMode: fav.activityMode ?? 'cycling',
       mode: fav.mode,
       waypoints: fav.waypoints,
       poisNearby: fav.poisNearby,
@@ -2227,6 +2344,42 @@ export default function App() {
                     : 'hidden lg:block space-y-4'
               }
             >
+              {/* Conscious Activity Mode Toggle (Cycling default; tap Running explicitly) */}
+              <div
+                role="group"
+                aria-label="Activity mode"
+                className="grid grid-cols-2 gap-1.5 p-1 bg-slate-950 rounded-xl border border-slate-800"
+              >
+                <button
+                  type="button"
+                  data-testid="activity-mode-cycling"
+                  aria-pressed={activityMode === 'cycling'}
+                  onClick={() => handleSelectActivityMode('cycling')}
+                  className={`py-2 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition ${
+                    activityMode === 'cycling'
+                      ? 'bg-sky-500 text-slate-950 shadow-sm'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  <Bike className="w-3.5 h-3.5 shrink-0" />
+                  <span>Cycling</span>
+                </button>
+                <button
+                  type="button"
+                  data-testid="activity-mode-running"
+                  aria-pressed={activityMode === 'running'}
+                  onClick={() => handleSelectActivityMode('running')}
+                  className={`py-2 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition ${
+                    activityMode === 'running'
+                      ? 'bg-emerald-500 text-slate-950 shadow-sm'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  <Footprints className="w-3.5 h-3.5 shrink-0" />
+                  <span>Running</span>
+                </button>
+              </div>
+
               {/* Mode Toggle */}
               <div className="grid grid-cols-2 gap-1.5 p-1 bg-slate-950 rounded-xl border border-slate-800">
                 <button
@@ -2341,47 +2494,58 @@ export default function App() {
                 <div className="space-y-1.5">
                   <div className="flex justify-between text-xs">
                     <span className="text-slate-300 font-medium">Target Distance</span>
-                    <span className="font-mono text-sky-400 font-semibold">{targetDistKm} km</span>
+                    <span
+                      className={`font-mono font-semibold ${
+                        activityMode === 'running' ? 'text-emerald-400' : 'text-sky-400'
+                      }`}
+                    >
+                      {targetDistKm} km
+                    </span>
                   </div>
                   <input
+                    key={activityMode}
                     type="range"
-                    min={15}
-                    max={120}
-                    step={5}
+                    min={activityMode === 'running' ? 5 : 15}
+                    max={activityMode === 'running' ? 50 : 120}
+                    step={activityMode === 'running' ? 1 : 5}
                     value={targetDistKm}
                     onChange={(e) => handleChangeTargetDistKm(Number(e.target.value))}
-                    className="w-full accent-sky-500"
+                    className={`w-full ${
+                      activityMode === 'running' ? 'accent-emerald-500' : 'accent-sky-500'
+                    }`}
                   />
                 </div>
               )}
 
-              {/* Path / Bike Type */}
-              <div className="space-y-1.5">
-                <label className="text-xs font-medium text-slate-300">Bike & Surface Type</label>
-                <div className="grid grid-cols-2 gap-1.5">
-                  {(
-                    [
-                      { id: 'race', label: 'Race (Fast Asphalt)' },
-                      { id: 'asphalt_tour', label: 'Asphalt (Low Traffic)' },
-                      { id: 'gravel', label: 'Gravel / All-Road' },
-                      { id: 'mtb', label: 'MTB / Trail' },
-                    ] as { id: BikeType; label: string }[]
-                  ).map((b) => (
-                    <button
-                      key={b.id}
-                      onClick={() => handleSelectBikeType(b.id)}
-                      aria-pressed={bikeType === b.id}
-                      className={`py-2 px-2.5 rounded-lg text-xs border text-left transition ${
-                        bikeType === b.id
-                          ? 'bg-sky-500/15 border-sky-400 text-sky-300 font-semibold'
-                          : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-slate-200'
-                      }`}
-                    >
-                      {b.label}
-                    </button>
-                  ))}
+              {/* Path / Bike Type (Cycling only) */}
+              {activityMode === 'cycling' && (
+                <div className="space-y-1.5">
+                  <label className="text-xs font-medium text-slate-300">Bike & Surface Type</label>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    {(
+                      [
+                        { id: 'race', label: 'Race (Fast Asphalt)' },
+                        { id: 'asphalt_tour', label: 'Asphalt (Low Traffic)' },
+                        { id: 'gravel', label: 'Gravel / All-Road' },
+                        { id: 'mtb', label: 'MTB / Trail' },
+                      ] as { id: BikeType; label: string }[]
+                    ).map((b) => (
+                      <button
+                        key={b.id}
+                        onClick={() => handleSelectBikeType(b.id)}
+                        aria-pressed={bikeType === b.id}
+                        className={`py-2 px-2.5 rounded-lg text-xs border text-left transition ${
+                          bikeType === b.id
+                            ? 'bg-sky-500/15 border-sky-400 text-sky-300 font-semibold'
+                            : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-slate-200'
+                        }`}
+                      >
+                        {b.label}
+                      </button>
+                    ))}
+                  </div>
                 </div>
-              </div>
+              )}
 
               {/* Elevation Preference */}
               <div className="space-y-1.5">
@@ -2407,26 +2571,28 @@ export default function App() {
                 </div>
               </div>
 
-              {/* Avoid Cities & Traffic Lights Toggle */}
-              <label className="flex items-start justify-between gap-2 bg-slate-950/70 border border-slate-800 rounded-xl px-3 py-2 cursor-pointer">
-                <div className="space-y-0.5">
-                  <span className="text-xs text-slate-200 flex items-center gap-1.5 font-medium">
-                    <Trees className="w-3.5 h-3.5 text-emerald-400" />
-                    Avoid Cities &amp; Traffic Lights
-                  </span>
-                  <div className="text-[11px] text-slate-400 leading-snug">
-                    {avoidCities
-                      ? 'Routes around urban centers onto scenic countryside & cycling roads'
-                      : 'Off — direct routing including city & commuter roads'}
+              {/* Avoid Cities & Traffic Lights Toggle (Cycling only) */}
+              {activityMode === 'cycling' && (
+                <label className="flex items-start justify-between gap-2 bg-slate-950/70 border border-slate-800 rounded-xl px-3 py-2 cursor-pointer">
+                  <div className="space-y-0.5">
+                    <span className="text-xs text-slate-200 flex items-center gap-1.5 font-medium">
+                      <Trees className="w-3.5 h-3.5 text-emerald-400" />
+                      Avoid Cities &amp; Traffic Lights
+                    </span>
+                    <div className="text-[11px] text-slate-400 leading-snug">
+                      {avoidCities
+                        ? 'Routes around urban centers onto scenic countryside & cycling roads'
+                        : 'Off — direct routing including city & commuter roads'}
+                    </div>
                   </div>
-                </div>
-                <input
-                  type="checkbox"
-                  checked={avoidCities}
-                  onChange={(e) => handleToggleAvoidCities(e.target.checked)}
-                  className="accent-sky-500 w-4 h-4 mt-0.5 shrink-0"
-                />
-              </label>
+                  <input
+                    type="checkbox"
+                    checked={avoidCities}
+                    onChange={(e) => handleToggleAvoidCities(e.target.checked)}
+                    className="accent-sky-500 w-4 h-4 mt-0.5 shrink-0"
+                  />
+                </label>
+              )}
 
               {/* Collapsible Advanced Settings */}
               <div className="rounded-xl border border-slate-800 bg-slate-950/60 overflow-hidden">
@@ -2451,12 +2617,26 @@ export default function App() {
                       )}
                     </div>
                     <div className="text-[11px] text-slate-400 truncate mt-0.5">
-                      Weather: {weatherMode.replace('_', ' ')}
-                      {avoidFerries ? ' · No ferries' : ' · Ferries ok'}
-                      {mode === 'roundtrip' && preferredDirection ? ` · Dir: ${preferredDirection}` : ''}
-                      {includePois ? ' · POIs' : ''}
-                      {mode === 'roundtrip' && windAware ? ' · Wind' : ''}
-                      {weather ? ` · ${Math.round(weather.tempC)}°C` : ''}
+                      {activityMode === 'running' ? (
+                        <>
+                          {avoidFerries ? 'No ferries' : 'Ferries ok'}
+                          {mode === 'roundtrip' && preferredDirection
+                            ? ` · Dir: ${preferredDirection}`
+                            : ''}
+                          {includePois ? ' · POIs' : ''}
+                        </>
+                      ) : (
+                        <>
+                          Weather: {weatherMode.replace('_', ' ')}
+                          {avoidFerries ? ' · No ferries' : ' · Ferries ok'}
+                          {mode === 'roundtrip' && preferredDirection
+                            ? ` · Dir: ${preferredDirection}`
+                            : ''}
+                          {includePois ? ' · POIs' : ''}
+                          {mode === 'roundtrip' && windAware ? ' · Wind' : ''}
+                          {weather ? ` · ${Math.round(weather.tempC)}°C` : ''}
+                        </>
+                      )}
                     </div>
                   </div>
                   {showAdvancedRouting ? (
@@ -2473,53 +2653,56 @@ export default function App() {
                       value={preferredDirection}
                       onChange={handleSelectPreferredDirection}
                       disabled={mode !== 'roundtrip'}
-                      weather={weather}
+                      weather={activityMode === 'running' ? null : weather}
+                      hideWind={activityMode === 'running'}
                     />
 
-                    {/* Weather Condition & Live Card */}
-                    <div className="space-y-2">
-                      <label className="text-xs font-medium text-slate-300">
-                        Weather &amp; Road Conditions
-                      </label>
-                      <div className="grid grid-cols-5 gap-1">
-                        {(
-                          [
-                            { id: 'auto', label: 'Auto', icon: Sparkles },
-                            { id: 'sunny_dry', label: 'Dry', icon: Sun },
-                            { id: 'cold_damp', label: 'Damp', icon: CloudSun },
-                            { id: 'windy', label: 'Wind', icon: Wind },
-                            { id: 'rainy', label: 'Rain', icon: CloudRain },
-                          ] as { id: WeatherMode; label: string; icon: any }[]
-                        ).map((w) => {
-                          const Icon = w.icon;
-                          return (
-                            <button
-                              key={w.id}
-                              type="button"
-                              onClick={() => handleSelectWeatherMode(w.id)}
-                              aria-pressed={weatherMode === w.id}
-                              className={`py-1.5 px-1 rounded-lg text-[11px] border flex flex-col items-center gap-0.5 transition ${
-                                weatherMode === w.id
-                                  ? 'bg-sky-500/15 border-sky-400 text-sky-300 font-semibold'
-                                  : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-slate-200'
-                              }`}
-                            >
-                              <Icon className="w-3.5 h-3.5" />
-                              <span>{w.label}</span>
-                            </button>
-                          );
-                        })}
-                      </div>
-
-                      {weather && (
-                        <div className="bg-slate-900/80 border border-slate-800 rounded-xl p-2.5 text-xs space-y-1">
-                          <div className="font-medium text-slate-200">{weather.summary}</div>
-                          <div className="text-[11px] text-slate-400 leading-relaxed">
-                            {weather.advice}
-                          </div>
+                    {/* Weather Condition & Live Card (Cycling only) */}
+                    {activityMode === 'cycling' && (
+                      <div className="space-y-2">
+                        <label className="text-xs font-medium text-slate-300">
+                          Weather &amp; Road Conditions
+                        </label>
+                        <div className="grid grid-cols-5 gap-1">
+                          {(
+                            [
+                              { id: 'auto', label: 'Auto', icon: Sparkles },
+                              { id: 'sunny_dry', label: 'Dry', icon: Sun },
+                              { id: 'cold_damp', label: 'Damp', icon: CloudSun },
+                              { id: 'windy', label: 'Wind', icon: Wind },
+                              { id: 'rainy', label: 'Rain', icon: CloudRain },
+                            ] as { id: WeatherMode; label: string; icon: any }[]
+                          ).map((w) => {
+                            const Icon = w.icon;
+                            return (
+                              <button
+                                key={w.id}
+                                type="button"
+                                onClick={() => handleSelectWeatherMode(w.id)}
+                                aria-pressed={weatherMode === w.id}
+                                className={`py-1.5 px-1 rounded-lg text-[11px] border flex flex-col items-center gap-0.5 transition ${
+                                  weatherMode === w.id
+                                    ? 'bg-sky-500/15 border-sky-400 text-sky-300 font-semibold'
+                                    : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-slate-200'
+                                }`}
+                              >
+                                <Icon className="w-3.5 h-3.5" />
+                                <span>{w.label}</span>
+                              </button>
+                            );
+                          })}
                         </div>
-                      )}
-                    </div>
+
+                        {weather && (
+                          <div className="bg-slate-900/80 border border-slate-800 rounded-xl p-2.5 text-xs space-y-1">
+                            <div className="font-medium text-slate-200">{weather.summary}</div>
+                            <div className="text-[11px] text-slate-400 leading-relaxed">
+                              {weather.advice}
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    )}
 
                     {/* Avoid Ferries Toggle */}
                     <label className="flex items-start justify-between gap-2 bg-slate-900/70 border border-slate-800 rounded-xl px-3 py-2 cursor-pointer">
@@ -2555,8 +2738,8 @@ export default function App() {
                       />
                     </label>
 
-                    {/* Optional Wind-Aware Routing Toggle */}
-                    {mode === 'roundtrip' && (
+                    {/* Optional Wind-Aware Routing Toggle (Cycling only) */}
+                    {activityMode === 'cycling' && mode === 'roundtrip' && (
                       <label className="flex items-start justify-between gap-2 bg-slate-900/70 border border-slate-800 rounded-xl px-3 py-2 cursor-pointer">
                         <div className="space-y-0.5">
                           <span className="text-xs text-slate-300 flex items-center gap-1.5 font-medium">
@@ -3564,6 +3747,7 @@ export default function App() {
           mode={mode}
           bikeType={bikeType}
           elevationPref={elevationPref}
+          activityMode={activityMode}
           onChangeRouteName={handleChangeRouteName}
           onResetRouteName={handleResetRouteName}
           onClose={() => setShowExport(false)}
@@ -3578,6 +3762,7 @@ export default function App() {
           mode={exportFavoriteModalData.fav.mode}
           bikeType={exportFavoriteModalData.fav.bikeType}
           elevationPref={exportFavoriteModalData.fav.elevationPref}
+          activityMode={exportFavoriteModalData.fav.activityMode ?? 'cycling'}
           onChangeRouteName={(nextName) => {
             setExportFavoriteTarget({ id: exportFavoriteModalData.fav.id, draftName: nextName });
             if (nextName.trim()) {

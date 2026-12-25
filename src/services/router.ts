@@ -1,4 +1,5 @@
 import type {
+  ActivityMode,
   BikeType,
   ElevationPreference,
   GeneratedRoute,
@@ -9,6 +10,7 @@ import type {
   Waypoint,
   WeatherData,
 } from '../types';
+import { getExportSportType } from './routeExport';
 import {
   analyzeRouteCivilization,
   analyzeRouteFerries,
@@ -223,10 +225,16 @@ function angularDiff(a: number, b: number): number {
   return diff > 180 ? 360 - diff : diff;
 }
 
+export const RUNNING_BROUTER_PROFILE = 'hiking-mountain';
+
 export function selectBrouterProfile(
   bikeType: BikeType,
-  _isDampOrCold: boolean
+  _isDampOrCold: boolean,
+  activityMode: ActivityMode = 'cycling'
 ): string {
+  if (activityMode === 'running') {
+    return RUNNING_BROUTER_PROFILE;
+  }
   switch (bikeType) {
     case 'race':
       return 'fastbike-lowtraffic';
@@ -241,7 +249,13 @@ export function selectBrouterProfile(
   }
 }
 
-export function selectFallbackBrouterProfile(bikeType: BikeType): string | null {
+export function selectFallbackBrouterProfile(
+  bikeType: BikeType,
+  activityMode: ActivityMode = 'cycling'
+): string | null {
+  if (activityMode === 'running') {
+    return null;
+  }
   switch (bikeType) {
     case 'race':
       return 'fastbike';
@@ -273,14 +287,19 @@ function isManualOrProtectedWaypoint(wp: Waypoint): boolean {
  * Builds verified BRouter safety/condition profile overrides.
  * Probed live against brouter.de: `avoid_unsafe=1` is supported (HTTP 200) on
  * `fastbike-lowtraffic`, `fastbike-verylowtraffic`, and `gravel`.
- * Conservatively enabled for `avoidCities`, `asphalt_tour`, and wet/cold (`isDampOrCold`) conditions.
+ * For running (`hiking-mountain`), `isDampOrCold` is ignored and verified literal globals
+ * `SAC_scale_limit=1`, `SAC_scale_preferred=0`, and `consider_noise=1` are applied.
  */
 export function buildBrouterSafetyParams(
   bikeType: BikeType,
   profile: string,
   isDampOrCold: boolean,
-  avoidCities: boolean
+  avoidCities: boolean,
+  activityMode: ActivityMode = 'cycling'
 ): string {
+  if (activityMode === 'running' || profile === RUNNING_BROUTER_PROFILE) {
+    return '&profile:SAC_scale_limit=1&profile:SAC_scale_preferred=0&profile:consider_noise=1';
+  }
   const supportsAvoidUnsafe =
     profile === 'fastbike-lowtraffic' ||
     profile === 'fastbike-verylowtraffic' ||
@@ -298,6 +317,7 @@ export function buildBrouterSafetyParams(
  * - `fastbike-lowtraffic`: declares `assign allow_ferries = true` -> `&profile:allow_ferries=0`
  * - `fastbike`: declares `assign allow_ferries = true` -> `&profile:allow_ferries=0`
  * - `mtb`: declares `assign allow_ferries 1` -> `&profile:allow_ferries=0`
+ * - `hiking-mountain`: declares `assign allow_ferries true` -> `&profile:allow_ferries=0`
  * - `fastbike-verylowtraffic`: NO `allow_ferries` variable (avoid sending unknown param -> HTTP 500)
  * - `gravel`: NO `allow_ferries` variable (avoid sending unknown param -> HTTP 500)
  * Profiles without a native toggle are protected via `analyzeRouteFerries` + scoring penalty
@@ -309,6 +329,7 @@ export const BROUTER_FERRY_PROFILE_PARAMS: Readonly<Record<string, string | null
   'fastbike-verylowtraffic': null,
   gravel: null,
   mtb: '&profile:allow_ferries=0',
+  'hiking-mountain': '&profile:allow_ferries=0',
 };
 
 export function buildBrouterFerryParams(profile: string, avoidFerries = true): string {
@@ -319,9 +340,19 @@ export function buildBrouterFerryParams(profile: string, avoidFerries = true): s
 export function buildBrouterTerrainParams(
   bikeType: BikeType,
   elevationPref: ElevationPreference = 'rolling',
-  profileOverride?: string
+  profileOverride?: string,
+  activityMode: ActivityMode = 'cycling'
 ): string {
-  const activeProfile = profileOverride || selectBrouterProfile(bikeType, false);
+  const activeProfile = profileOverride || selectBrouterProfile(bikeType, false, activityMode);
+  if (activeProfile === RUNNING_BROUTER_PROFILE || activityMode === 'running') {
+    // In `hiking-mountain.brf`, `uphillcost`/`downhillcost` are computed expressions (never override them directly!).
+    // Use the declared top-level literals `consider_elevation`, `uphillcostvalue`, `uphillcutoffvalue`,
+    // `downhillcostvalue`, and `downhillcutoffvalue`.
+    if (elevationPref === 'flat') {
+      return '&profile:consider_elevation=1&profile:uphillcostvalue=45&profile:uphillcutoffvalue=1&profile:downhillcostvalue=20&profile:downhillcutoffvalue=1';
+    }
+    return '';
+  }
   // BRouter's built-in `gravel` profile does not declare uphillcost/downhillcost variables (HTTP 500)
   if (activeProfile === 'gravel' || elevationPref === 'rolling') return '';
   if (elevationPref === 'flat') {
@@ -497,8 +528,19 @@ function parseSurfaces(
   return { surfaces: result, coordSurfaces, unknownSurfacePct };
 }
 
-export function buildGpx(coords: [number, number, number][], name: string): string {
+export function estimateRunningMinutes(distKm: number, ascentM: number): number {
+  if (distKm <= 0) return 0;
+  // ~10 km/h (6:00 min/km) flat pace + 1 minute per 15 m of climbing
+  return Math.max(1, Math.round(distKm * 6.0 + Math.max(0, ascentM) / 15));
+}
+
+export function buildGpx(
+  coords: [number, number, number][],
+  name: string,
+  activityMode: ActivityMode = 'cycling'
+): string {
   const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  const sportType = getExportSportType(activityMode);
   const trkpts = coords
     .map(
       ([lon, lat, ele]) =>
@@ -513,6 +555,7 @@ export function buildGpx(coords: [number, number, number][], name: string): stri
   </metadata>
   <trk>
     <name>${esc(name)}</name>
+    <type>${sportType}</type>
     <trkseg>
 ${trkpts}
     </trkseg>
@@ -523,9 +566,11 @@ ${trkpts}
 export function buildTcx(
   coords: [number, number, number][],
   cumDistKm: number[],
-  name: string
+  name: string,
+  activityMode: ActivityMode = 'cycling'
 ): string {
   const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  const sportType = getExportSportType(activityMode);
   const startIso = new Date().toISOString();
   const pts = coords
     .map(([lon, lat, ele], idx) => {
@@ -546,7 +591,7 @@ export function buildTcx(
   return `<?xml version="1.0" encoding="UTF-8"?>
 <TrainingCenterDatabase xmlns="http://www.garmin.com/xmlschemas/TrainingCenterDatabase/v2">
   <Courses>
-    <Course>
+    <Course Sport="${sportType}">
       <Name>${esc(name.slice(0, 15))}</Name>
       <Lap>
         <TotalTimeSeconds>3600</TotalTimeSeconds>
@@ -1005,7 +1050,8 @@ export async function routeFromWaypoints(
   avoidCities = false,
   signal?: AbortSignal,
   httpBudget?: BrouterHttpBudget,
-  avoidFerries = true
+  avoidFerries = true,
+  activityMode: ActivityMode = 'cycling'
 ): Promise<GeneratedRoute> {
   if (waypoints.length < 2) {
     throw new Error('At least 2 waypoints are required.');
@@ -1013,12 +1059,21 @@ export async function routeFromWaypoints(
   if (signal?.aborted) {
     throw createAbortError();
   }
+  const isRunning = activityMode === 'running';
+  const effIsDampOrCold = isRunning ? false : isDampOrCold;
   const baseUrl = getBrouterBaseUrl();
-  const profile = profileOverride || selectBrouterProfile(bikeType, isDampOrCold);
-  const terrainParams = buildBrouterTerrainParams(bikeType, elevationPref, profile);
-  const safetyParams = buildBrouterSafetyParams(bikeType, profile, isDampOrCold, avoidCities);
+  const profile = profileOverride || selectBrouterProfile(bikeType, effIsDampOrCold, activityMode);
+  const terrainParams = buildBrouterTerrainParams(bikeType, elevationPref, profile, activityMode);
+  const safetyParams = buildBrouterSafetyParams(
+    bikeType,
+    profile,
+    effIsDampOrCold,
+    avoidCities,
+    activityMode
+  );
   const ferryParams = buildBrouterFerryParams(profile, avoidFerries);
-  const nogoParams = buildUrbanSoftNogos(waypoints, avoidCities, 6);
+  // Skip urban soft-nogos in running mode so short runs can use city parks freely and dense footpath graphs stay fast
+  const nogoParams = isRunning ? '' : buildUrbanSoftNogos(waypoints, avoidCities, 6);
   const simplifiedNogoParams = nogoParams ? buildUrbanSoftNogos(waypoints, avoidCities, 2) : '';
   const lonlats = waypoints.map((w) => `${w.lon.toFixed(6)},${w.lat.toFixed(6)}`).join('|');
   const url = `${baseUrl}?lonlats=${lonlats}&profile=${profile}${terrainParams}${safetyParams}${ferryParams}${nogoParams}&alternativeidx=0&format=geojson`;
@@ -1064,7 +1119,7 @@ export async function routeFromWaypoints(
     coordSurfaces: rawCoordSurfaces,
     unknownSurfacePct,
   } = parseSurfaces(props.messages || [], rawMetrics.cumDistKm);
-  const civilization = analyzeRouteCivilization(props.messages || []);
+  const civilization = analyzeRouteCivilization(props.messages || [], activityMode);
   const ferry = analyzeRouteFerries(props.messages || []);
 
   const trimmedResult = trimResidualBacktracks(
@@ -1082,7 +1137,9 @@ export async function routeFromWaypoints(
   const finalTrackKm = cumDistKm[cumDistKm.length - 1] || rawDistKm;
   const distKm = Math.round((trimmedResult.trimmed ? finalTrackKm : rawDistKm) * 10) / 10;
   const ascentM = Math.round(Number(props['filtered ascend']) || 0);
-  const estMinutes = Math.round((Number(props['total-time']) || 0) / 60);
+  const estMinutes = isRunning
+    ? estimateRunningMinutes(distKm, ascentM)
+    : Math.round((Number(props['total-time']) || 0) / 60);
   const smoothness = analyzeRouteSmoothness(coords, cumDistKm, props.messages || []);
   const geometry = analyzeRouteGeometry(coords, cumDistKm);
   const quality = evaluateRouteQuality(
@@ -1093,13 +1150,15 @@ export async function routeFromWaypoints(
     geometry,
     unknownSurfacePct,
     ferry,
-    avoidFerries
+    avoidFerries,
+    activityMode
   );
 
-  const gpx = buildGpx(coords, routeName);
-  const tcx = buildTcx(coords, cumDistKm, routeName);
+  const gpx = buildGpx(coords, routeName, activityMode);
+  const tcx = buildTcx(coords, cumDistKm, routeName, activityMode);
 
   return {
+    activityMode,
     coords,
     coordSurfaces,
     cumDistKm,
@@ -1153,7 +1212,9 @@ function chooseLoopBearing(
     (config.weatherMode === 'windy' || (weather !== null && weather.windKmh >= 12));
 
   const distToStuttgartCenter = haversineKm(config.start.lat, config.start.lon, 48.778, 9.180);
-  const nearStuttgartSuburbs = distToStuttgartCenter > 2.5 && distToStuttgartCenter < 18.0;
+  const isShortRunning = config.activityMode === 'running' && config.targetDistKm <= 18;
+  const nearStuttgartSuburbs =
+    !isShortRunning && distToStuttgartCenter > 2.5 && distToStuttgartCenter < 18.0;
   const bearingToStuttgart = nearStuttgartSuburbs
     ? bearingDeg(config.start.lat, config.start.lon, 48.778, 9.180)
     : 0;
@@ -1197,11 +1258,13 @@ function chooseLoopBearing(
 export function computeMaxStartReachKm(
   targetDistKm: number,
   radiusKm: number,
-  elevationPref: ElevationPreference
+  elevationPref: ElevationPreference,
+  activityMode: ActivityMode = 'cycling'
 ): number {
   const targetCap = targetDistKm * (elevationPref === 'flat' ? 0.34 : 0.31);
   const radCap = radiusKm * (elevationPref === 'flat' ? 2.35 : 2.15);
-  return Math.max(2.8, Math.round(Math.min(targetCap, radCap) * 100) / 100);
+  const minFloor = activityMode === 'running' ? 0.85 : 2.8;
+  return Math.max(minFloor, Math.round(Math.min(targetCap, radCap) * 100) / 100);
 }
 
 /**
@@ -1251,8 +1314,10 @@ export async function selectTerrainBearings(
 ): Promise<{ bearings: TerrainBearingCandidate[]; startEle: number | null }> {
   const avoidCities = Boolean(config.avoidCities);
   const preferredBearing = compassDirectionToBearing(config.preferredDirection);
+  const isShortRunning = config.activityMode === 'running' && config.targetDistKm <= 18;
   const distToStuttgartCenter = haversineKm(config.start.lat, config.start.lon, 48.778, 9.180);
-  const nearStuttgartSuburbs = distToStuttgartCenter > 2.5 && distToStuttgartCenter < 18.0;
+  const nearStuttgartSuburbs =
+    !isShortRunning && distToStuttgartCenter > 2.5 && distToStuttgartCenter < 18.0;
   const bearingToStuttgart = nearStuttgartSuburbs
     ? bearingDeg(config.start.lat, config.start.lon, 48.778, 9.180)
     : 0;
@@ -1603,11 +1668,15 @@ function pickBestAnchorOrPoi(
   avoidCities = false,
   targetDistKm = 35,
   loopCenter?: { lat: number; lon: number },
-  disableRegionalAnchors = false
+  disableRegionalAnchors = false,
+  activityMode: ActivityMode = 'cycling'
 ): { id: string; lat: number; lon: number; label: string; isPoi: boolean } | null {
-  const isOffroadBike = bikeType === 'gravel' || bikeType === 'mtb';
-  // Strictly bound anchor snap distance to targetDistKm so short loops (e.g. 30 km) never inflate to 55-60 km
-  const distBoundSnap = Math.max(1.4, targetDistKm * 0.095);
+  const isRunning = activityMode === 'running';
+  const isOffroadBike = !isRunning && (bikeType === 'gravel' || bikeType === 'mtb');
+  // Strictly bound anchor snap distance to targetDistKm so short loops (e.g. 30 km cycling or 5-10 km running) never inflate
+  const distBoundSnap = isRunning
+    ? Math.max(0.45, targetDistKm * 0.08)
+    : Math.max(1.4, targetDistKm * 0.095);
   const rawMaxAnchorDist =
     elevationPref === 'hilly'
       ? Math.min(5.5, radKm * 0.72)
@@ -1619,8 +1688,10 @@ function pickBestAnchorOrPoi(
   const maxAnchorDist = Math.min(rawMaxAnchorDist, distBoundSnap);
 
   // Max straight-line reach from start coupled tightly to current radiusKm so short/shrunk loops stay on target
-  const maxStartDist = computeMaxStartReachKm(targetDistKm, radKm, elevationPref);
-  const minStartDist = Math.min(2.2, Math.max(1.2, targetDistKm * 0.05));
+  const maxStartDist = computeMaxStartReachKm(targetDistKm, radKm, elevationPref, activityMode);
+  const minStartDist = isRunning
+    ? Math.min(1.5, Math.max(0.45, targetDistKm * 0.08))
+    : Math.min(2.2, Math.max(1.2, targetDistKm * 0.05));
 
   const vertexSectorBrng = loopCenter
     ? bearingDeg(loopCenter.lat, loopCenter.lon, vertexLat, vertexLon)
@@ -1629,7 +1700,7 @@ function pickBestAnchorOrPoi(
   let bestAnchor: RegionalAnchor | null = null;
   let bestAnchorScore = Infinity;
 
-  const anchorPool = disableRegionalAnchors ? [] : REGIONAL_CYCLING_ANCHORS;
+  const anchorPool = disableRegionalAnchors || isRunning ? [] : REGIONAL_CYCLING_ANCHORS;
   for (const anchor of anchorPool) {
     if (usedIds.has(anchor.id)) continue;
     // Skip city-center anchors when "Avoid Cities" is enabled
@@ -1684,7 +1755,9 @@ function pickBestAnchorOrPoi(
     };
   }
 
-  const maxPoiDist = Math.min(1.6, radKm * 0.38, distBoundSnap * 0.75);
+  const maxPoiDist = isRunning
+    ? Math.min(0.75, radKm * 0.35, distBoundSnap * 0.75)
+    : Math.min(1.6, radKm * 0.38, distBoundSnap * 0.75);
   let bestPoi: POI | null = null;
   let bestScore = Infinity;
 
@@ -1735,7 +1808,8 @@ async function nudgeVerticesForTerrain(
   elevationPref: ElevationPreference,
   startEle: number | null,
   radiusKm: number,
-  isValleyCorridor = false
+  isValleyCorridor = false,
+  activityMode: ActivityMode = 'cycling'
 ): Promise<Waypoint[]> {
   if (elevationPref === 'rolling') return waypoints;
 
@@ -1745,7 +1819,8 @@ async function nudgeVerticesForTerrain(
   }
   if (editableIndices.length === 0) return waypoints;
 
-  const stepKm = Math.min(1.8, Math.max(0.5, radiusKm * 0.2));
+  const minStepKm = activityMode === 'running' ? 0.15 : 0.5;
+  const stepKm = Math.min(1.8, Math.max(minStepKm, radiusKm * 0.2));
   const dirs = [0, 45, 90, 135, 180, 225, 270, 315];
   const stencilPerIdx = 1 + dirs.length;
   const queryPts: { lat: number; lon: number }[] = [];
@@ -2133,6 +2208,9 @@ export function snapWaypointsOutOfSpurs(
       const candLon = coords[pick][0];
 
       // Guard: never collapse a waypoint onto start/finish, neighbors, or an opposing leg of the loop
+      const minEndClear = totalTrackKm < 15 ? Math.max(0.25, totalTrackKm * 0.05) : 0.7;
+      const minNeighborClear = totalTrackKm < 15 ? Math.max(0.2, totalTrackKm * 0.04) : 0.5;
+      const minOppClear = totalTrackKm < 15 ? Math.max(0.16, totalTrackKm * 0.03) : 0.35;
       const distToStart = haversineKm(newWps[0].lat, newWps[0].lon, candLat, candLon);
       const distToEnd = haversineKm(
         newWps[newWps.length - 1].lat,
@@ -2149,7 +2227,7 @@ export function snapWaypointsOutOfSpurs(
         cumDistKm,
         prevBound,
         nextBound,
-        0.35
+        minOppClear
       );
 
       // If an auto-anchor itself causes a local U-turn and can't cleanly snap forward, drop this single auto-anchor
@@ -2160,10 +2238,10 @@ export function snapWaypointsOutOfSpurs(
         neighborChordKm <= totalTrackKm * 0.45;
 
       if (
-        distToStart >= 0.7 &&
-        distToEnd >= 0.7 &&
-        distToPrev >= 0.5 &&
-        distToNext >= 0.5 &&
+        distToStart >= minEndClear &&
+        distToEnd >= minEndClear &&
+        distToPrev >= minNeighborClear &&
+        distToNext >= minNeighborClear &&
         clearOfOpposingLeg
       ) {
         newWps[idx] = {
@@ -2197,7 +2275,8 @@ async function routeWithQualityFallback(
   elevationPref: ElevationPreference,
   avoidCities = false,
   httpBudget?: BrouterHttpBudget,
-  avoidFerries = true
+  avoidFerries = true,
+  activityMode: ActivityMode = 'cycling'
 ): Promise<GeneratedRoute> {
   const primary = await routeFromWaypoints(
     waypoints,
@@ -2210,14 +2289,15 @@ async function routeWithQualityFallback(
     avoidCities,
     undefined,
     httpBudget,
-    avoidFerries
+    avoidFerries,
+    activityMode
   );
 
   if (primary.quality?.passed) {
     return primary;
   }
 
-  const fallbackProfile = selectFallbackBrouterProfile(bikeType);
+  const fallbackProfile = selectFallbackBrouterProfile(bikeType, activityMode);
   if (
     !fallbackProfile ||
     getBrouterCooldownStatus().active ||
@@ -2238,7 +2318,8 @@ async function routeWithQualityFallback(
       avoidCities,
       undefined,
       httpBudget,
-      avoidFerries
+      avoidFerries,
+      activityMode
     );
     const accept = shouldAcceptFallbackRoute({
       primary,
@@ -2259,13 +2340,16 @@ export async function generateSmartRoute(
   weather: WeatherData | null,
   pois: POI[]
 ): Promise<GeneratedRoute> {
+  const activityMode: ActivityMode = config.activityMode ?? 'cycling';
+  const isRunning = activityMode === 'running';
   const avoidCities = Boolean(config.avoidCities);
   const avoidFerries = config.avoidFerries ?? true;
-  const disableRegionalAnchors = Boolean(config.disableRegionalAnchors);
-  const isDampOrCold =
-    config.weatherMode === 'cold_damp' ||
-    config.weatherMode === 'rainy' ||
-    (config.weatherMode === 'auto' && Boolean(weather?.isDampOrCold));
+  const disableRegionalAnchors = isRunning || Boolean(config.disableRegionalAnchors);
+  const isDampOrCold = isRunning
+    ? false
+    : config.weatherMode === 'cold_damp' ||
+      config.weatherMode === 'rainy' ||
+      (config.weatherMode === 'auto' && Boolean(weather?.isDampOrCold));
 
   const httpBudget: BrouterHttpBudget = { used: 0, max: MAX_SMART_ROUTE_HTTP_REQUESTS };
 
@@ -2283,17 +2367,40 @@ export async function generateSmartRoute(
       config.elevationPref,
       avoidCities,
       httpBudget,
-      avoidFerries
+      avoidFerries,
+      activityMode
     );
   }
 
-  // Use 5 via-points (Hexagon) for >= 70 km routes so long loops stay open and resist out-and-back collapse
-  const useHexagon = config.targetDistKm >= 70;
-  const perimeterFactor = useHexagon ? 6.0 : 5.878;
-  const roadTortuosity =
-    config.bikeType === 'gravel' || config.bikeType === 'mtb' ? 1.38 : 1.26;
-  let radiusKm = Math.max(1.5, config.targetDistKm / (perimeterFactor * roadTortuosity));
-  const { bearings, startEle } = await selectTerrainBearings(config, weather, radiusKm);
+  // Running loop via-point scaling: 3 (triangle) for 5-12 km, 4 (pentagon) for 13-35 km, 5 (hexagon) for >35 km
+  // Cycling loop via-point scaling: 4 for <70 km, 5 (hexagon) for >=70 km
+  const useTriangle = isRunning && config.targetDistKm <= 12;
+  const useHexagon = isRunning ? config.targetDistKm > 35 : config.targetDistKm >= 70;
+  const perimeterFactor = useTriangle ? 4 * Math.SQRT2 : useHexagon ? 6.0 : 5.878;
+  const roadTortuosity = isRunning
+    ? 1.3
+    : config.bikeType === 'gravel' || config.bikeType === 'mtb'
+      ? 1.38
+      : 1.26;
+  const minInitialRadius = isRunning ? 0.42 : 1.5;
+  const minCalibRadius = isRunning ? 0.35 : 1.4;
+  let radiusKm = Math.max(minInitialRadius, config.targetDistKm / (perimeterFactor * roadTortuosity));
+
+  const effectiveBearingConfig: RouteRequestConfig = isRunning
+    ? {
+        ...config,
+        activityMode: 'running',
+        windAware: false,
+        weatherMode: 'sunny_dry',
+        avoidCities: config.targetDistKm > 18 ? avoidCities : false,
+      }
+    : config;
+  const effectiveWeather = isRunning ? null : weather;
+  const { bearings, startEle } = await selectTerrainBearings(
+    effectiveBearingConfig,
+    effectiveWeather,
+    radiusKm
+  );
 
   const buildLoopWaypoints = async (
     bearing: TerrainBearingCandidate,
@@ -2319,43 +2426,54 @@ export async function generateSmartRoute(
         const sideBrng = latKm >= 0 ? (theta + 90) % 360 : (theta + 270) % 360;
         return destinationPoint(along.lat, along.lon, sideBrng, Math.abs(latKm));
       };
-      const pattern = useHexagon
+      const pattern = useTriangle
         ? [
-            { fwd: 0.35 * longReach, latSide: (0.92 * sideSign + sideBias) * sideOffset },
-            { fwd: 0.85 * longReach, latSide: (0.85 * sideSign + sideBias) * sideOffset },
-            { fwd: 1.05 * longReach, latSide: sideBias * 0.5 * sideOffset },
-            { fwd: 0.85 * longReach, latSide: (-0.85 * sideSign + sideBias) * sideOffset },
-            { fwd: 0.35 * longReach, latSide: (-0.92 * sideSign + sideBias) * sideOffset },
+            { fwd: 0.48 * longReach, latSide: (0.88 * sideSign + sideBias) * sideOffset },
+            { fwd: 1.02 * longReach, latSide: sideBias * 0.45 * sideOffset },
+            { fwd: 0.48 * longReach, latSide: (-0.88 * sideSign + sideBias) * sideOffset },
           ]
-        : [
-            { fwd: 0.38 * longReach, latSide: (0.9 * sideSign + sideBias) * sideOffset },
-            { fwd: 0.95 * longReach, latSide: (0.62 * sideSign + sideBias) * sideOffset },
-            { fwd: 0.97 * longReach, latSide: (-0.62 * sideSign + sideBias) * sideOffset },
-            { fwd: 0.4 * longReach, latSide: (-0.9 * sideSign + sideBias) * sideOffset },
-          ];
+        : useHexagon
+          ? [
+              { fwd: 0.35 * longReach, latSide: (0.92 * sideSign + sideBias) * sideOffset },
+              { fwd: 0.85 * longReach, latSide: (0.85 * sideSign + sideBias) * sideOffset },
+              { fwd: 1.05 * longReach, latSide: sideBias * 0.5 * sideOffset },
+              { fwd: 0.85 * longReach, latSide: (-0.85 * sideSign + sideBias) * sideOffset },
+              { fwd: 0.35 * longReach, latSide: (-0.92 * sideSign + sideBias) * sideOffset },
+            ]
+          : [
+              { fwd: 0.38 * longReach, latSide: (0.9 * sideSign + sideBias) * sideOffset },
+              { fwd: 0.95 * longReach, latSide: (0.62 * sideSign + sideBias) * sideOffset },
+              { fwd: 0.97 * longReach, latSide: (-0.62 * sideSign + sideBias) * sideOffset },
+              { fwd: 0.4 * longReach, latSide: (-0.9 * sideSign + sideBias) * sideOffset },
+            ];
       rawVertices = pattern.map((o) => offsetPoint(o.fwd, o.latSide));
     } else {
       loopCenter = destinationPoint(config.start.lat, config.start.lon, theta, rad);
-      const offsets = useHexagon
+      const offsets = useTriangle
         ? clockwise
-          ? [-120, -60, 0, 60, 120]
-          : [120, 60, 0, -60, -120]
-        : clockwise
-          ? [-108, -36, 36, 108]
-          : [108, 36, -36, -108];
+          ? [-90, 0, 90]
+          : [90, 0, -90]
+        : useHexagon
+          ? clockwise
+            ? [-120, -60, 0, 60, 120]
+            : [120, 60, 0, -60, -120]
+          : clockwise
+            ? [-108, -36, 36, 108]
+            : [108, 36, -36, -108];
       rawVertices = offsets.map((off) =>
         destinationPoint(loopCenter.lat, loopCenter.lon, (theta + off + 360) % 360, rad)
       );
     }
 
+    const shouldPushUrban = isRunning ? config.targetDistKm > 18 && avoidCities : avoidCities;
     const cleanVertices = rawVertices.map((v) =>
       pushVertexOutOfUrbanZones(
         v.lat,
         v.lon,
-        avoidCities,
+        shouldPushUrban,
         config.start.lat,
         config.start.lon,
-        computeMaxStartReachKm(config.targetDistKm, rad, config.elevationPref)
+        computeMaxStartReachKm(config.targetDistKm, rad, config.elevationPref, activityMode)
       )
     );
 
@@ -2371,10 +2489,11 @@ export async function generateSmartRoute(
           rad,
           config.elevationPref,
           config.bikeType,
-          avoidCities,
+          shouldPushUrban,
           config.targetDistKm,
           loopCenter,
-          disableRegionalAnchors
+          disableRegionalAnchors,
+          activityMode
         );
         if (picked) {
           usedIds.add(picked.id.replace('wp-poi-', ''));
@@ -2405,11 +2524,12 @@ export async function generateSmartRoute(
       config.elevationPref,
       startEle,
       rad,
-      Boolean(bearing.isValleyCorridor)
+      Boolean(bearing.isValleyCorridor),
+      activityMode
     );
   };
 
-  const routeName = `WWayfinder ${config.targetDistKm}km Loop`;
+  const routeName = `WWayfinder ${config.targetDistKm}km ${isRunning ? 'Run' : 'Loop'}`;
   let brouterCallsUsed = 0;
 
   const canMakeCall = (reserve = 0): boolean =>
@@ -2433,7 +2553,8 @@ export async function generateSmartRoute(
       avoidCities,
       undefined,
       httpBudget,
-      avoidFerries
+      avoidFerries,
+      activityMode
     );
   };
 
@@ -2449,6 +2570,7 @@ export async function generateSmartRoute(
       elevationPref: config.elevationPref,
       bikeType: config.bikeType,
       avoidFerries,
+      activityMode,
     });
 
   const isStrongEarlyExit = (r: GeneratedRoute): boolean => {
@@ -2461,7 +2583,9 @@ export async function generateSmartRoute(
     const distErr = Math.abs(r.distKm - config.targetDistKm) / Math.max(config.targetDistKm, 1);
     if (distErr > 0.14) return false;
     const civ = r.quality.civilization;
-    if (avoidCities && civ && (civ.urbanPct >= 25 || civ.highTrafficPct > 18)) {
+    if (isRunning) {
+      if (civ && civ.highTrafficPct > 6) return false;
+    } else if (avoidCities && civ && (civ.urbanPct >= 25 || civ.highTrafficPct > 18)) {
       return false;
     }
     const gainPerKm = r.ascentM / Math.max(r.distKm, 1);
@@ -2530,9 +2654,10 @@ export async function generateSmartRoute(
   let bestRoute = route;
   let bestWaypoints = waypoints;
   let bestScore = scoreCandidate(route);
+  const minValidKm = isRunning ? 2.0 : 3.0;
 
   const maybeUpdateBest = (cand: GeneratedRoute, candWps: Waypoint[]) => {
-    if (cand.distKm < Math.max(3.0, config.targetDistKm * 0.45)) return;
+    if (cand.distKm < Math.max(minValidKm, config.targetDistKm * 0.45)) return;
     const candScore = scoreCandidate(cand);
     const candErr = relDistErr(cand);
     const bestErr = relDistErr(bestRoute);
@@ -2572,16 +2697,16 @@ export async function generateSmartRoute(
   };
 
   let snap = snapWaypointsOutOfSpurs(waypoints, route.coords, route.cumDistKm);
-  const estCleanKm = Math.max(3.0, route.distKm - snap.removedKm);
+  const estCleanKm = Math.max(minValidKm, route.distKm - snap.removedKm);
 
   for (let pass = 0; pass < 2; pass++) {
     if (!canMakeCall(2)) break;
-    const curKm = pass === 0 ? estCleanKm : Math.max(3.0, route.distKm);
+    const curKm = pass === 0 ? estCleanKm : Math.max(minValidKm, route.distKm);
     const ratio = config.targetDistKm / curKm;
     if (ratio >= 0.89 && ratio <= 1.11) break;
 
     const clampedScale = Math.max(0.55, Math.min(1.75, Math.pow(ratio, 0.88)));
-    radiusKm = Math.max(1.4, radiusKm * clampedScale);
+    radiusKm = Math.max(minCalibRadius, radiusKm * clampedScale);
 
     // Disable auto-anchors when shrinking strongly (ratio < 0.82) or on pass 2 so calibration converges cleanly
     const allowAnchorsOnPass = pass === 0 && ratio >= 0.82;
@@ -2600,15 +2725,17 @@ export async function generateSmartRoute(
   route = bestRoute;
   waypoints = bestWaypoints;
 
-  // Phase 3: Single combined repair pass (misplaced offroad road via-points + dead-end spurs / auto-anchor U-turns)
+  // Phase 3: Single combined repair pass (misplaced offroad road via-points for cycling + dead-end spurs / auto-anchor U-turns)
   if (canMakeCall(1)) {
-    const roadRepair = repairMisplacedRoadViaPoints(
-      waypoints,
-      route.coords,
-      route.coordSurfaces,
-      route.cumDistKm,
-      config.bikeType
-    );
+    const roadRepair = isRunning
+      ? { waypoints, changed: false }
+      : repairMisplacedRoadViaPoints(
+          waypoints,
+          route.coords,
+          route.coordSurfaces,
+          route.cumDistKm,
+          config.bikeType
+        );
     const spurRepair = snapWaypointsOutOfSpurs(
       roadRepair.waypoints,
       route.coords,
@@ -2639,7 +2766,7 @@ export async function generateSmartRoute(
 
   // Phase 4: Guarded fallback profile (only if primary failed & budget allows & no active cooldown)
   if (!route.quality?.passed && canMakeCall(0)) {
-    const fallbackProfile = selectFallbackBrouterProfile(config.bikeType);
+    const fallbackProfile = selectFallbackBrouterProfile(config.bikeType, activityMode);
     if (fallbackProfile) {
       try {
         const fallbackRoute = await callRoute(waypoints, fallbackProfile);

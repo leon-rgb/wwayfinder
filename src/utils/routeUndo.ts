@@ -1,4 +1,5 @@
 import type {
+  ActivityMode,
   BikeType,
   ElevationPreference,
   GeneratedRoute,
@@ -8,6 +9,7 @@ import type {
 export const MAX_UNDO_STEPS = 20;
 
 export interface RouteUndoOptions {
+  activityMode?: ActivityMode;
   bikeType: BikeType;
   elevationPref: ElevationPreference;
   avoidCities: boolean;

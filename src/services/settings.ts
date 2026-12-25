@@ -1,13 +1,17 @@
-import type { BikeType, ElevationPreference, RouteMode, WeatherMode } from '../types';
+import type { ActivityMode, BikeType, ElevationPreference, RouteMode, WeatherMode } from '../types';
 
 export const SETTINGS_STORAGE_KEY = 'wwayfinder_settings_v1';
 
 export interface AppSettings {
   /** Master switch to enable or completely disable fetching/showing route photos */
   photosEnabled: boolean;
+  /** Default activity mode (legacy missing field defaults to 'cycling') */
+  activityMode?: ActivityMode;
   /** Default routing planner settings applied on launch and "Reset to defaults" */
   defaultMode: RouteMode;
   defaultTargetDistKm: number;
+  /** Default running target distance in km (5..50, step 1) */
+  defaultRunningTargetDistKm?: number;
   defaultBikeType: BikeType;
   defaultElevationPref: ElevationPreference;
   defaultWeatherMode: WeatherMode;
@@ -19,8 +23,10 @@ export interface AppSettings {
 
 export const DEFAULT_APP_SETTINGS: AppSettings = {
   photosEnabled: true,
+  activityMode: 'cycling',
   defaultMode: 'roundtrip',
   defaultTargetDistKm: 35,
+  defaultRunningTargetDistKm: 10,
   defaultBikeType: 'race',
   defaultElevationPref: 'rolling',
   defaultWeatherMode: 'auto',
@@ -44,15 +50,22 @@ function sanitizeSettings(raw: unknown): AppSettings {
     ? Math.max(15, Math.min(120, Math.round(distNum / 5) * 5))
     : DEFAULT_APP_SETTINGS.defaultTargetDistKm;
 
+  const runDistNum = Number(obj.defaultRunningTargetDistKm);
+  const clampedRunDist = Number.isFinite(runDistNum)
+    ? Math.max(5, Math.min(50, Math.round(runDistNum)))
+    : (DEFAULT_APP_SETTINGS.defaultRunningTargetDistKm ?? 10);
+
   return {
     photosEnabled:
       typeof obj.photosEnabled === 'boolean'
         ? obj.photosEnabled
         : DEFAULT_APP_SETTINGS.photosEnabled,
+    activityMode: obj.activityMode === 'running' ? 'running' : 'cycling',
     defaultMode: VALID_MODES.includes(obj.defaultMode as RouteMode)
       ? (obj.defaultMode as RouteMode)
       : DEFAULT_APP_SETTINGS.defaultMode,
     defaultTargetDistKm: clampedDist,
+    defaultRunningTargetDistKm: clampedRunDist,
     defaultBikeType: VALID_BIKES.includes(obj.defaultBikeType as BikeType)
       ? (obj.defaultBikeType as BikeType)
       : DEFAULT_APP_SETTINGS.defaultBikeType,

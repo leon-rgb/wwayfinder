@@ -1,3 +1,4 @@
+export type ActivityMode = 'cycling' | 'running';
 export type BikeType = 'race' | 'asphalt_tour' | 'gravel' | 'mtb';
 export type ElevationPreference = 'flat' | 'rolling' | 'hilly';
 export type WeatherMode = 'auto' | 'sunny_dry' | 'cold_damp' | 'windy' | 'rainy';
@@ -55,6 +56,7 @@ import type { RouteQualityReport } from './services/routeQuality';
 
 export interface GeneratedRoute {
   name?: string;
+  activityMode?: ActivityMode;
   coords: [number, number, number][]; // [lon, lat, ele]
   coordSurfaces: SurfaceCategory[];
   cumDistKm: number[];
@@ -71,6 +73,7 @@ export interface GeneratedRoute {
 }
 
 export interface RouteRequestConfig {
+  activityMode?: ActivityMode;
   mode: RouteMode;
   start: GeoPoint;
   end?: GeoPoint;

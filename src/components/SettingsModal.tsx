@@ -135,6 +135,27 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             />
           </div>
 
+          <div className="space-y-1">
+            <div className="flex justify-between text-xs">
+              <label htmlFor="settings-default-run-dist" className="text-slate-300 font-medium">
+                Default Running Target Distance
+              </label>
+              <span className="font-mono text-emerald-400 font-semibold">
+                {settings.defaultRunningTargetDistKm ?? 10} km
+              </span>
+            </div>
+            <input
+              id="settings-default-run-dist"
+              type="range"
+              min={5}
+              max={50}
+              step={1}
+              value={settings.defaultRunningTargetDistKm ?? 10}
+              onChange={(e) => patch('defaultRunningTargetDistKm', Number(e.target.value))}
+              className="w-full accent-emerald-500"
+            />
+          </div>
+
           <div className="space-y-1.5">
             <div className="text-xs font-medium text-slate-300">Default Bike &amp; Surface</div>
             <div className="grid grid-cols-2 gap-1.5">

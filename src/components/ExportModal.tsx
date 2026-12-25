@@ -14,9 +14,16 @@ import {
   Smartphone,
   X,
 } from 'lucide-react';
-import type { BikeType, ElevationPreference, GeneratedRoute, RouteMode } from '../types';
-import { buildGpx, buildTcx } from '../services/router';
+import type {
+  ActivityMode,
+  BikeType,
+  ElevationPreference,
+  GeneratedRoute,
+  RouteMode,
+} from '../types';
 import {
+  buildGpx,
+  buildTcx,
   openRouteFileInApp,
   saveRouteFile,
   shareRouteFile,
@@ -31,6 +38,7 @@ interface ExportModalProps {
   mode?: RouteMode;
   bikeType?: BikeType;
   elevationPref?: ElevationPreference;
+  activityMode?: ActivityMode;
   onChangeRouteName: (name: string) => void;
   onResetRouteName: () => void;
   onClose: () => void;
@@ -43,6 +51,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   mode = 'roundtrip',
   bikeType = 'race',
   elevationPref = 'rolling',
+  activityMode,
   onChangeRouteName,
   onResetRouteName,
   onClose,
@@ -53,6 +62,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   } | null>(null);
   const [copiedCode, setCopiedCode] = React.useState(false);
 
+  const effectiveActivityMode: ActivityMode = activityMode ?? route.activityMode ?? 'cycling';
   const effectiveName = routeName.trim() || suggestedName || 'WWayfinder Ride';
   const gpxFilename = buildExportFilename(effectiveName, 'gpx');
   const tcxFilename = buildExportFilename(effectiveName, 'tcx');
@@ -73,7 +83,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
 
   const handleShareGpxFile = async () => {
     try {
-      const gpxContent = buildGpx(route.coords, effectiveName);
+      const gpxContent = buildGpx(route.coords, effectiveName, effectiveActivityMode);
       const res = await shareRouteFile(
         gpxContent,
         gpxFilename,
@@ -91,7 +101,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
 
   const handleOpenGpxInApp = async () => {
     try {
-      const gpxContent = buildGpx(route.coords, effectiveName);
+      const gpxContent = buildGpx(route.coords, effectiveName, effectiveActivityMode);
       const res = await openRouteFileInApp(
         gpxContent,
         gpxFilename,
@@ -117,6 +127,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
           mode,
           bikeType,
           elevationPref,
+          activityMode: effectiveActivityMode,
           waypoints: route.waypoints,
         },
         { distKm: route.distKm, ascentM: route.ascentM }
@@ -124,7 +135,16 @@ export const ExportModal: React.FC<ExportModalProps> = ({
     } catch {
       return null;
     }
-  }, [effectiveName, mode, bikeType, elevationPref, route.waypoints, route.distKm, route.ascentM]);
+  }, [
+    effectiveName,
+    mode,
+    bikeType,
+    elevationPref,
+    effectiveActivityMode,
+    route.waypoints,
+    route.distKm,
+    route.ascentM,
+  ]);
 
   const handleCopyShareLink = async () => {
     if (!shareBundle) return;
@@ -271,7 +291,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
             type="button"
             onClick={() =>
               handleDownloadFile(
-                buildGpx(route.coords, effectiveName),
+                buildGpx(route.coords, effectiveName, effectiveActivityMode),
                 gpxFilename,
                 'application/gpx+xml'
               )
@@ -286,7 +306,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
             type="button"
             onClick={() =>
               handleDownloadFile(
-                buildTcx(route.coords, route.cumDistKm, effectiveName),
+                buildTcx(route.coords, route.cumDistKm, effectiveName, effectiveActivityMode),
                 tcxFilename,
                 'application/vnd.garmin.tcx+xml'
               )

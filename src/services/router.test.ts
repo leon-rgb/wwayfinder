@@ -213,7 +213,7 @@ describe('routeFromWaypoints and generateSmartRoute', () => {
     expect(route.surfaces.asphalt).toBe(20000);
     expect(route.surfaces.gravel).toBe(15000);
     expect(route.gpx).toContain('<trkpt');
-    expect(route.tcx).toContain('<Course>');
+    expect(route.tcx).toContain('<Course Sport="Biking">');
   });
 
   it('builds point-to-point route directly from start and end', async () => {
@@ -1465,5 +1465,217 @@ describe('routeFromWaypoints and generateSmartRoute', () => {
 
     expect(route.quality?.ferry?.hasFerry).toBe(false);
     expect(brouterCall).toBeGreaterThanOrEqual(2);
+  });
+});
+
+describe('running mode routing (offline mocks)', () => {
+  beforeEach(() => {
+    resetBrouterCooldown();
+    vi.restoreAllMocks();
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    resetBrouterCooldown();
+  });
+
+  it('uses hiking-mountain profile with verified literal params and never sends uphillcost=', async () => {
+    const { RUNNING_BROUTER_PROFILE, estimateRunningMinutes } = await import('./router');
+
+    expect(selectBrouterProfile('race', true, 'running')).toBe(RUNNING_BROUTER_PROFILE);
+    expect(selectBrouterProfile('gravel', false, 'running')).toBe('hiking-mountain');
+    expect(selectFallbackBrouterProfile('race', 'running')).toBeNull();
+    expect(buildBrouterFerryParams('hiking-mountain', true)).toBe('&profile:allow_ferries=0');
+    expect(buildBrouterFerryParams('hiking-mountain', false)).toBe('');
+
+    const safety = buildBrouterSafetyParams('race', 'hiking-mountain', true, true, 'running');
+    expect(safety).toBe(
+      '&profile:SAC_scale_limit=1&profile:SAC_scale_preferred=0&profile:consider_noise=1'
+    );
+    expect(safety).not.toContain('iswet');
+    expect(safety).not.toContain('avoid_unsafe');
+
+    const flatParams = buildBrouterTerrainParams('race', 'flat', 'hiking-mountain', 'running');
+    expect(flatParams).toContain('profile:consider_elevation=1');
+    expect(flatParams).toContain('profile:uphillcostvalue=45');
+    expect(flatParams).not.toContain('profile:uphillcost=');
+    expect(buildBrouterTerrainParams('race', 'rolling', 'hiking-mountain', 'running')).toBe('');
+    expect(buildBrouterTerrainParams('race', 'hilly', 'hiking-mountain', 'running')).toBe('');
+
+    expect(estimateRunningMinutes(10, 0)).toBe(60);
+    expect(estimateRunningMinutes(10, 150)).toBe(70);
+    expect(estimateRunningMinutes(0, 0)).toBe(0);
+  });
+
+  it('scales 5-12 km, 20 km, and 42 km running loops cleanly, ignores wind/damp/anchors, omits urban nogos, and respects call cap', async () => {
+    const runUrls: string[] = [];
+    const makeLoopResponse = (lenMeters: number, lonlatsParam: string) => {
+      const pts = lonlatsParam.split('|').map((pair) => pair.split(',').map(Number));
+      const coords: [number, number, number][] = [];
+      for (let i = 0; i < pts.length; i++) {
+        coords.push([pts[i][0], pts[i][1], 290]);
+        if (i < pts.length - 1) {
+          coords.push([(pts[i][0] + pts[i + 1][0]) / 2, (pts[i][1] + pts[i + 1][1]) / 2, 292]);
+        }
+      }
+      return new Response(
+        JSON.stringify({
+          type: 'FeatureCollection',
+          features: [
+            {
+              type: 'Feature',
+              geometry: { type: 'LineString', coordinates: coords },
+              properties: {
+                'track-length': String(lenMeters),
+                'filtered ascend': '60',
+                'total-time': '9999',
+                messages: [
+                  ['Longitude', 'Latitude', 'Distance', 'WayTags', 'NodeTags'],
+                  ['9.18', '48.86', String(lenMeters), 'highway=footway surface=compacted', ''],
+                ],
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    };
+
+    const fetchMock = vi.fn().mockImplementation((url: string) => {
+      if (url.includes('api.open-meteo.com/v1/elevation')) {
+        const count = (new URL(url).searchParams.get('latitude') || '').split(',').length;
+        return Promise.resolve(
+          new Response(JSON.stringify({ elevation: new Array(count).fill(290) }), { status: 200 })
+        );
+      }
+      runUrls.push(url);
+      const parsed = new URL(url);
+      const targetLen = Number(parsed.searchParams.get('profile:consider_elevation')) ? 8000 : 10000;
+      return Promise.resolve(makeLoopResponse(targetLen, parsed.searchParams.get('lonlats') || ''));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const windyDamp: WeatherData = {
+      tempC: 2,
+      windKmh: 35,
+      windDirDeg: 180,
+      windDirLabel: 'S',
+      tailwindDirLabel: 'N',
+      precipMm: 1,
+      recentRainMm: 8,
+      weatherCode: 61,
+      summary: 'Windy & damp',
+      advice: 'Avoid wet tracks',
+      isDampOrCold: true,
+    };
+
+    // 1. Short 10 km loop near Kornwestheim (inside Stuttgart/Ludwigsburg regional anchor area!)
+    const route10 = await generateSmartRoute(
+      {
+        activityMode: 'running',
+        mode: 'roundtrip',
+        start: { lat: 48.8612, lon: 9.1855, label: 'Kornwestheim' },
+        targetDistKm: 10,
+        elevationPref: 'rolling',
+        bikeType: 'race',
+        weatherMode: 'cold_damp',
+        includePois: true,
+        windAware: true,
+        avoidCities: true,
+        avoidFerries: true,
+      },
+      windyDamp,
+      []
+    );
+
+    expect(runUrls.length).toBeGreaterThanOrEqual(1);
+    expect(runUrls.length).toBeLessThanOrEqual(MAX_SMART_ROUTE_BROUTER_CALLS);
+    const url10 = new URL(runUrls[0]);
+    expect(url10.searchParams.get('profile')).toBe('hiking-mountain');
+    expect(url10.searchParams.get('nogos')).toBeNull();
+    expect(url10.searchParams.get('profile:allow_ferries')).toBe('0');
+    expect(url10.searchParams.get('profile:SAC_scale_limit')).toBe('1');
+    expect(url10.searchParams.get('profile:consider_noise')).toBe('1');
+    expect(runUrls[0]).not.toContain('profile:uphillcost=');
+    expect(route10.activityMode).toBe('running');
+    expect(route10.waypoints).toHaveLength(5); // start + 3 via + finish
+    expect(route10.waypoints.every((w) => !w.id.startsWith('wp-poi-anchor-'))).toBe(true);
+    expect(route10.estMinutes).toBe(64); // 10km * 6 min/km + 60m/15
+    expect(route10.gpx).toContain('<type>Running</type>');
+    expect(route10.tcx).toContain('<Course Sport="Running">');
+
+    // 2. 5 km reach floor stays compact (< 1.5 km), never cycling's 2.8 km floor
+    expect(computeMaxStartReachKm(5, 0.68, 'rolling', 'running')).toBeLessThan(1.6);
+    expect(computeMaxStartReachKm(5, 0.68, 'rolling', 'cycling')).toBe(2.8);
+
+    // 3. 20 km running loop uses 4 via-points; 42 km marathon uses 5 via-points
+    runUrls.length = 0;
+    const route20 = await generateSmartRoute(
+      {
+        activityMode: 'running',
+        mode: 'roundtrip',
+        start: { lat: 48.8612, lon: 9.1855, label: 'Kornwestheim' },
+        targetDistKm: 20,
+        elevationPref: 'rolling',
+        bikeType: 'race',
+        weatherMode: 'sunny_dry',
+        includePois: false,
+        windAware: false,
+        avoidCities: false,
+      },
+      null,
+      []
+    );
+    expect(route20.waypoints).toHaveLength(6); // start + 4 via + finish
+
+    runUrls.length = 0;
+    const route42 = await generateSmartRoute(
+      {
+        activityMode: 'running',
+        mode: 'roundtrip',
+        start: { lat: 48.8612, lon: 9.1855, label: 'Kornwestheim' },
+        targetDistKm: 42,
+        elevationPref: 'rolling',
+        bikeType: 'race',
+        weatherMode: 'sunny_dry',
+        includePois: false,
+        windAware: false,
+        avoidCities: false,
+      },
+      null,
+      []
+    );
+    expect(route42.waypoints).toHaveLength(7); // start + 5 via + finish
+  });
+
+  it('aborts immediately on HTTP 403 in running mode without hammering extra sectors', async () => {
+    let calls = 0;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockImplementation(() => {
+        calls++;
+        return Promise.resolve(new Response('Forbidden', { status: 403 }));
+      })
+    );
+
+    await expect(
+      generateSmartRoute(
+        {
+          activityMode: 'running',
+          mode: 'roundtrip',
+          start: { lat: 48.8612, lon: 9.1855, label: 'Kornwestheim' },
+          targetDistKm: 8,
+          elevationPref: 'rolling',
+          bikeType: 'race',
+          weatherMode: 'sunny_dry',
+          includePois: false,
+          windAware: false,
+          avoidCities: false,
+        },
+        null,
+        []
+      )
+    ).rejects.toThrow(/403/);
+    expect(calls).toBe(1);
   });
 });
